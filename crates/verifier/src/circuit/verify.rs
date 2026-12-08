@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use super::{Circuit, CircuitLayout, Column, Direction, Expr, Flush, Structure, Table};
 use crate::bus::{N_TREES, bus_grinding_bits, verify_gkr_grand_products};
-use crate::field::{E, ONE, ZERO, powers};
+use std::iter::Sum;
+
+use crate::field::{E, powers};
 use crate::hash::{Digest, STATE_LANES};
 use crate::keccak::verify_keccak;
 use crate::layout::BUS_BITS;
@@ -54,7 +56,7 @@ fn leaf(flush: &Flush, weights: &[E], beta: E, column: impl Fn(usize) -> E + Cop
     let fingerprint = beta + dot(&weights[..flush.coords.len()], &evals(&flush.coords, column));
     match flush.gate {
         None => fingerprint,
-        Some(gate) => ONE + column(gate) * (ONE + fingerprint),
+        Some(gate) => E::ONE + column(gate) * (E::ONE + fingerprint),
     }
 }
 
@@ -78,7 +80,7 @@ fn padding_poly(table: &Table, e: &Expr) -> PaddingPoly {
             }
         }
         structure.sort_unstable();
-        *out.entry(structure).or_insert(ZERO) += coeff;
+        *out.entry(structure).or_insert(E::ZERO) += coeff;
     }
     out
 }
@@ -86,10 +88,10 @@ fn padding_poly(table: &Table, e: &Expr) -> PaddingPoly {
 /// `sum_{z >= rows} eq(point, z) (leaf(z) + 1)` for a table's block: what its padding rows add to the sum its form
 /// owes against the identity their leaves hold.
 fn padding_correction(table: &Table, flush: &Flush, weights: &[E], beta: E, point: &[E]) -> E {
-    let mut poly = PaddingPoly::from([(Vec::new(), beta + ONE)]);
+    let mut poly = PaddingPoly::from([(Vec::new(), beta + E::ONE)]);
     for (coord, &w) in flush.coords.iter().zip(weights) {
         for (monomial, c) in padding_poly(table, coord) {
-            *poly.entry(monomial).or_insert(ZERO) += w * c;
+            *poly.entry(monomial).or_insert(E::ZERO) += w * c;
         }
     }
     if let Some(gate) = flush.gate {
@@ -97,7 +99,7 @@ fn padding_correction(table: &Table, flush: &Flush, weights: &[E], beta: E, poin
         // then the identity; a structure gate stays symbolic, and the fingerprint is linear, so the product is of
         // degree two in the structure columns.
         if table.columns[gate] == Column::Committed {
-            return ZERO;
+            return E::ZERO;
         }
         poly = poly
             .into_iter()
@@ -136,7 +138,7 @@ pub fn stacked_claims(layout: &CircuitLayout) -> usize {
 /// # Errors
 ///
 /// The first check the proof fails, or a shape error if the circuit is not well formed.
-pub fn verify_circuit(circuit: &Circuit, public_input: &[u8; 32], proof: &crate::Proof) -> Result<(), VerifierError> {
+pub fn verify_circuit(circuit: &Circuit, public_input: &[u8; 32], proof: &[u8]) -> Result<(), VerifierError> {
     verify_circuit_with_iv(circuit, circuit.fiat_shamir_iv(), public_input, proof)
 }
 
@@ -151,7 +153,7 @@ pub fn verify_circuit_with_iv(
     circuit: &Circuit,
     iv: Digest,
     public_input: &[u8; 32],
-    proof: &crate::Proof,
+    proof: &[u8],
 ) -> Result<(), VerifierError> {
     require(circuit.validate().is_ok(), VerifierError::CircuitShape)?;
     let layout = CircuitLayout::new(circuit)?;
@@ -176,7 +178,7 @@ pub fn verify_circuit_with_iv(
     let weights = transcript.samples(1 << BUS_BITS);
     let beta = transcript.sample();
     let (count_root, zeta, tree_values) = verify_gkr_grand_products(depth, &mut transcript)?;
-    require(count_root != ZERO, VerifierError::BusCountZero)?;
+    require(count_root != E::ZERO, VerifierError::BusCountZero)?;
 
     // What the tables owe each tree: its leaf claim, less the public tuple's leaf, the identity outside every block,
     // and the identity the padding rows hold where the tables' forms sum their padding rows.
@@ -191,16 +193,16 @@ pub fn verify_circuit_with_iv(
             }
             .eq_above(&zeta)
         };
-        let mut total = tree_values[side] + ONE;
+        let mut total = tree_values[side] + E::ONE;
         let framework = usize::from(side == 0);
         if side == 0 {
             let tuple = circuit.public_tuple(public_input).map(E::from);
-            total += selector(0) * (ONE + beta + dot(&weights[..tuple.len()], &tuple));
+            total += selector(0) * (E::ONE + beta + dot(&weights[..tuple.len()], &tuple));
         }
         for (b, &(t, flush)) in sides[side].iter().enumerate() {
             let table = &circuit.tables[t];
             let selector = selector(framework + b);
-            total += selector * (ONE + padding_correction(table, flush, &weights, beta, &zeta[..table.log_height]));
+            total += selector * (E::ONE + padding_correction(table, flush, &weights, beta, &zeta[..table.log_height]));
             blocks[side].push(Block {
                 table: t,
                 flush,
@@ -210,7 +212,7 @@ pub fn verify_circuit_with_iv(
         totals.push(total);
     }
     // The count tree has no block: every leaf is the identity, and the tables owe it nothing.
-    totals.push(tree_values[2] + ONE);
+    totals.push(tree_values[2] + E::ONE);
 
     // 3] the table sumcheck over every table at the bus point: each table's constraints by its own range of xi's
     // powers, then each tree's forms by the tree's power, which every table shares.
@@ -230,7 +232,7 @@ pub fn verify_circuit_with_iv(
     for table in &circuit.tables {
         evaluations.push(transcript.next_scalars(table.width())?);
     }
-    let mut terminal = ZERO;
+    let mut terminal = E::ZERO;
     let mut cursor = 0;
     for (t, table) in circuit.tables.iter().enumerate() {
         let values = &evaluations[t];
@@ -270,7 +272,7 @@ pub fn verify_circuit_with_iv(
     let k = circuit.keccak.table;
     let (q, shape) = layout.keccak;
     let table = &circuit.tables[k];
-    let mut output = [ZERO; STATE_LANES];
+    let mut output = [E::ZERO; STATE_LANES];
     for (c, column) in table.columns.iter().enumerate() {
         if let Column::KeccakOut(l) = column {
             output[*l] = evaluations[k][c];
@@ -299,8 +301,9 @@ pub fn verify_circuit_with_iv(
     }
     stack_claims.push(ood);
     let rate = usize::try_from(rate.c0).map_err(|_| VerifierError::PcsInverseRate)?;
-    verify_stacked_opening(&mut transcript, root, layout.stack_log, rate, grind, &stack_claims)?;
-    transcript.finish()
+    let lanes = crate::layout::committed_lanes(layout.placed_words, layout.stack_log);
+    verify_stacked_opening(&mut transcript, root, layout.stack_log, lanes, rate, grind, &stack_claims)?;
+    transcript.finish().map(drop)
 }
 
 #[cfg(test)]
@@ -329,6 +332,6 @@ mod tests {
         let poly = padding_poly(&table, &e);
         assert_eq!(poly.len(), 2);
         assert_eq!(poly[&vec![1]], E::from(crate::field::K(7)));
-        assert_eq!(poly[&vec![1, 1]], ONE);
+        assert_eq!(poly[&vec![1, 1]], E::ONE);
     }
 }

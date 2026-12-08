@@ -14,9 +14,10 @@
 //! active rows are part of the circuit, zero on the padding rows, and the verifier evaluates its extension from them
 //! in time linear in the rows, as leanVM's verifier evaluates its bytecode's.
 
+use std::iter::Sum;
 use std::sync::Arc;
 
-use crate::field::{E, K, ONE, ZERO};
+use crate::field::{E, K};
 use crate::multilinear::eq_kernel;
 
 /// `c * prod_k f_k(z_k)`, `factors[k] = (f_k(0), f_k(1))`, with `f_k = 1` past the factors given.
@@ -59,7 +60,7 @@ impl Separable {
             .enumerate()
             .map(|(k, &r)| {
                 let (a, b) = self.factors.get(k).copied().unwrap_or((K(1), K(1)));
-                ((ONE + r) * a, r * b)
+                ((E::ONE + r) * a, r * b)
             })
             .collect()
     }
@@ -320,7 +321,7 @@ impl Structure {
         let registered = self
             .registered
             .as_ref()
-            .map_or(ZERO, |r| registered_mle(&r.values, &eq_kernel(point)));
+            .map_or(E::ZERO, |r| registered_mle(&r.values, &eq_kernel(point)));
         self.separable_mle(point) + registered
     }
 
@@ -330,7 +331,7 @@ impl Structure {
         let registered = self
             .registered
             .as_ref()
-            .map_or(ZERO, |r| registered_mle(&r.values, kernel));
+            .map_or(E::ZERO, |r| registered_mle(&r.values, kernel));
         self.separable_mle(point) + registered
     }
 
@@ -344,9 +345,9 @@ impl Structure {
 
     /// `sum_{n <= z < 2^len(point)} eq(point, z) * self(z)`: its weight on the rows past the first `n`.
     pub fn suffix_sum(&self, point: &[E], n: u64) -> E {
-        let registered = self.registered.as_ref().map_or(ZERO, |r| {
+        let registered = self.registered.as_ref().map_or(E::ZERO, |r| {
             if r.values.len() as u64 <= n {
-                return ZERO;
+                return E::ZERO;
             }
             let kernel = eq_kernel(point);
             E::sum((n as usize..r.values.len()).map(|z| kernel[z] * K(r.values[z])))
@@ -364,7 +365,7 @@ impl Structure {
 /// Most registered values are gates and unit coefficients: a zero adds nothing and a one adds the kernel's entry.
 fn registered_mle(values: &[u64], kernel: &[E]) -> E {
     assert!(values.len() <= kernel.len(), "registered values fit the table");
-    let mut total = ZERO;
+    let mut total = E::ZERO;
     for (&v, &e) in values.iter().zip(kernel) {
         match v {
             0 => {}
@@ -399,9 +400,9 @@ impl std::ops::Add for Structure {
 /// With `w_k = (1 + r_k, r_k)` it is the multilinear extension of `[z >= n]`.
 fn suffix_sum(w: &[(E, E)], n: u64) -> E {
     if w.len() < 64 && n >= 1 << w.len() {
-        return ZERO;
+        return E::ZERO;
     }
-    let (mut suffix, mut all) = (ONE, ONE);
+    let (mut suffix, mut all) = (E::ONE, E::ONE);
     for (k, &(w0, w1)) in w.iter().enumerate() {
         suffix = if n >> k & 1 == 0 {
             w1 * all + w0 * suffix

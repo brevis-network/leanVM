@@ -6,7 +6,7 @@
 
 use std::ops::{Add, AddAssign, Mul};
 
-use crate::field::{E, K, ZERO};
+use crate::field::{E, K};
 
 /// A monomial of degree at most two: the constant `1`, a column, or the product of two columns (`a <= b`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -114,7 +114,7 @@ impl Expr {
 
     /// The value at a row whose columns are `column(i)`.
     pub fn eval(&self, column: impl Fn(usize) -> E) -> E {
-        self.terms.iter().fold(ZERO, |acc, &(m, c)| {
+        self.terms.iter().fold(E::ZERO, |acc, &(m, c)| {
             acc + match m {
                 Monomial::One => E::from(c),
                 Monomial::Linear(a) => column(a) * c,

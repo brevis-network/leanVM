@@ -268,9 +268,9 @@ const _: () = assert!(grinding_bits(3 + 1) == grinding_bits(3));
 /// Each table's factor in the batched table sumcheck's terminal: `eq(zeta, chi)` on the variables it uses, and the
 /// challenge on each variable it waited before joining, the tables lifted by `prod_{k >= tau_j} X_k`.
 pub(crate) fn table_weights(table_log_heights: &[usize], point: &[E], equality_point: &[E]) -> Vec<E> {
-    let mut weights = vec![ONE; table_log_heights.len()];
+    let mut weights = vec![E::ONE; table_log_heights.len()];
     for (variable, &challenge) in point.iter().enumerate() {
-        let equality = ONE + equality_point[variable] + challenge;
+        let equality = E::ONE + equality_point[variable] + challenge;
         for (index, &height) in table_log_heights.iter().enumerate() {
             weights[index] *= if height > variable { equality } else { challenge };
         }
