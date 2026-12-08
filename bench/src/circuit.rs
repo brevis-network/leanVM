@@ -7,7 +7,6 @@ use isa::{pretty_f64, pretty_integer};
 use lean_circuit::programs::common::{claim_lanes, empty_list_digest, list_digest, native_statement};
 use lean_circuit::programs::da::DaCircuit;
 use lean_circuit::programs::sphincs::SphincsCircuit;
-#[cfg(any())] // not ported to main's leanXMSS and proof format yet
 use lean_circuit::programs::xmss::XmssCircuit;
 use lean_circuit::{Stats, prove};
 use stable_lean_vm_core::StableProver;
@@ -48,13 +47,11 @@ trait Program {
     fn verifier_side(&self) -> (verifier::circuit::Circuit, [u8; 32]);
 }
 
-#[cfg(any())] // not ported to main's leanXMSS and proof format yet
 struct Xmss {
     circuit: XmssCircuit,
     signers: Vec<signers_cache::LeanXmssSigner>,
 }
 
-#[cfg(any())] // not ported to main's leanXMSS and proof format yet
 impl Program for Xmss {
     fn circuit(&self) -> &verifier::circuit::Circuit {
         &self.circuit.circuit
@@ -125,7 +122,16 @@ pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate
     let programs = [n_xmss, n_sphincs, n_blobs].iter().filter(|&&n| n > 0).count();
     assert_eq!(programs, 1, "one program at a time: leanXMSS, leanSPHINCS or leanDA");
     let (program, label, per_unit): (Box<dyn Program>, String, Option<(usize, &str)>) = if n_xmss > 0 {
-        panic!("the leanXMSS circuit is not ported to main's one-tree leanXMSS yet")
+        let signers = signers_cache::get_signers::<StableProver>(n_xmss)[..n_xmss].to_vec();
+        let label = format!("{} leanXMSS signatures", pretty_integer(n_xmss));
+        (
+            Box::new(Xmss {
+                circuit: XmssCircuit::new(n_xmss),
+                signers,
+            }),
+            label,
+            Some((n_xmss, "signatures")),
+        )
     } else if n_sphincs > 0 {
         let signers = signers_cache::get_lean_sphincs_signers::<StableProver>(n_sphincs)[..n_sphincs].to_vec();
         let label = format!("{} leanSPHINCS signatures", pretty_integer(n_sphincs));

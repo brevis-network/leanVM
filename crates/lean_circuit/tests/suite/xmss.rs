@@ -24,7 +24,7 @@ fn signatures_prove_and_verify() {
         verify_circuit(&xmss.circuit, &public, &proof).expect("verifies");
         assert_eq!(
             stats.permutations as usize,
-            186 * n + xmss.circuit.tables[4].rows as usize + 1
+            lean_circuit::programs::xmss::CALLS_PER_SIGNATURE * n + xmss.circuit.tables[4].rows as usize + 1
         );
     }
 }

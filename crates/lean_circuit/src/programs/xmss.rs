@@ -1,25 +1,23 @@
 //! leanXMSS aggregation as a circuit: `n` signatures verified against `n` claims, the claims' list hashed into the
 //! statement.
 //!
-//! A signature has two layers, each a WOTS+C one-time signature authenticated by a Merkle path of height 16.
+//! A signature is a WOTS+C one-time signature authenticated by a Merkle path of height 32.
 //! Its tables, per signature:
-//! - `sig`, one row: the claim, the leaf index `e0` and `e1 = e0 >> 16`, both layers' message digests, and the
-//!   bottom root, which the top layer signs.
+//! - `sig`, one row: the claim, the leaf index `e` and the message digest.
 //!   It starts and ends every walk below.
-//! - the chains, a group of 64 rows a layer (the chains gadget): 58 chains, then the six zero digits.
-//! - the one-time key's sponge, four rows a layer (the sponge gadget), which pulls each chain's end.
-//! - `path`, sixteen rows a layer, one per level: the node's index bit and its sibling, wired level to level.
+//! - the chains, a group of 64 rows (the chains gadget), one per chain.
+//! - the one-time key's sponge, four rows (the sponge gadget), which pulls each chain's end.
+//! - `path`, 32 rows, one per level: the node's index bit and its sibling, wired level to level.
 //!
-//! Every per-layer value the hashes read (the public parameter, the leaf index, the layer) rides the wires from the
-//! signature's row, so no row can hash under another key.
-//! The leaf index's bits are pinned by the path's start (`e0`, or `e1` on top) and end (`e1`, or 0 on top), which
-//! also bound `e0` below `2^32`.
+//! Every value the hashes read (the public parameter, the leaf index) rides the wires from the signature's row, so no
+//! row can hash under another key.
+//! The leaf index's bits are pinned by the path's start (`e`) and end (0), which also bound `e` below `2^32`.
 
 use lean_xmss::internals::{
-    LAYER_HEIGHT, TARGET_SUM, TOP, TWEAK_CHAIN, TWEAK_LEAF, TWEAK_MSG, TWEAK_NODE, V, codeword, layer_hi as xmss_hi,
-    message_digest, pk_public_param, sig_bottom, sig_top, th, tweak,
+    TARGET_SUM, TWEAK_CHAIN, TWEAK_LEAF, TWEAK_MSG, TWEAK_NODE, V, codeword, message_digest, pk_public_param,
+    sig_chain_values, sig_path, sig_randomizer, th, tweak,
 };
-use lean_xmss::{LeanXmssPublicKey, LeanXmssSignature, Message};
+use lean_xmss::{LOG_LIFETIME, LeanXmssPublicKey, LeanXmssSignature, Message};
 use verifier::K;
 use verifier::circuit::{
     CallOutput, Channels, Circuit, Direction, Expr, Structure, TableBuilder, gpow, keccak_call, keccak_component,
@@ -34,25 +32,24 @@ use super::fill::{Fragment, assemble};
 use super::gadgets::{ChainScheme, Chains, GROUP, HeaderLane, Lane, Sponge, SpongeShape, high_steps};
 use crate::witness::CircuitWitness;
 
-/// Levels of a layer's path.
-const LEVELS: usize = LAYER_HEIGHT;
-/// The calls one signature makes.
-pub const CALLS_PER_SIGNATURE: usize = 186;
+/// Levels of the path.
+const LEVELS: usize = LOG_LIFETIME;
+/// The row-index bits that give a path row's level.
+const LEVEL_BITS: usize = 5;
+/// Keccak blocks of the one-time key's leaf: the public parameter, the address and the chains' ends.
+const LEAF_BLOCKS: usize = 8;
+/// The calls one signature makes: the message digest, the chains' steps, the leaf's blocks and the path's nodes.
+pub const CALLS_PER_SIGNATURE: usize = 1 + (3 * V - TARGET_SUM) + LEAF_BLOCKS + LEVELS;
 
-const _: () = assert!(V == 58 && LEVELS == 16);
+const _: () = assert!(V == GROUP && LEVELS == 1 << LEVEL_BITS && CALLS_PER_SIGNATURE == 100);
 
 /// An address lane: `lo | hi << 32 | (t + 32 step) << 56`.
 fn address(t: u8, step: u64, hi: u64, lo: u64) -> u64 {
     lo | hi << 32 | (u64::from(t) | step << 5) << 56
 }
 
-/// `hi` of layer `theta`'s addresses, before a node's level.
-fn layer_hi(theta: usize) -> u64 {
-    theta as u64 * u64::from(TOP)
-}
-
 /// leanXMSS's chains: chain `i` holds digit `i` of the digest, little endian, so row `k` of a group is chain
-/// `63 - k`, and the six rows of the zero digits have none.
+/// `63 - k`.
 /// A step hashes the public parameter, the chain address with the position it leaves, the value, then the chain's
 /// index as a 16-byte integer.
 struct XmssChains;
@@ -62,7 +59,7 @@ impl ChainScheme for XmssChains {
     const TARGET_SUM: u64 = TARGET_SUM as u64;
 
     fn chain_of_row(k: usize) -> Option<usize> {
-        (GROUP - 1 - k < V).then_some(GROUP - 1 - k)
+        Some(GROUP - 1 - k)
     }
 
     fn tag(chain: usize) -> u64 {
@@ -88,10 +85,9 @@ impl ChainScheme for XmssChains {
 #[derive(Clone, Debug)]
 struct SigColumns {
     claim: [Expr; CLAIM_LANES],
-    e: [Expr; 2],
-    randomizer: [[Expr; 2]; 2],
-    digest: [[Expr; 2]; 2],
-    bottom_root: [Expr; 2],
+    e: Expr,
+    randomizer: [Expr; 2],
+    digest: [Expr; 2],
 }
 
 /// The columns of the path table.
@@ -136,9 +132,9 @@ impl XmssCircuit {
         let shared = SharedChannels::new(&mut channels);
         let [claim_ch, path_start, path_wire] = std::array::from_fn(|_| channels.fresh());
         let mut requests = Requests::default();
-        let layers = 2 * n as u64;
-        let msg_requests = requests.take(layers);
-        let path_requests = requests.take(LEVELS as u64 * layers);
+        let groups = n as u64;
+        let msg_requests = requests.take(groups);
+        let path_requests = requests.take(LEVELS as u64 * groups);
         let mut tables = Vec::new();
         let k = &shared.keccak;
         let c = |v: u64| Expr::constant(K(v));
@@ -149,7 +145,7 @@ impl XmssCircuit {
             &shared,
             &mut channels,
             &mut requests,
-            layers,
+            groups,
         );
         let sponge = Sponge::build(
             &mut tables,
@@ -158,7 +154,7 @@ impl XmssCircuit {
             &mut requests,
             &SpongeShape {
                 name: "xmss leaf",
-                groups: layers,
+                groups,
                 header: &[
                     HeaderLane::Pulled,
                     HeaderLane::Pulled,
@@ -177,114 +173,80 @@ impl XmssCircuit {
 
         // The signature: one row each.
         let sig_table = tables.len();
-        let mut t = TableBuilder::new("xmss sig", n as u64);
+        let mut t = TableBuilder::new("xmss sig", groups);
         let bits = t.log_height();
         let claim: [Expr; CLAIM_LANES] = t.committed_array("claim");
-        let e: [Expr; 2] = t.committed_array("e");
-        let randomizer = [t.committed_array("r0"), t.committed_array("r1")];
-        let digest = [t.committed_array("d0"), t.committed_array("d1")];
-        let bottom_root: [Expr; 2] = t.committed_array("bottom root");
+        let e = t.committed("e");
+        let randomizer: [Expr; 2] = t.committed_array("r");
+        let digest: [Expr; 2] = t.committed_array("d");
         let (root, pp) = (
             [claim[0].clone(), claim[1].clone()],
             [claim[2].clone(), claim[3].clone()],
         );
-        let claim_id = t.structure("claim id", row_ids(0, 1, bits));
+        // The signature's index: its claim's, its sponge's and its path's.
+        let id = t.structure("id", row_ids(0, 1, bits));
         t.pull(
             "xmss sig: claim",
-            [vec![Expr::constant(claim_ch), claim_id], claim.to_vec()].concat(),
+            [vec![Expr::constant(claim_ch), id.clone()], claim.to_vec()].concat(),
         );
-        for theta in 0..2 {
-            let hi = layer_hi(theta);
-            let e_theta = e[theta].clone();
-            let req = t.structure(
-                format!("msg req {theta}"),
-                row_ids(msg_requests + theta as u64, 2, bits),
-            );
-            let message: Vec<Expr> = if theta == 0 {
-                claim[4..8].to_vec()
-            } else {
-                bottom_root.to_vec()
-            };
-            let mut lanes = vec![
-                pp[0].clone(),
-                pp[1].clone(),
-                e_theta.clone() + K(address(TWEAK_MSG, 0, hi, 0)),
-                c(0),
-            ];
-            lanes.extend(message);
-            lanes.extend(randomizer[theta].iter().cloned());
-            let output = CallOutput::Digest16(digest[theta].clone());
-            keccak_call(
-                &mut t,
-                k,
-                &format!("xmss msg {theta}"),
-                &req,
-                &one_block_expr(&lanes),
-                &output,
-                None,
-            );
+        let req = t.structure("msg req", row_ids(msg_requests, 1, bits));
+        let mut message = vec![
+            pp[0].clone(),
+            pp[1].clone(),
+            e.clone() + K(address(TWEAK_MSG, 0, 0, 0)),
+            c(0),
+        ];
+        message.extend(claim[4..8].iter().cloned());
+        message.extend(randomizer.iter().cloned());
+        let output = CallOutput::Digest16(digest.clone());
+        keccak_call(&mut t, k, "xmss msg", &req, &one_block_expr(&message), &output, None);
 
-            // The layer's chains, its leaf's sponge, and its path.
-            let key = [
-                pp[0].clone(),
-                pp[1].clone(),
-                e_theta.clone() + K(address(TWEAK_CHAIN, 0, hi, 0)),
-            ];
-            let (start, end) = Chains::wire_exponents(theta as u64);
-            let start = t.structure(format!("chain start {theta}"), row_ids(start, 130, bits));
-            let end = t.structure(format!("chain end {theta}"), row_ids(end, 130, bits));
-            t.push(format!("xmss sig: chain start {theta}"), chains.start(start, &key));
-            t.pull(
-                format!("xmss sig: chain end {theta}"),
-                chains.end(end, &digest[theta], &key),
-            );
-            let layer_id = t.structure(format!("layer id {theta}"), row_ids(theta as u64, 2, bits));
-            let leaf_address = e_theta.clone() + K(address(TWEAK_LEAF, 0, hi, 0));
-            let header = vec![
-                Expr::constant(sponge.header_channel),
-                layer_id.clone(),
-                pp[0].clone(),
-                pp[1].clone(),
-                leaf_address,
-            ];
-            t.push(format!("xmss sig: leaf header {theta}"), header);
-            let start = vec![
-                Expr::constant(path_start),
-                layer_id,
-                e_theta,
-                pp[0].clone(),
-                pp[1].clone(),
-            ];
-            t.push(format!("xmss sig: path start {theta}"), start);
-            let path_end = t.structure(format!("path end {theta}"), row_ids(16 * theta as u64 + 16, 32, bits));
-            let (index, root) = if theta == 0 {
-                (e[1].clone(), bottom_root.clone())
-            } else {
-                (c(0), root.clone())
-            };
-            let end = vec![
-                Expr::constant(path_wire),
-                path_end,
-                index,
-                root[0].clone(),
-                root[1].clone(),
-                pp[0].clone(),
-                pp[1].clone(),
-            ];
-            t.pull(format!("xmss sig: path end {theta}"), end);
-        }
+        // The chains, the leaf's sponge, and the path.
+        let key = [
+            pp[0].clone(),
+            pp[1].clone(),
+            e.clone() + K(address(TWEAK_CHAIN, 0, 0, 0)),
+        ];
+        let (start, end) = Chains::wire_exponents(0);
+        let wire = GROUP as u64 + 1;
+        let start = t.structure("chain start", row_ids(start, wire, bits));
+        let end = t.structure("chain end", row_ids(end, wire, bits));
+        t.push("xmss sig: chain start", chains.start(start, &key));
+        t.pull("xmss sig: chain end", chains.end(end, &digest, &key));
+        let leaf_address = e.clone() + K(address(TWEAK_LEAF, 0, 0, 0));
+        let header = vec![
+            Expr::constant(sponge.header_channel),
+            id.clone(),
+            pp[0].clone(),
+            pp[1].clone(),
+            leaf_address,
+        ];
+        t.push("xmss sig: leaf header", header);
+        let start = vec![Expr::constant(path_start), id, e.clone(), pp[0].clone(), pp[1].clone()];
+        t.push("xmss sig: path start", start);
+        let path_end = t.structure("path end", row_ids(LEVELS as u64, LEVELS as u64, bits));
+        // The root's index is `e >> 32`, zero.
+        let end = vec![
+            Expr::constant(path_wire),
+            path_end,
+            c(0),
+            root[0].clone(),
+            root[1].clone(),
+            pp[0].clone(),
+            pp[1].clone(),
+        ];
+        t.pull("xmss sig: path end", end);
         let sig = SigColumns {
             claim,
             e,
             randomizer,
             digest,
-            bottom_root,
         };
         tables.push(t.build());
 
-        // The path: sixteen rows per layer, one per level.
+        // The path: 32 rows a signature, one per level.
         let path_table = tables.len();
-        let mut t = TableBuilder::new("xmss path", LEVELS as u64 * layers);
+        let mut t = TableBuilder::new("xmss path", LEVELS as u64 * groups);
         let bits = t.log_height();
         let bit = t.boolean("bit");
         let next_index = t.committed("next index");
@@ -292,16 +254,16 @@ impl XmssCircuit {
         let sibling: [Expr; 2] = t.committed_array("sibling");
         let parent: [Expr; 2] = t.committed_array("parent");
         let path_pp: [Expr; 2] = t.committed_array("pp");
-        // The parent's address: its index, then its level and layer in `hi`, by the row's level and layer.
-        let classes: Vec<K> = (0..32u64)
-            .map(|class| {
-                let (level, theta) = (class % 16 + 1, (class / 16) as usize);
-                K(address(TWEAK_NODE, 0, level | layer_hi(theta), 0))
-            })
+        // The parent's address: its index, then its level in `hi`, by the row's level.
+        let classes: Vec<K> = (1..=LEVELS as u64)
+            .map(|level| K(address(TWEAK_NODE, 0, level, 0)))
             .collect();
         let tweak_lane = t.structure("node tweak", Structure::by_low_bits(&classes));
-        let leaf_level = t.structure("leaf level", Structure::pattern(0, 4));
-        let upper_level = t.structure("upper level", Structure::constant(K(1)) + Structure::pattern(0, 4));
+        let leaf_level = t.structure("leaf level", Structure::pattern(0, LEVEL_BITS));
+        let upper_level = t.structure(
+            "upper level",
+            Structure::constant(K(1)) + Structure::pattern(0, LEVEL_BITS),
+        );
         let index = &next_index * K(2) + bit.clone();
         let flip = |a: &Expr, b: &Expr| &bit * &(a + b);
         let left: [Expr; 2] = std::array::from_fn(|l| &current[l] + &flip(&current[l], &sibling[l]));
@@ -327,7 +289,7 @@ impl XmssCircuit {
             &output,
             None,
         );
-        let start_id = t.structure("layer id", Structure::gpow_affine(0, &high_steps(4, 1, bits)));
+        let start_id = t.structure("sig id", Structure::gpow_affine(0, &high_steps(LEVEL_BITS, 1, bits)));
         let start = vec![
             Expr::constant(path_start),
             start_id,
@@ -339,7 +301,7 @@ impl XmssCircuit {
         let (leaf_base, leaf_stride) = sponge.digest_requests();
         let leaf_req = t.structure(
             "leaf req",
-            Structure::gpow_affine(leaf_base, &high_steps(4, leaf_stride, bits)),
+            Structure::gpow_affine(leaf_base, &high_steps(LEVEL_BITS, leaf_stride, bits)),
         );
         let leaf_digest = CallOutput::Digest16(current.clone());
         keccak_outputs(&mut t, k, "xmss path: leaf", &leaf_req, &leaf_digest, Some(&leaf_level));
@@ -442,83 +404,73 @@ impl XmssCircuit {
         (pk, message, signature): &(LeanXmssPublicKey, Message, LeanXmssSignature),
     ) {
         let (sig, chains, sponge, path) = (0, 1, 2, 3);
+        let w = j as u64;
         let pp_bytes = pk_public_param(pk);
         let pp: [u64; 2] = lanes(pp_bytes);
         let claim = claim_lanes(&pk.to_bytes(), message);
-        let e0 = u64::from(signature.leaf_index());
-        let e = [e0, e0 >> 16];
+        let leaf_index = signature.leaf_index();
+        let e = u64::from(leaf_index);
+        let randomizer: [u64; 2] = lanes(sig_randomizer(signature));
         let row = f.row(sig);
         f.set_all(sig, row, &self.sig.claim, &claim);
-        f.set_all(sig, row, &self.sig.e, &e);
-        let mut signed: Vec<u8> = message.to_vec();
-        for (theta, layer) in [sig_bottom(signature), sig_top(signature)].into_iter().enumerate() {
-            let w = (2 * j + theta) as u64;
-            let hi = layer_hi(theta);
-            let randomizer: [u64; 2] = lanes(layer.randomizer());
-            f.set_all(sig, row, &self.sig.randomizer[theta], &randomizer);
+        f.set(sig, row, &self.sig.e, e);
+        f.set_all(sig, row, &self.sig.randomizer, &randomizer);
 
-            // The message digest, and its digits.
-            let mut message_lanes = vec![pp[0], pp[1], e[theta] | address(TWEAK_MSG, 0, hi, 0), 0];
-            message_lanes.extend(lanes::<4>(&signed).iter().take(signed.len() / 8));
-            message_lanes.extend(randomizer);
-            let out = f.call(
-                gpow(self.msg_requests + w).0,
-                one_block_lanes(&message_lanes),
-                false,
-                false,
-            );
-            let digest = [out[0], out[1]];
-            let native = message_digest(pp_bytes, theta, e[theta] as u32, layer.randomizer(), &signed);
-            assert_eq!(lanes::<2>(&native), digest, "the message digest is leanXMSS's");
-            f.set_all(sig, row, &self.sig.digest[theta], &digest);
-            let digits = codeword(&native).expect("a valid signature's digest is a codeword");
+        // The message digest, and its digits.
+        let mut message_lanes = vec![pp[0], pp[1], e | address(TWEAK_MSG, 0, 0, 0), 0];
+        message_lanes.extend(lanes::<4>(message));
+        message_lanes.extend(randomizer);
+        let out = f.call(
+            gpow(self.msg_requests + w).0,
+            one_block_lanes(&message_lanes),
+            false,
+            false,
+        );
+        let digest = [out[0], out[1]];
+        let native = message_digest(pp_bytes, leaf_index, sig_randomizer(signature), message);
+        assert_eq!(lanes::<2>(&native), digest, "the message digest is leanXMSS's");
+        f.set_all(sig, row, &self.sig.digest, &digest);
+        let digits = codeword(&native).expect("a valid signature's digest is a codeword");
 
-            // The chains, the leaf's sponge over their ends, and the path.
-            let key = [pp[0], pp[1], e[theta] | address(TWEAK_CHAIN, 0, hi, 0)];
-            let starts: Vec<[u64; 2]> = layer.chain_values().iter().map(|v| lanes(v)).collect();
-            let tips = self.chains.fill::<XmssChains>(f, chains, w, &key, &digits, &starts);
-            let mut stream = vec![pp[0], pp[1], e[theta] | address(TWEAK_LEAF, 0, hi, 0), 0];
-            stream.extend(tips.iter().flatten());
-            let ([l0, l1, ..], _) = self.sponge.fill(f, sponge, w, &stream);
-            let leaf = [l0, l1];
+        // The chains, the leaf's sponge over their ends, and the path.
+        let key = [pp[0], pp[1], e | address(TWEAK_CHAIN, 0, 0, 0)];
+        let starts: Vec<[u64; 2]> = sig_chain_values(signature).iter().map(|v| lanes(v)).collect();
+        let tips = self.chains.fill::<XmssChains>(f, chains, w, &key, &digits, &starts);
+        let mut stream = vec![pp[0], pp[1], e | address(TWEAK_LEAF, 0, 0, 0), 0];
+        stream.extend(tips.iter().flatten());
+        let ([l0, l1, ..], _) = self.sponge.fill(f, sponge, w, &stream);
 
-            let mut current = leaf;
-            for (level, sibling) in layer.path().iter().enumerate() {
-                let z = LEVELS as u64 * w + level as u64;
-                let bit = (e[theta] >> level) & 1;
-                let next_index = e[theta] >> (level + 1);
-                let sibling: [u64; 2] = lanes(sibling);
-                let (left, right) = if bit == 0 {
-                    (current, sibling)
-                } else {
-                    (sibling, current)
-                };
-                let node_address = address(TWEAK_NODE, 0, (level as u64 + 1) | hi, next_index);
-                let lanes8 = [pp[0], pp[1], node_address, 0, left[0], left[1], right[0], right[1]];
-                let out = f.call(gpow(self.path_requests + z).0, one_block_lanes(&lanes8), false, false);
-                let parent = [out[0], out[1]];
-                let children: Vec<u8> = [left, right].iter().flatten().flat_map(|l| l.to_le_bytes()).collect();
-                let node_tweak = tweak(TWEAK_NODE, xmss_hi(theta, level as u32 + 1), next_index as u32);
-                assert_eq!(
-                    lanes::<2>(&th(pp_bytes, &node_tweak, &children)),
-                    parent,
-                    "a node is leanXMSS's"
-                );
-                let r = f.row(path);
-                f.set(path, r, &self.path.bit, bit);
-                f.set(path, r, &self.path.next_index, next_index);
-                f.set_all(path, r, &self.path.current, &current);
-                f.set_all(path, r, &self.path.sibling, &sibling);
-                f.set_all(path, r, &self.path.parent, &parent);
-                f.set_all(path, r, &self.path.pp, &pp);
-                current = parent;
-            }
-            if theta == 0 {
-                f.set_all(sig, row, &self.sig.bottom_root, &current);
-                signed = current.iter().flat_map(|l| l.to_le_bytes()).collect();
+        let mut current = [l0, l1];
+        for (level, sibling) in sig_path(signature).iter().enumerate() {
+            let z = LEVELS as u64 * w + level as u64;
+            let bit = (e >> level) & 1;
+            let next_index = e >> (level + 1);
+            let sibling: [u64; 2] = lanes(sibling);
+            let (left, right) = if bit == 0 {
+                (current, sibling)
             } else {
-                assert_eq!([claim[0], claim[1]], current, "the top root is the public key's");
-            }
+                (sibling, current)
+            };
+            let node_address = address(TWEAK_NODE, 0, level as u64 + 1, next_index);
+            let lanes8 = [pp[0], pp[1], node_address, 0, left[0], left[1], right[0], right[1]];
+            let out = f.call(gpow(self.path_requests + z).0, one_block_lanes(&lanes8), false, false);
+            let parent = [out[0], out[1]];
+            let children: Vec<u8> = [left, right].iter().flatten().flat_map(|l| l.to_le_bytes()).collect();
+            let node_tweak = tweak(TWEAK_NODE, level as u32 + 1, next_index as u32);
+            assert_eq!(
+                lanes::<2>(&th(pp_bytes, &node_tweak, &children)),
+                parent,
+                "a node is leanXMSS's"
+            );
+            let r = f.row(path);
+            f.set(path, r, &self.path.bit, bit);
+            f.set(path, r, &self.path.next_index, next_index);
+            f.set_all(path, r, &self.path.current, &current);
+            f.set_all(path, r, &self.path.sibling, &sibling);
+            f.set_all(path, r, &self.path.parent, &parent);
+            f.set_all(path, r, &self.path.pp, &pp);
+            current = parent;
         }
+        assert_eq!([claim[0], claim[1]], current, "the root is the public key's");
     }
 }

@@ -6,5 +6,4 @@ mod negative;
 mod recursion;
 mod sphincs;
 mod toy;
-#[cfg(any())]
 mod xmss;

@@ -5,7 +5,6 @@
 
 use lean_circuit::programs::da::DaCircuit;
 use lean_circuit::programs::sphincs::SphincsCircuit;
-#[cfg(any())] // needs the leanXMSS circuit, not ported to main's one-tree leanXMSS yet
 use lean_circuit::programs::xmss::XmssCircuit;
 use lean_circuit::{CheckError, CircuitWitness, check, prove};
 use lean_da::{BLOB_SYMBOLS, BlobMatrix, DA_MAX_ROWS};
@@ -44,7 +43,6 @@ fn rejected(c: &Circuit, w: &CircuitWitness, public: &[u8; 32], table_name: &str
     );
 }
 
-#[cfg(any())] // needs the leanXMSS circuit, not ported to main's one-tree leanXMSS yet
 fn xmss() -> (XmssCircuit, CircuitWitness, [u8; 32]) {
     let x = XmssCircuit::new(2);
     let signers = aggregation::signers_cache::get_signers::<StableProver>(2)[..2].to_vec();
@@ -103,7 +101,6 @@ fn sphincs_digest_and_index_bits_are_boolean() {
     );
 }
 
-#[cfg(any())] // needs the leanXMSS circuit, not ported to main's one-tree leanXMSS yet
 #[test]
 fn xmss_path_bits_are_boolean() {
     let (x, mut w, public) = xmss();
@@ -122,7 +119,6 @@ fn xmss_path_bits_are_boolean() {
     );
 }
 
-#[cfg(any())] // needs the leanXMSS circuit, not ported to main's one-tree leanXMSS yet
 #[test]
 fn sponges_start_from_the_zero_state() {
     let (x, w, public) = xmss();
@@ -138,7 +134,6 @@ fn sponges_start_from_the_zero_state() {
     }
 }
 
-#[cfg(any())] // needs the leanXMSS circuit, not ported to main's one-tree leanXMSS yet
 #[test]
 fn sponges_end_with_the_padding() {
     let (x, w, public) = xmss();
