@@ -10,6 +10,8 @@
 mod check;
 pub mod programs;
 mod prove;
+// Not built on this branch yet: written against the proof format and the leanXMSS of an older main.
+#[cfg(any())]
 pub mod recursion;
 mod witness;
 

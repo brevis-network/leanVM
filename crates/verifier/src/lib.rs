@@ -443,14 +443,15 @@ mod tests {
     /// An opening of more claims than its grind covers is refused before its challenge.
     #[test]
     fn the_stacked_opening_needs_a_grind_for_its_claims() {
-        let proof = Proof::from_bytes(&[0u8; 8]).expect("empty proof decodes");
-        let claims = |n: usize| -> Vec<StackClaim> { (0..n).map(|_| (Box::new(|_: &[E]| ZERO) as _, ZERO)).collect() };
+        let claims =
+            |n: usize| -> Vec<StackClaim> { (0..n).map(|_| (Box::new(|_: &[E]| E::ZERO) as _, E::ZERO)).collect() };
         let open = |n: usize, bits: u32| {
-            let mut transcript = Transcript::new(&proof, Digest([0; 32]), Digest([0; 32]), true);
+            let mut transcript = Transcript::new(&[], Digest([0; 32]), Digest([0; 32]), true);
             verify_stacked_opening(
                 &mut transcript,
                 Digest([0; 32]),
                 16,
+                1,
                 1,
                 ring_switch::BatchGrind::of(bits),
                 &claims(n),

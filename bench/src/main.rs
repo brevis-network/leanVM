@@ -60,7 +60,8 @@ fn run<P: isa::Prover>(cli: Cli) {
                 "stable",
                 "the circuit proves on the stable prover's pool: pass --prover stable"
             );
-            circuit::run_recursion(n, xmss_per_leaf, leaf_log_inv_rate, cli.log_inv_rate, cli.tracing, plan);
+            let _ = (n, xmss_per_leaf, leaf_log_inv_rate, plan);
+            panic!("the recursion circuit is not ported to this branch: it is being redesigned");
         }
         Command::Circuit { xmss, sphincs, blobs } => {
             assert_eq!(

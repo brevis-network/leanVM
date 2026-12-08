@@ -302,7 +302,15 @@ pub fn verify_circuit_with_iv(
     stack_claims.push(ood);
     let rate = usize::try_from(rate.c0).map_err(|_| VerifierError::PcsInverseRate)?;
     let lanes = crate::layout::committed_lanes(layout.placed_words, layout.stack_log);
-    verify_stacked_opening(&mut transcript, root, layout.stack_log, lanes, rate, grind, &stack_claims)?;
+    verify_stacked_opening(
+        &mut transcript,
+        root,
+        layout.stack_log,
+        lanes,
+        rate,
+        grind,
+        &stack_claims,
+    )?;
     transcript.finish().map(drop)
 }
 

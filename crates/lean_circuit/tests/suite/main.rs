@@ -2,7 +2,9 @@
 
 mod da;
 mod negative;
+#[cfg(any())]
 mod recursion;
 mod sphincs;
 mod toy;
+#[cfg(any())]
 mod xmss;

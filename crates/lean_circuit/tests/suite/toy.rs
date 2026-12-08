@@ -158,17 +158,12 @@ fn a_tampered_proof_is_rejected() {
     let (witness, public) = chain_witness(&circuit, n, [1, 2], false);
     let (proof, _) = prove(&circuit, &witness, &public, 2).expect("proves");
     verify_circuit(&circuit, &public, &proof).expect("verifies");
-    // Every scalar of the stream is bound: flip a few, each alone.
-    for at in [
-        0,
-        3,
-        proof.stream.len() / 3,
-        proof.stream.len() / 2,
-        proof.stream.len() - 1,
-    ] {
+    // Every 16-byte word of the proof is bound, a scalar or part of an opening: flip a bit in a few, each alone.
+    let words = proof.len() / 16;
+    for at in [0, 3, words / 3, words / 2, words - 1] {
         let mut bad = proof.clone();
-        bad.stream[at] += verifier::E::new(1, 0);
-        assert!(verify_circuit(&circuit, &public, &bad).is_err(), "scalar {at}");
+        bad[16 * at] ^= 1;
+        assert!(verify_circuit(&circuit, &public, &bad).is_err(), "word {at}");
     }
 }
 
@@ -181,10 +176,10 @@ fn structure_evaluations_are_checked() {
     let circuit = chain_circuit(n, false);
     let (witness, public) = chain_witness(&circuit, n, [1, 2], false);
     let (proof, _) = prove(&circuit, &witness, &public, 1).expect("proves");
-    let errors: Vec<_> = (0..proof.stream.len())
+    let errors: Vec<_> = (0..proof.len() / 16)
         .map(|at| {
             let mut bad = proof.clone();
-            bad.stream[at] += verifier::E::new(1, 0);
+            bad[16 * at] ^= 1;
             verify_circuit(&circuit, &public, &bad)
         })
         .collect();

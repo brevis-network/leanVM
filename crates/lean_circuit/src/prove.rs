@@ -148,7 +148,7 @@ pub fn prove(
     witness: &CircuitWitness,
     public_input: &[u8; 32],
     log_inv_rate: usize,
-) -> Result<(verifier::Proof, Stats), ProveError> {
+) -> Result<(Vec<u8>, Stats), ProveError> {
     prove_with_iv(circuit, circuit.fiat_shamir_iv(), witness, public_input, log_inv_rate)
 }
 
@@ -168,7 +168,7 @@ pub fn prove_with_iv(
     witness: &CircuitWitness,
     public_input: &[u8; 32],
     log_inv_rate: usize,
-) -> Result<(verifier::Proof, Stats), ProveError> {
+) -> Result<(Vec<u8>, Stats), ProveError> {
     circuit.validate().map_err(|e| ProveError::Malformed(e.0))?;
     if !(verifier::MIN_LOG_INV_RATE..=verifier::MAX_LOG_INV_RATE).contains(&log_inv_rate) {
         return Err(ProveError::InvalidRate(log_inv_rate));
