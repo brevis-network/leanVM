@@ -13,6 +13,7 @@ impl AdditiveNttF64 {
     /// - The domain has `2^log_d` rows and splits into `2^outer_log` equal sub-blocks.
     /// - The buffer is one of them; its index fixes the global block index, and so the twiddle, of each block.
     /// - Layers fuse into radix-8 sweeps, with radix-4 sweeps where a lone radix-2 would be left over.
+    /// - A buffer of more than [`NEAR_WORDS`] words runs one sweep, then each block of the next layer on its own.
     ///
     /// With `live` (sorted), blocks that hold none of those buffer rows are left alone.
     ///
@@ -44,6 +45,16 @@ impl AdditiveNttF64 {
             let block_elems = block_size * num_ntts;
             // A block's index in the whole domain, which picks its twiddle.
             let global = |block_in_buf: usize| sub_idx * num_blocks_in_buf + block_in_buf;
+
+            // Past its first sweep, a large buffer runs each block to its last layer before the next block
+            // starts. From the block size that fits a cache, a block's sweeps then stay in that cache, where
+            // sweeps over the whole buffer would each read it from memory again.
+            if layer > first_layer && live.is_none() && buf.len() > NEAR_WORDS {
+                for (block_in_buf, block) in buf.chunks_exact_mut(block_elems).enumerate() {
+                    self.run_layers(block, None, log_d, num_ntts, layer, layer, global(block_in_buf), None);
+                }
+                return;
+            }
 
             let radix = radix_layers(log_d - layer);
             if radix == 3 {
@@ -104,6 +115,10 @@ impl AdditiveNttF64 {
         }
     }
 }
+
+/// Words of the largest buffer that runs every sweep over all of itself: 32 KiB, which a first-level data
+/// cache holds.
+const NEAR_WORDS: usize = 1 << 12;
 
 /// Call `f` with each block of `1 << log_rows` rows that holds a row of `live` (sorted).
 /// With no `live`, call it with every block of `num_blocks`.
