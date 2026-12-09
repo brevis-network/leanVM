@@ -18,6 +18,7 @@ use verifier::{K, MAX_TABLE_LOG};
 use verifier::E;
 
 use super::ext::{Ext, assert_eq, define};
+use super::flushes::Flushes;
 use super::interp::Program;
 use super::{Bus, Relay, Trace, g_inv, next_ids, row_ids};
 
@@ -68,6 +69,17 @@ pub struct Shape {
     seed: Ext,
     constraints: Ext,
     chain: Ext,
+    /// The flushes' part of the last check: whether the table has flushes; their two sums, the push side's and the
+    /// pull side's; `xi`, which the row reads; the two under the two powers; that under the table's weight; and the
+    /// tables' total before the row.
+    flushed: Expr,
+    forms: [Ext; 2],
+    xi_id: Expr,
+    xi_reads: Expr,
+    xi: Ext,
+    form: Ext,
+    weighted: Ext,
+    total: Ext,
     /// The table's weight in the table sumcheck's last check, which it reads on the relay channel by its height:
     /// where the weights start there, and how often this one was read before.
     weights_id: Expr,
@@ -104,7 +116,19 @@ impl Shape {
         .map(|name| t.committed(name));
         let [constraints, weight, after, seed] =
             ["constraints", "weight", "after", "seed"].map(|name| Ext::committed(&mut t, name));
-        let [first, later] = ["first", "later"].map(|name| t.boolean(name));
+        let [first, later, flushed] = ["first", "later", "flushed"].map(|name| t.boolean(name));
+        let [xi_id, xi_reads] = ["xi id", "xi reads"].map(|name| t.committed(name));
+        let [pushed, pulled, xi, total] =
+            ["pushed", "pulled", "xi", "forms before"].map(|name| Ext::committed(&mut t, name));
+        // A table of no flush has no sums.
+        for limb in pushed.coords().into_iter().chain(pulled.coords()) {
+            t.constrain(&(&(&act + &flushed) * &limb));
+        }
+        // The push side's forms are under `xi^N` and the pull side's under `xi^(N+1)`, `N` the constraints in all:
+        // the last table's seed carries `xi^N`, so here the pull side's take one `xi` more.
+        let form = define(&mut t, "form", &pushed.plus(&xi.times(&pulled)));
+        let weighted = define(&mut t, "weighted form", &weight.times(&form));
+        let total_next = total.plus(&weighted);
         t.constrain(&(&(&first + &act) + &later));
         assert_eq(&mut t, &seed.times(&weight), &after);
         let chain = define(&mut t, "chain", &weight.times(&constraints));
@@ -153,18 +177,23 @@ impl Shape {
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
         let previous_id = t.structure("previous id", row_ids(u64::MAX - 1, 1));
-        let state = |id: Expr, cnt: Expr, word: Expr, index: Expr, later: Expr| {
-            vec![
-                c(bus.sh_wire),
-                id,
-                ret.clone(),
-                cnt,
-                act.clone(),
-                word,
-                index,
-                weights_id.clone(),
-                later,
+        let state = |id: Expr, cnt: Expr, word: Expr, index: Expr, later: Expr, total: &Ext| {
+            [
+                vec![
+                    c(bus.sh_wire),
+                    id,
+                    ret.clone(),
+                    cnt,
+                    act.clone(),
+                    word,
+                    index,
+                    weights_id.clone(),
+                    later,
+                    xi_id.clone(),
+                ],
+                total.coords().to_vec(),
             ]
+            .concat()
         };
         t.pull(
             "shape: state",
@@ -174,6 +203,7 @@ impl Shape {
                 before_word.clone(),
                 index.clone(),
                 later.clone(),
+                &total,
             ),
         );
         t.flush(
@@ -185,22 +215,30 @@ impl Shape {
                 packed(&greatest),
                 &index * gpow(1),
                 Expr::one(),
+                &total_next,
             ),
             Some(&cont),
         );
-        // The last check comes back up the rows: a table takes what the tables after it leave, the last table what
-        // the flushes' forms leave, and the first hands the whole to the caller.
+        // The table's flushes' sums, from the flushes' rows, and `xi` on the relay channel.
+        t.flush(
+            Direction::Pull,
+            "shape: table's forms".into(),
+            Flushes::forms(bus, &ret, index.clone(), &pushed, &pulled),
+            Some(&flushed),
+        );
+        t.pull("shape: xi", Relay::at(bus, &xi_id, xi_reads.clone(), &xi));
+        t.push("shape: xi back", Relay::at(bus, &xi_id, &xi_reads * gpow(1), &xi));
+        // The tables' total is what the last table's constraints start from.
+        for (own, whole) in after.coords().iter().zip(total_next.coords()) {
+            t.constrain(&(&last * &(own + &whole)));
+        }
+        // The last check comes back up the rows: a table takes what the tables after it leave, the last table the
+        // flushes' total, and the first hands the whole to the caller.
         t.flush(
             Direction::Pull,
             "shape: from the table after".into(),
             [vec![c(bus.sh_back), id], after.coords().to_vec()].concat(),
             Some(&cont),
-        );
-        t.flush(
-            Direction::Pull,
-            "shape: the forms".into(),
-            Self::forms(bus, &ret, &after),
-            Some(&last),
         );
         t.flush(
             Direction::Push,
@@ -269,6 +307,14 @@ impl Shape {
             seed,
             constraints,
             chain,
+            flushed,
+            forms: [pushed, pulled],
+            xi_id,
+            xi_reads,
+            xi,
+            form,
+            weighted,
+            total,
             weights_id,
             weight_reads,
             weight,
@@ -276,8 +322,8 @@ impl Shape {
     }
 
     /// The tuple that calls the table at row `entry` for the caller `ret`, over `count` tables: the tables' weights
-    /// are on the relay channel from the identifier `weights_id` on, by height.
-    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr, weights_id: Expr) -> Vec<Expr> {
+    /// are on the relay channel from the identifier `weights_id` on, by height, and `xi` at `xi_id`.
+    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr, weights_id: Expr, xi_id: Expr) -> Vec<Expr> {
         vec![
             Expr::constant(bus.sh_wire),
             entry.clone(),
@@ -288,12 +334,10 @@ impl Shape {
             Expr::one(),
             weights_id,
             Expr::zero(),
+            xi_id,
+            Expr::zero(),
+            Expr::zero(),
         ]
-    }
-
-    /// The tuple that gives the rows of the caller `ret` what the flushes' forms leave the last check.
-    pub fn forms(bus: &Bus, ret: &Expr, forms: &Ext) -> Vec<Expr> {
-        [vec![Expr::constant(bus.sh_forms), ret.clone()], forms.coords().to_vec()].concat()
     }
 
     /// The tuple that hands the caller `ret` the last check's value.
@@ -316,8 +360,8 @@ impl Shape {
     }
 
     /// Walk a child's tables for the caller `ret`: `chain` holds, a table, what the tables after it leave the last
-    /// check, its seed, and what its constraints' rows hand back; `weights` the tables' weights by height, on the
-    /// relay channel.
+    /// check, its seed, and what its constraints' rows hand back; `forms` a table's flushes' two sums, where it has
+    /// flushes; `weights` the tables' weights by height, on the relay channel; `xi` the relay's read of it.
     /// Returns the greatest height, each table's weight, and the last check's value.
     ///
     /// # Panics
@@ -329,8 +373,11 @@ impl Shape {
         ret: u64,
         tables: &[TableShape],
         chain: &[(E, E, E)],
+        forms: &[Option<[E; 2]>],
         weights: &mut Relay,
+        xi: &mut dyn FnMut() -> (u64, u64, E),
     ) -> (usize, Vec<E>, E) {
+        let mut total = E::ZERO;
         let mut own = Vec::with_capacity(tables.len());
         let mut terminal = E::ZERO;
         assert_eq!(tables.len(), chain.len(), "a link a table");
@@ -375,6 +422,22 @@ impl Shape {
             row.set_ext(&self.chain, weight * constraints);
             if i == 0 {
                 terminal = weight * constraints;
+            }
+            let (xi_id, xi_reads, xi) = xi();
+            let [pushed, pulled] = forms[i].unwrap_or([E::ZERO; 2]);
+            let form = pushed + xi * pulled;
+            row.set(&self.flushed, u64::from(forms[i].is_some()));
+            row.set_ext(&self.forms[0], pushed);
+            row.set_ext(&self.forms[1], pulled);
+            row.set(&self.xi_id, xi_id);
+            row.set(&self.xi_reads, xi_reads);
+            row.set_ext(&self.xi, xi);
+            row.set_ext(&self.form, form);
+            row.set_ext(&self.weighted, weight * form);
+            row.set_ext(&self.total, total);
+            total += weight * form;
+            if i + 1 == tables.len() {
+                assert_eq!(total, after, "the flushes' total, which the last table starts from");
             }
             row.set(&self.weights_id, weights.id(0));
             row.set(&self.weight_reads, reads);

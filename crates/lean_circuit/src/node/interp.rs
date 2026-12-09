@@ -30,7 +30,7 @@ use super::{Bus, Relay, Trace, g_inv, next_ids, row_ids};
 pub const SPECIALS: usize = (1 << BUS_BITS) + 4;
 pub const ONE_BETA: usize = 0;
 pub const BETA: usize = 1 << BUS_BITS;
-const XI: usize = (1 << BUS_BITS) + 2;
+pub const XI: usize = (1 << BUS_BITS) + 2;
 const ONE: usize = (1 << BUS_BITS) + 3;
 
 /// The place of the bus's weight `j`.
