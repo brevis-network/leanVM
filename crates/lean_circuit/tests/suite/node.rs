@@ -222,3 +222,78 @@ fn node_cost() {
         );
     }
 }
+
+/// The cost of a node over a node's proof, as far as the node goes: the child is the node's own proof over a leaf of
+/// the benchmark's size. Nothing of a child's kind is checked yet, so the walk takes it as it takes a leaf's.
+/// `cargo test --release -p lean_circuit node_over_node_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, not a check"]
+fn node_over_node_cost() {
+    let below = Node::new(2);
+    let leaf = leaf(1300);
+    let first = below.instance(&leaf.child());
+    let (proof, _) = prove_kind(
+        below.kind.iv(),
+        &first.params,
+        &first.circuit,
+        &first.witness,
+        &first.public,
+        1,
+    )
+    .expect("the node proves");
+    let header = verifier::circuit::instance_header(&first.params).len();
+    let layout = CircuitLayout::new(&first.circuit).expect("a node's layout");
+    println!(
+        "child: a node's proof over a leaf of 1300 signatures, {} bytes, stack 2^{}, bus depth {}",
+        proof.len(),
+        layout.stack_log,
+        bus_depth(&first.circuit)
+    );
+    // The child's proof is at rate 1/2: the node above it is the kind that walks that rate.
+    let above = Node::new(1);
+    let child = ChildProof {
+        circuit: &first.circuit,
+        iv: instance_iv(below.kind.iv(), &first.params),
+        public_input: first.public,
+        proof: &proof[header..],
+    };
+    let instance = above.instance(&child);
+    check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
+    let mut total = 0;
+    for (t, table) in instance.circuit.tables.iter().enumerate() {
+        let committed = instance.witness.tables[t]
+            .columns
+            .iter()
+            .filter(|c| !c.is_empty())
+            .count();
+        println!(
+            "  {:<28} rows {:>6}  committed {:>4}  cells {:>8}",
+            table.name,
+            table.rows,
+            committed,
+            table.rows as usize * committed
+        );
+        total += table.rows as usize * committed;
+    }
+    println!(
+        "  committed cells {total}, Keccak calls {}",
+        instance.witness.keccak.len()
+    );
+    let started = std::time::Instant::now();
+    let (proof, stats) = prove_kind(
+        above.kind.iv(),
+        &instance.params,
+        &instance.circuit,
+        &instance.witness,
+        &instance.public,
+        1,
+    )
+    .expect("the node proves");
+    println!(
+        "  proof {} bytes in {:.3} s, stack 2^{}, bus leaves {}",
+        proof.len(),
+        started.elapsed().as_secs_f64(),
+        stats.stack_log,
+        stats.bus_leaves
+    );
+}
