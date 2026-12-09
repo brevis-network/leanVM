@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 501c89f627..020ad9a490 100644
+index cedf00ab2a..16810af848 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1071,6 +1071,7 @@ dependencies = [
+@@ -1094,6 +1094,7 @@ dependencies = [
   "keccak256",
   "rand",
   "stable_parallel",
@@ -11,10 +11,10 @@ index 501c89f627..020ad9a490 100644
  ]
  
 diff --git a/bench/src/benchmark.rs b/bench/src/benchmark.rs
-index f7e19edfe7..eb4bcd75d8 100644
+index 4a620769cd..fe7955dde4 100644
 --- a/bench/src/benchmark.rs
 +++ b/bench/src/benchmark.rs
-@@ -116,6 +116,12 @@ pub fn run_aggregation<P: Prover>(
+@@ -117,6 +117,12 @@ pub fn run_aggregation<P: Prover>(
          let _quiet = (!last).then(bench_harness::suppress_tracing);
          assert!(sig.verify(&claims), "the leaf aggregate verifies");
      });
@@ -27,7 +27,7 @@ index f7e19edfe7..eb4bcd75d8 100644
      drop(trace_span);
  
      let mut inputs = Vec::new();
-@@ -194,6 +200,7 @@ pub fn run_recursion<P: Prover>(
+@@ -195,6 +201,7 @@ pub fn run_recursion<P: Prover>(
          let _quiet = (!last).then(bench_harness::suppress_tracing);
          assert!(sig.verify(&claims), "the recursive aggregate verifies");
      });
@@ -97,6 +97,98 @@ index a2587ada3b..673e1cc7cd 100644
      fn send(&mut self, [c0, c1]: [u64; 2]) {
          self.proof.extend(verifier::E::new(c0, c1).to_bytes());
      }
+diff --git a/crates/lean_circuit/src/prove.rs b/crates/lean_circuit/src/prove.rs
+index cb547b8810..004b21a6f3 100644
+--- a/crates/lean_circuit/src/prove.rs
++++ b/crates/lean_circuit/src/prove.rs
+@@ -177,6 +177,7 @@ pub fn prove_with_iv(
+     let stats = Stats::of(circuit, &layout);
+     let mu = layout.stack_log;
+     let n_lanes = (layout.placed_words as usize).div_ceil(1 << (mu - LOG_BATCH)).max(1);
++    count_layout(circuit, &layout, n_lanes, log_inv_rate);
+ 
+     // The global columns: table `t`'s from `bases[t]`.
+     let bases: Vec<usize> = circuit
+@@ -285,6 +286,11 @@ pub fn prove_with_iv(
+         ps.grind(fiat_shamir::grinding_bits(n_powers as u128 - 1));
+         let xi = ps.sample();
+         let pows = primitives::field::powers(xi, n_powers);
++        tracing::info!(
++            "[count] air_powers powers={} constraint_powers={n_constraints} bus_powers={}",
++            pows.len(),
++            verifier::N_BUS_TREES
++        );
+         let mut offset = 0;
+         let airs: Vec<Air> = circuit
+             .tables
+@@ -335,5 +341,66 @@ pub fn prove_with_iv(
+     drop(columns);
+     stack.shrink_to_fit();
+     crate::stage!("PCS open", || pcs::open(&mut ps, committed, stack, &claims, &ring));
+-    Ok((ps.into_proof(), stats))
++    let (scalars, merkle_bytes) = ps.proof_counts();
++    let proof = ps.into_proof();
++    tracing::info!(
++        "[count] proof scalars={scalars} merkle_bytes={merkle_bytes} bytes={}",
++        proof.len()
++    );
++    Ok((proof, stats))
++}
++
++/// A measurement probe: the circuit's layout as [`prove_with_iv`] holds it, in one `[count] circuit` event and one
++/// `[count] circuit_table` event a table.
++fn count_layout(circuit: &Circuit, layout: &CircuitLayout, n_lanes: usize, log_inv_rate: usize) {
++    let kinds = |t: &Table, kind: fn(&Column) -> bool| t.columns.iter().filter(|c| kind(c)).count();
++    let placed = |t: usize| layout.placements[t].iter().flatten().count();
++    let spare = |t: usize| {
++        if t != circuit.keccak.table {
++            return 0;
++        }
++        let committed = kinds(&circuit.tables[t], |c| matches!(c, Column::Committed));
++        committed.min(verifier::layout::QKECCAK_SPARE)
++    };
++    tracing::info!(
++        "[count] circuit tables={} keccak_table={} stack_log={} lanes={n_lanes} committed_len={} placed_words={} \
++         columns={} placed_columns={} log_inv_rate={log_inv_rate} qkeccak_vars={} structure_words={} \
++         keccak_out_words={}",
++        circuit.tables.len(),
++        circuit.keccak.table,
++        layout.stack_log,
++        n_lanes << (layout.stack_log - LOG_BATCH),
++        layout.placed_words,
++        circuit.tables.iter().map(Table::width).sum::<usize>(),
++        (0..circuit.tables.len()).map(placed).sum::<usize>(),
++        layout.keccak.0.variables,
++        circuit
++            .tables
++            .iter()
++            .map(|t| kinds(t, |c| matches!(c, Column::Structure(_))) << t.log_height)
++            .sum::<usize>(),
++        circuit
++            .tables
++            .iter()
++            .map(|t| kinds(t, |c| matches!(c, Column::KeccakOut(_))) << t.log_height)
++            .sum::<usize>(),
++    );
++    for (t, table) in circuit.tables.iter().enumerate() {
++        let flushes = |d: Direction| table.flushes.iter().filter(|f| f.direction == d).count();
++        tracing::info!(
++            "[count] circuit_table table={t} tau={} rows={} columns={} committed={} structure={} placed_columns={} \
++             spare_columns={} push={} pull={} gated={} constraints={}",
++            table.log_height,
++            table.rows,
++            table.width(),
++            kinds(table, |c| matches!(c, Column::Committed)),
++            kinds(table, |c| matches!(c, Column::Structure(_))),
++            placed(t),
++            spare(t),
++            flushes(Direction::Push),
++            flushes(Direction::Pull),
++            table.flushes.iter().filter(|f| f.gate.is_some()).count(),
++            table.constraints.len()
++        );
++    }
+ }
 diff --git a/crates/stable_prover/keccak_gkr/src/layer.rs b/crates/stable_prover/keccak_gkr/src/layer.rs
 index 4d6606c37a..72dd825217 100644
 --- a/crates/stable_prover/keccak_gkr/src/layer.rs
@@ -251,10 +343,10 @@ index cb1f818b15..0bba479635 100644
          // At a zero coordinate the claim is `h(0)` alone, so `h(1)` is summed over the rows the variable sets to 1.
          let one = claim.point[i].is_zero().then(|| {
 diff --git a/crates/stable_prover/lean_vm_core/src/constraints.rs b/crates/stable_prover/lean_vm_core/src/constraints.rs
-index f2dc9adb39..f4672c97d5 100644
+index b7ed2f0192..302063204c 100644
 --- a/crates/stable_prover/lean_vm_core/src/constraints.rs
 +++ b/crates/stable_prover/lean_vm_core/src/constraints.rs
-@@ -127,6 +127,12 @@ pub(crate) fn prove(airs: &[Air<'_>], zeta: &[F128], ps: &mut ProverState) -> Ve
+@@ -127,6 +127,12 @@ pub fn prove(airs: &[Air<'_>], zeta: &[F128], ps: &mut ProverState) -> Vec<Claim
          .collect();
      // One eq table over the variables still free serves every joined table.
      let mut eqr = eq_table(&zeta[..n.saturating_sub(1)]);
@@ -267,7 +359,7 @@ index f2dc9adb39..f4672c97d5 100644
      let mut chi = vec![F128::ZERO; n];
      // `claim` and the waiting tables' slope `u = k·Σσ` start at zero, not at the target `Σσ` over every table: both
      // then sit `k·target` off, and only `claim + u` reaches a sent coefficient (the linear one is not sent), so the
-@@ -146,10 +152,25 @@ pub(crate) fn prove(airs: &[Air<'_>], zeta: &[F128], ps: &mut ProverState) -> Ve
+@@ -146,10 +152,25 @@ pub fn prove(airs: &[Air<'_>], zeta: &[F128], ps: &mut ProverState) -> Vec<Claim
          claim = poly_eval(&h, r);
          u *= r;
          chi[m] = r;
@@ -294,7 +386,7 @@ index f2dc9adb39..f4672c97d5 100644
              } else {
                  t.weight *= r;
              }
-@@ -160,11 +181,19 @@ pub(crate) fn prove(airs: &[Air<'_>], zeta: &[F128], ps: &mut ProverState) -> Ve
+@@ -160,11 +181,19 @@ pub fn prove(airs: &[Air<'_>], zeta: &[F128], ps: &mut ProverState) -> Vec<Claim
      crate::stage!("Constraint evals", || {
          tables
              .iter()
@@ -411,7 +503,7 @@ index 60e946f5a5..e3e4a10fff 100644
  
  /// Everything the PCS has to open, in the order that feeds the batch's weights:
 diff --git a/crates/stable_prover/lean_vm_core/src/gkr.rs b/crates/stable_prover/lean_vm_core/src/gkr.rs
-index d701d8c912..6fdf5420ac 100644
+index 1168f807ab..f366fd26e3 100644
 --- a/crates/stable_prover/lean_vm_core/src/gkr.rs
 +++ b/crates/stable_prover/lean_vm_core/src/gkr.rs
 @@ -18,9 +18,12 @@ use std::ops::Range;
@@ -428,7 +520,7 @@ index d701d8c912..6fdf5420ac 100644
  /// Runs of rows known to be the identity, sorted and disjoint.
  pub(crate) type Ones = Vec<Range<usize>>;
  
-@@ -66,6 +69,12 @@ pub(crate) fn prove_products(
+@@ -70,6 +73,12 @@ pub(crate) fn prove_products(
          }
          levels
      });
@@ -441,7 +533,7 @@ index d701d8c912..6fdf5420ac 100644
      let tops = levels.each_mut().map(|levels| {
          let (mut top, _) = levels.pop().unwrap();
          top.resize(1 << (mu % 2), F128::ONE);
-@@ -78,28 +87,43 @@ pub(crate) fn prove_products(
+@@ -82,28 +91,43 @@ pub(crate) fn prove_products(
      let (mut point, mut values) = (Vec::new(), roots);
  
      if mu % 2 == 1 {
@@ -489,7 +581,7 @@ index d701d8c912..6fdf5420ac 100644
          let (u0, u1) = (ps.sample(), ps.sample());
          values = children
              .each_ref()
-@@ -215,7 +239,7 @@ impl Layer {
+@@ -219,7 +243,7 @@ impl Layer {
              // `c1 = (q(0) + q(1)) + c2 + c3 + c4`: the claim fixes `c0`, so only `c1..c4` travel.
              coeffs[0] = coeffs.iter().copied().sum();
              ps.add_scalars(&coeffs);
@@ -499,13 +591,13 @@ index d701d8c912..6fdf5420ac 100644
              chi.push(r);
              let next = (j + 1 < rounds).then(|| SplitEq::new(&point[j + 2..]));
 diff --git a/crates/stable_prover/lean_vm_core/src/keccak.rs b/crates/stable_prover/lean_vm_core/src/keccak.rs
-index cc82388f5d..b061532a08 100644
+index ff0721ec4a..642d934412 100644
 --- a/crates/stable_prover/lean_vm_core/src/keccak.rs
 +++ b/crates/stable_prover/lean_vm_core/src/keccak.rs
-@@ -83,6 +83,11 @@ pub(crate) struct Reduction {
+@@ -83,6 +83,11 @@ pub struct Reduction {
  impl Reduction {
      /// Rebuild the witness from `q_keccak`, the whole committed column, and run the reduction.
-     pub(crate) fn prove(self, ps: &mut ProverState, q_keccak: &[F64], output: &OutputClaim) -> Openings {
+     pub fn prove(self, ps: &mut ProverState, q_keccak: &[F64], output: &OutputClaim) -> Openings {
 +        tracing::info!(
 +            "[count] keccak_reduction steps={} q_keccak_len={}",
 +            self.steps,
@@ -515,19 +607,19 @@ index cc82388f5d..b061532a08 100644
              tracing::info_span!("Witness").in_scope(|| Witness::from_committed(self.shape, self.steps, q_keccak));
          witness.prove(ps, q_keccak, output)
 diff --git a/crates/stable_prover/lean_vm_core/src/leaf.rs b/crates/stable_prover/lean_vm_core/src/leaf.rs
-index e2d2b25c56..cf88df0a64 100644
+index 5376fb779a..736e990156 100644
 --- a/crates/stable_prover/lean_vm_core/src/leaf.rs
 +++ b/crates/stable_prover/lean_vm_core/src/leaf.rs
-@@ -137,6 +137,8 @@ pub(crate) fn prove_balance(
-         .chunks_exact(stacked_bytecode.len() >> BUS_BITS)
-         .collect();
+@@ -170,6 +170,8 @@ pub fn prove_balance_of(
+         cast_slice(bytecode).chunks_exact(bytecode.len() >> BUS_BITS).collect()
+     });
      let mut layouts = blocks.map(layout);
-+    // For the `bus_side` probe: each tree's own depth, the count tree's being raised to the push tree's below.
++    // For the `bus_side` probe: each tree's own depth, before the trees are raised to a common one.
 +    let depths = layouts.each_ref().map(|layout| layout.mu);
-     let mu = layouts[0].mu;
-     assert_eq!(
-         layouts[1].mu, mu,
-@@ -170,6 +172,18 @@ pub(crate) fn prove_balance(
+     // The VM's push and pull blocks are paired, so their depths match; a circuit's need not, and the deeper sets the
+     // trees' common depth.
+     let mu = layouts[0].mu.max(layouts[1].mu);
+@@ -203,6 +205,18 @@ pub fn prove_balance_of(
          .each_ref()
          .map(|tree| build_leaves(tree, cols, &public)));
      let ones = trees.each_ref().map(padding_runs);
@@ -546,21 +638,23 @@ index e2d2b25c56..cf88df0a64 100644
      let (zeta, _) = crate::stage!("Bus GKR", || gkr::prove_products(leaves, ones, ps));
  
      let mut claims = Vec::new();
-@@ -178,7 +192,12 @@ pub(crate) fn prove_balance(
-         for (tree, forms) in trees.iter().zip(&mut forms) {
-             decompose(tree, cols, &zeta, forms, &mut claims, ps);
+@@ -213,8 +227,14 @@ pub fn prove_balance_of(
+             decompose(tree, cols, &zeta, tables, forms, &mut claims, ps);
          }
--        prove_bytecode_share(blocks[0], &public, &zeta, &alpha, ps);
+         if bytecode.is_some() {
+-            prove_bytecode_share(blocks[0], &public, &zeta, &alpha, ps);
++            tracing::info_span!("Bytecode share")
++                .in_scope(|| prove_bytecode_share(blocks[0], &public, &zeta, &alpha, ps));
+         }
 +        tracing::info!(
 +            "[count] bus_decompose column_evals={} point_lens={}",
 +            claims.len(),
 +            primitives::count_list(claims.iter().map(|claim| claim.point.len()))
 +        );
-+        tracing::info_span!("Bytecode share").in_scope(|| prove_bytecode_share(blocks[0], &public, &zeta, &alpha, ps));
      });
      BusProof {
          claims,
-@@ -415,8 +434,16 @@ fn prove_bytecode_share(push: &[Block], public: &[&[F64]], zeta: &[F128], alpha:
+@@ -492,8 +512,16 @@ fn prove_bytecode_share(push: &[Block], public: &[&[F64]], zeta: &[F128], alpha:
          })
          .collect();
      ps.add_scalar(alpha.iter().zip(&slots).map(|(&a, &p)| a * p).sum());
@@ -614,7 +708,7 @@ index 45d67c7b98..d539561d14 100644
      }
  
 diff --git a/crates/stable_prover/pcs/src/stack_open.rs b/crates/stable_prover/pcs/src/stack_open.rs
-index a49401e9ae..b0cdec9b6d 100644
+index 0266ba7ccb..68d0fc1cdd 100644
 --- a/crates/stable_prover/pcs/src/stack_open.rs
 +++ b/crates/stable_prover/pcs/src/stack_open.rs
 @@ -18,7 +18,7 @@
@@ -635,12 +729,12 @@ index a49401e9ae..b0cdec9b6d 100644
      let low_point = ps.sample_vec(log_n);
      ps.add_scalar(tracing::info_span!("OOD").in_scope(|| mle_eval_par(stack, &low_point)));
      Committed {
-@@ -119,9 +119,19 @@ pub fn open(
-     }
-     assert!(ring.points.len() + point_claims.len() <= MAX_STACKED_CLAIMS);
-     // One grind covers the map's challenges and lambda: one verifier message.
--    ps.grind(BATCH_GRINDING_BITS);
-+    grind(ps, "stack_batch", BATCH_GRINDING_BITS);
+@@ -124,9 +124,19 @@ pub fn open(
+     // every leanVM proof has, it is `BATCH_GRINDING_BITS`.
+     let bits = verifier::batch_grinding_bits(claims);
+     debug_assert!(claims > MAX_STACKED_CLAIMS || bits == BATCH_GRINDING_BITS);
+-    ps.grind(bits);
++    grind(ps, "stack_batch", bits);
      let phi = ring_switch::coordinate_weights(&std::array::from_fn(|_| ps.sample()));
      let lambdas = powers(ps.sample(), ring.points.len() + point_claims.len());
 +    tracing::info!(

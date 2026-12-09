@@ -27,6 +27,7 @@ The files are in `bench/cost_model/`.
 | `extract.py` | From a benchmark log to a `run.json`: the span tree, the probe events and the report lines. It checks the anchors of the run. |
 | `verify.py` | Checks the formulas against the probes, integer for integer. |
 | `calib.py` | From timed runs to the calibration constants, with their spread, coverage and portability. |
+| `circuit.py` | The same three layers for a leanCircuit proof: its shape from the circuit's structure, the operation counts, the checks against the probes. |
 | `probe/count.patch` | The counting probe: a patch to leanVM that prints the sizes that the steps of the stable prover process. |
 | `tools/run_matrix.sh` | Runs the run matrix: every configuration, on both provers, several times. |
 | `tools/calibrate.sh` | Calibrates a device in one command. |
@@ -87,6 +88,22 @@ For example, `--set params.keccak_depth=24 --set table.KECCAK.stacked=35` change
 
 Section 1 of the comparison marks each shape quantity that crosses a power of two. `log_qkeccak` follows the height of the KECCAK table and is marked with it.
 
+## Price a circuit
+
+`circuit.py` does for a leanCircuit proof what `cost.py` does for a VM proof. Its input is the circuit's structure, which the benchmark prints without proving anything:
+
+```
+cargo leanvm-bench --prover stable circuit --xmss 1400 --describe > .build/circuit.json
+python3 bench/cost_model/circuit.py --circuit .build/circuit.json --log-inv-rate 2 \
+    --calib bench/cost_model/calib/m3pro-4t-stable.json --calib bench/cost_model/calib/m3pro-4t-circuit.json
+```
+
+- The structure lists, per table, its rows, its height, its columns by kind, the terms of its structure columns, and the monomials of its constraints and of its flushes' coordinates. `circuit.py` derives the proof's shape from it: the stack, the bus's trees, each table's summand as the table sumcheck groups it, the claims of the stacked opening, the scalars in the proof.
+- A circuit's proof runs the VM's protocol, so the rows from the commitment on are `cost.py`'s and take the VM's constants. The witness of a circuit has a step of its own, the structure columns, whose constant is in the device's `-circuit.json` file.
+- With `--log`, `circuit.py` also checks the shape against the probes of a traced run, entry by entry, as `verify.py` does for a VM run, and sets each stage's predicted time beside its span.
+
+The module's docstring lists how a circuit's layout differs from the VM's.
+
 ## Calibration files
 
 | Files | Device | Threads |
@@ -108,7 +125,7 @@ A calibration file also records how well its constants predict:
 
 ## Get a log with the counting probe
 
-`probe/count.patch` adds `[count]` events and a few spans to the stable prover, a `[count] stats` event to the benchmark, and one read-only method to the prover's transcript.
+`probe/count.patch` adds `[count]` events and a few spans to the stable prover, a `[count] stats` event to the benchmark, and one read-only method to the prover's transcript. It also adds `[count] circuit` and `[count] circuit_table` events to leanCircuit's prover.
 
 1. Apply the patch and build the benchmark:
 
