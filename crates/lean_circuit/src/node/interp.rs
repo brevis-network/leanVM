@@ -1,90 +1,193 @@
-//! A child's constraints at the table sumcheck's point in the node: a row a term.
+//! A child's constraints and flushes at the table sumcheck's point in the node: a row a multiplication.
 //!
-//! The table sumcheck leaves each table its constraints at the point, batched by the powers of `xi`:
-//! `sum_i xi^i C_i(e)`, `e` the table's evaluations.
-//! A constraint is a sum of terms, each a constant times one or two evaluations, so the sum is a program of
-//! multiplications: a row multiplies two values and adds the product, under the term's constant, to a running sum.
-//! Between two constraints a row multiplies the running sum by `xi`, which is Horner's rule from the last constraint
-//! to the first. At a table's end the row hands the sum out and the next starts from zero.
+//! The table sumcheck leaves each table two kinds of values at the point, in the table's evaluations `e`:
+//! its constraints, batched by the powers of `xi`, `sum_i xi^i C_i(e)`; and each of its flushes' leaves, the
+//! fingerprint `beta + sum_j w_j coord_j(e)` of the flush's tuple, or `1 + gate (1 + fingerprint)` under a gate.
+//! Constraints and coordinates are sums of terms, each a constant times one or two evaluations, so all of it is a
+//! program of multiplications.
 //!
-//! The values are on the relay channel: the child's evaluations by their columns' indices, and beside them `xi` and
-//! the constant one, which a term of one evaluation or none multiplies by.
+//! A row multiplies two values and adds the product, under a constant, to one of two running values or to both.
+//! The first, the sum, gathers a constraint's terms; between two constraints a row multiplies it by `xi`, which is
+//! Horner's rule from a table's last constraint to its first, and at the table's end the row hands it out.
+//! The second, the leaf, gathers a flush's fingerprint a coordinate at a time, each under its weight; a coordinate of
+//! several terms goes through the sum first. At the flush's end the row hands the leaf out.
+//!
+//! The values are on the relay channel: the child's evaluations by their columns' indices, and beside them the bus's
+//! weights and `beta`, `xi`, and the constant one, which a term of one evaluation or none multiplies by.
 //!
 //! Not sound yet: the program, which is the child's kind's, is free values here. It is to be the table's structure
 //! columns, whose claims a parent defers.
 
 use verifier::circuit::{Circuit, Count, Direction, Expr, Monomial, TableBuilder, TableKind, gpow};
+use verifier::layout::BUS_BITS;
 use verifier::{E, K};
 
 use super::ext::{Ext, define};
 use super::{Bus, Relay, Trace, g_inv, next_ids, row_ids};
 
+/// The values beside a child's evaluations, by their place among them: the bus's weights past the first and `beta`,
+/// as the sampling loop draws them, then the first weight, `xi` and the constant one.
+pub const SPECIALS: usize = (1 << BUS_BITS) + 3;
+const BETA: usize = (1 << BUS_BITS) - 1;
+const XI: usize = (1 << BUS_BITS) + 1;
+const ONE: usize = (1 << BUS_BITS) + 2;
+
+/// The place of the bus's weight `j`.
+const fn weight(j: usize) -> usize {
+    if j == 0 { 1 << BUS_BITS } else { j - 1 }
+}
+
+/// A value a row reads on the relay channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value {
+    /// The evaluation of that index among the child's.
+    Evaluation(usize),
+    /// The value of that place beside them.
+    Special(usize),
+}
+
 /// What a row multiplies first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum First {
-    /// The running sum: the row is between two constraints, and the other value is `xi`.
+    /// The running sum.
     Sum,
-    /// The constant one.
-    One,
-    /// The evaluation of that index among the child's.
-    Evaluation(usize),
+    /// The running leaf.
+    Leaf,
+    /// A value it reads.
+    Read(Value),
 }
 
-/// A row of a child's program: the two values it multiplies, the second an evaluation or the constant one, the
-/// constant the product is under, and whether the row ends its table.
+/// What a row hands out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ends {
+    Nothing,
+    /// Its table's constraints, the sum.
+    Table,
+    /// A flush's leaf.
+    Flush,
+}
+
+/// A row of a child's program: the two values it multiplies; the constants the product is added under, to the sum
+/// and to the leaf; whether each goes on from its value or from zero; and what the row hands out.
 #[derive(Clone, Copy, Debug)]
 pub struct Step {
     pub first: First,
-    pub second: Option<usize>,
-    pub constant: K,
-    pub ends: bool,
+    pub second: Value,
+    pub to_sum: K,
+    pub to_leaf: K,
+    pub keep_sum: bool,
+    pub keep_leaf: bool,
+    pub ends: Ends,
 }
 
-/// The program of `circuit`'s constraints: each table's from its last constraint to its first.
+impl Step {
+    const fn new(first: First, second: Value) -> Self {
+        Self {
+            first,
+            second,
+            to_sum: K(0),
+            to_leaf: K(0),
+            keep_sum: true,
+            keep_leaf: true,
+            ends: Ends::Nothing,
+        }
+    }
+}
+
+/// A term's two values: the constant one stands for an evaluation it lacks.
+fn operands(monomial: Monomial, offset: usize) -> (Value, Value) {
+    let one = Value::Special(ONE);
+    match monomial {
+        Monomial::One => (one, one),
+        Monomial::Linear(a) => (Value::Evaluation(offset + a), one),
+        Monomial::Quadratic(a, b) => (Value::Evaluation(offset + a), Value::Evaluation(offset + b)),
+    }
+}
+
+/// The program of `circuit`'s flushes and constraints: a table at a time, its flushes' leaves, then its constraints
+/// from the last to the first.
 pub fn program(circuit: &Circuit) -> Vec<Step> {
+    let one = Value::Special(ONE);
     let mut steps = Vec::new();
     let mut offset = 0;
     for table in &circuit.tables {
+        for flush in &table.flushes {
+            let start = steps.len();
+            for (j, coord) in flush.coords.iter().enumerate() {
+                let under = Value::Special(weight(j));
+                match coord.terms() {
+                    [] => {}
+                    // A coordinate of one evaluation or none goes under its weight at once.
+                    &[(monomial, constant)] if !matches!(monomial, Monomial::Quadratic(..)) => {
+                        let (value, _) = operands(monomial, offset);
+                        steps.push(Step {
+                            to_leaf: constant,
+                            ..Step::new(First::Read(value), under)
+                        });
+                    }
+                    terms => {
+                        for (i, &(monomial, constant)) in terms.iter().enumerate() {
+                            let (first, second) = operands(monomial, offset);
+                            steps.push(Step {
+                                to_sum: constant,
+                                keep_sum: i > 0,
+                                ..Step::new(First::Read(first), second)
+                            });
+                        }
+                        steps.push(Step {
+                            to_leaf: K(1),
+                            ..Step::new(First::Sum, under)
+                        });
+                    }
+                }
+            }
+            // The fingerprint is `beta` more; a gate takes one more than it, times the gate, plus one.
+            let plus = |second: Value| Step {
+                to_leaf: K(1),
+                ..Step::new(First::Read(one), second)
+            };
+            steps.push(plus(Value::Special(BETA)));
+            if let Some(gate) = flush.gate {
+                steps.push(plus(one));
+                steps.push(Step {
+                    to_leaf: K(1),
+                    keep_leaf: false,
+                    ..Step::new(First::Leaf, Value::Evaluation(offset + gate))
+                });
+                steps.push(plus(one));
+            }
+            steps[start].keep_leaf = false;
+            steps.last_mut().expect("a flush's steps").ends = Ends::Flush;
+        }
         let start = steps.len();
         for (i, constraint) in table.constraints.iter().enumerate().rev() {
             if i + 1 < table.constraints.len() {
                 steps.push(Step {
-                    first: First::Sum,
-                    second: None,
-                    constant: K(1),
-                    ends: false,
+                    to_sum: K(1),
+                    keep_sum: false,
+                    ..Step::new(First::Sum, Value::Special(XI))
                 });
             }
             for &(monomial, constant) in constraint.terms() {
-                let (first, second) = match monomial {
-                    Monomial::One => (First::One, None),
-                    Monomial::Linear(a) => (First::Evaluation(offset + a), None),
-                    Monomial::Quadratic(a, b) => (First::Evaluation(offset + a), Some(offset + b)),
-                };
+                let (first, second) = operands(monomial, offset);
                 steps.push(Step {
-                    first,
-                    second,
-                    constant,
-                    ends: false,
+                    to_sum: constant,
+                    ..Step::new(First::Read(first), second)
                 });
             }
         }
         // A table of no term still hands out its sum, zero.
         if steps.len() == start {
-            steps.push(Step {
-                first: First::One,
-                second: None,
-                constant: K(0),
-                ends: false,
-            });
+            steps.push(Step::new(First::Read(one), one));
         }
-        steps.last_mut().expect("a step a table at least").ends = true;
+        steps[start].keep_sum = false;
+        steps.last_mut().expect("a table's steps").ends = Ends::Table;
         offset += table.width();
     }
     steps
 }
 
-/// The constraints' table.
+/// The program's table.
 #[derive(Clone, Debug)]
 pub struct Constraints {
     /// Its index among the circuit's tables.
@@ -94,19 +197,26 @@ pub struct Constraints {
     act: Expr,
     cont: Expr,
     last: Expr,
-    /// The program: the two values' identifiers on the relay channel, the constant, whether the first value is the
-    /// running sum, and whether the row ends a table.
+    /// The program: the two values' identifiers on the relay channel; the two constants; whether the first value is
+    /// the sum or the leaf; whether each goes on from its value; and whether the row ends a table or a flush.
     first_id: Expr,
     second_id: Expr,
-    constant: Expr,
+    to_sum: Expr,
+    to_leaf: Expr,
     fold: Expr,
+    fold_leaf: Expr,
+    keep_sum: Expr,
+    keep_leaf: Expr,
     ends: Expr,
-    /// Which of the child's tables the row is in.
+    emits: Expr,
+    /// Which of the child's tables the row is in, and which of its flushes.
     index: Expr,
-    /// Whether the row reads its first value, and whether the next row goes on with the sum or starts from zero.
+    flush: Expr,
+    /// Whether the row reads its first value, and which state the next row takes.
     fetch: Expr,
     keep: Expr,
     reset: Expr,
+    hop: Expr,
     first_reads: Expr,
     second_reads: Expr,
     first: Ext,
@@ -114,10 +224,13 @@ pub struct Constraints {
     product: Ext,
     sum: Ext,
     sum_next: Ext,
+    leaf: Ext,
+    leaf_next: Ext,
 }
 
 impl Constraints {
     /// The table, of `rows` rows: one a step of a child's program.
+    #[allow(clippy::too_many_lines)]
     pub fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
         let mut t = TableBuilder::new("node constraints", rows);
         let [
@@ -126,8 +239,10 @@ impl Constraints {
             act,
             first_id,
             second_id,
-            constant,
+            to_sum,
+            to_leaf,
             index,
+            flush,
             first_reads,
             second_reads,
         ] = [
@@ -136,86 +251,140 @@ impl Constraints {
             "act",
             "first id",
             "second id",
-            "constant",
+            "to sum",
+            "to leaf",
             "table index",
+            "flush index",
             "first reads",
             "second reads",
         ]
         .map(|name| t.committed(name));
-        let [cont, last, fold, ends, fetch, keep, reset] =
-            ["cont", "last", "fold", "ends", "fetch", "keep", "reset"].map(|name| t.boolean(name));
-        let [first, second, sum] = ["first", "second", "sum"].map(|name| Ext::committed(&mut t, name));
+        let [
+            cont,
+            last,
+            fold,
+            fold_leaf,
+            keep_sum,
+            keep_leaf,
+            ends,
+            emits,
+            fetch,
+            keep,
+            reset,
+            hop,
+        ] = [
+            "cont",
+            "last",
+            "fold",
+            "fold leaf",
+            "keep sum",
+            "keep leaf",
+            "ends",
+            "emits",
+            "fetch",
+            "keep",
+            "reset",
+            "hop",
+        ]
+        .map(|name| t.boolean(name));
+        let [first, second, sum, leaf] = ["first", "second", "sum", "leaf"].map(|name| Ext::committed(&mut t, name));
         let product = define(&mut t, "product", &first.times(&second));
-        // A row between two constraints multiplies the running sum, and the product replaces it; another adds its
-        // product to it.
-        for (own, running) in first.coords().iter().zip(sum.coords()) {
+        // The first value is the sum, the leaf, or a value the row reads.
+        for ((own, running), gathered) in first.coords().iter().zip(sum.coords()).zip(leaf.coords()) {
             t.constrain(&(&fold * &(own + &running)));
+            t.constrain(&(&fold_leaf * &(own + &gathered)));
         }
-        let kept = sum.times_base(&(&act + &fold));
-        let sum_next = define(&mut t, "sum'", &kept.plus(&product.times_base(&constant)));
-        t.constrain(&(&(&fetch + &act) + &fold));
-        t.constrain(&(&fold * &first_reads));
-        t.constrain(&(&fold * &first_id));
+        t.constrain(&(&(&(&fetch + &act) + &fold) + &fold_leaf));
+        for unread in [&first_reads, &first_id] {
+            t.constrain(&(&(&fold + &fold_leaf) * unread));
+        }
+        // The product goes to the sum and to the leaf, each under its constant, each from its value or from zero.
+        let sum_next = define(
+            &mut t,
+            "sum'",
+            &sum.times_base(&keep_sum).plus(&product.times_base(&to_sum)),
+        );
+        let leaf_next = define(
+            &mut t,
+            "leaf'",
+            &leaf.times_base(&keep_leaf).plus(&product.times_base(&to_leaf)),
+        );
+        // The next row is in the same table and flush, or the next table, or the next flush.
         t.constrain(&(&(&cont * &ends) + &reset));
-        t.constrain(&(&(&keep + &cont) + &reset));
+        t.constrain(&(&(&cont * &emits) + &hop));
+        t.constrain(&(&(&(&keep + &cont) + &reset) + &hop));
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
 
         let c = |channel: K| Expr::constant(channel);
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
-        // The state carries which table the rows are in: the next table's rows are one on.
-        let state = |id: Expr, cnt: Expr, index: Expr, sum: [Expr; 2]| {
+        let state = |id: Expr, cnt: Expr, index: Expr, flush: Expr, sum: &Ext, leaf: &Ext| {
             [
-                vec![c(bus.cn_wire), id, ret.clone(), cnt, act.clone(), index],
-                sum.to_vec(),
+                vec![c(bus.cn_wire), id, ret.clone(), cnt, act.clone(), index, flush],
+                sum.coords().to_vec(),
+                leaf.coords().to_vec(),
             ]
             .concat()
         };
         t.pull(
-            "constraints: state",
-            state(id, cnt.clone(), index.clone(), sum.coords()),
+            "program: state",
+            state(id, cnt.clone(), index.clone(), flush.clone(), &sum, &leaf),
         );
         t.flush(
             Direction::Pull,
-            "constraints: first value".into(),
+            "program: first value".into(),
             Relay::at(bus, &first_id, first_reads.clone(), &first),
             Some(&fetch),
         );
         t.flush(
             Direction::Push,
-            "constraints: first value back".into(),
+            "program: first value back".into(),
             Relay::at(bus, &first_id, &first_reads * gpow(1), &first),
             Some(&fetch),
         );
         t.pull(
-            "constraints: second value",
+            "program: second value",
             Relay::at(bus, &second_id, second_reads.clone(), &second),
         );
         t.push(
-            "constraints: second value back",
+            "program: second value back",
             Relay::at(bus, &second_id, &second_reads * gpow(1), &second),
         );
+        let left = &cnt * g_inv();
+        for (gate, label, next_index, next_flush) in [
+            (&keep, "program: next state", index.clone(), flush.clone()),
+            (&reset, "program: next table's state", &index * gpow(1), flush.clone()),
+            (&hop, "program: next flush's state", index.clone(), &flush * gpow(1)),
+        ] {
+            t.flush(
+                Direction::Push,
+                label.into(),
+                state(
+                    next_id.clone(),
+                    left.clone(),
+                    next_index,
+                    next_flush,
+                    &sum_next,
+                    &leaf_next,
+                ),
+                Some(gate),
+            );
+        }
         t.flush(
             Direction::Push,
-            "constraints: next state".into(),
-            state(next_id.clone(), &cnt * g_inv(), index.clone(), sum_next.coords()),
-            Some(&keep),
-        );
-        t.flush(
-            Direction::Push,
-            "constraints: next table's state".into(),
-            state(next_id, &cnt * g_inv(), &index * gpow(1), [Expr::zero(), Expr::zero()]),
-            Some(&reset),
-        );
-        t.flush(
-            Direction::Push,
-            "constraints: table's sum".into(),
+            "program: table's sum".into(),
             Self::table_sum(bus, &ret, index.clone(), &sum_next),
             Some(&ends),
         );
         t.flush(
             Direction::Push,
-            "constraints: return".into(),
+            "program: flush's leaf".into(),
+            Self::flush_leaf(bus, &ret, flush.clone(), &leaf_next),
+            Some(&emits),
+        );
+        t.flush(
+            Direction::Push,
+            "program: return".into(),
             vec![c(bus.cn_ret), ret.clone()],
             Some(&last),
         );
@@ -230,13 +399,20 @@ impl Constraints {
             last,
             first_id,
             second_id,
-            constant,
+            to_sum,
+            to_leaf,
             fold,
+            fold_leaf,
+            keep_sum,
+            keep_leaf,
             ends,
+            emits,
             index,
+            flush,
             fetch,
             keep,
             reset,
+            hop,
             first_reads,
             second_reads,
             first,
@@ -244,21 +420,26 @@ impl Constraints {
             product,
             sum,
             sum_next,
+            leaf,
+            leaf_next,
         }
     }
 
     /// The tuple that calls the table at row `entry` for the caller `ret`, over `count` steps.
     pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr) -> Vec<Expr> {
-        vec![
-            Expr::constant(bus.cn_wire),
-            entry.clone(),
-            ret.clone(),
-            count,
-            Expr::one(),
-            Expr::one(),
-            Expr::zero(),
-            Expr::zero(),
+        [
+            vec![
+                Expr::constant(bus.cn_wire),
+                entry.clone(),
+                ret.clone(),
+                count,
+                Expr::one(),
+                Expr::one(),
+                Expr::one(),
+            ],
+            vec![Expr::zero(); 4],
         ]
+        .concat()
     }
 
     /// The tuple that hands the caller `ret` the constraints' sum of its table `index`.
@@ -270,8 +451,17 @@ impl Constraints {
         .concat()
     }
 
+    /// The tuple that hands the caller `ret` the leaf of its flush `index`.
+    pub fn flush_leaf(bus: &Bus, ret: &Expr, index: Expr, leaf: &Ext) -> Vec<Expr> {
+        [
+            vec![Expr::constant(bus.cn_leaf), ret.clone(), index],
+            leaf.coords().to_vec(),
+        ]
+        .concat()
+    }
+
     /// Walk a child's program for the caller `ret`: `evaluations` are the child's on the relay channel, and
-    /// `specials` holds `xi` and the constant one, in that order. Returns each table's sum.
+    /// `specials` the values beside them. Returns each table's sum and each flush's leaf.
     pub fn walk(
         &self,
         trace: &mut Trace,
@@ -279,60 +469,66 @@ impl Constraints {
         steps: &[Step],
         evaluations: &mut Relay,
         specials: &mut Relay,
-    ) -> Vec<E> {
-        let mut sums = Vec::new();
-        let mut sum = E::ZERO;
+    ) -> (Vec<E>, Vec<E>) {
+        let (mut sums, mut leaves) = (Vec::new(), Vec::new());
+        let (mut sum, mut leaf) = (E::ZERO, E::ZERO);
+        let mut read = |value: Value| match value {
+            Value::Evaluation(at) => evaluations.read(at),
+            Value::Special(at) => specials.read(at),
+        };
         for (i, step) in steps.iter().enumerate() {
             let left = (steps.len() - i) as u64;
+            let more = left > 1;
             let mut row = trace.row(self.table);
             row.set(&self.ret, ret);
             row.set(&self.cnt, gpow(left).0);
             row.set(&self.act, 1);
-            row.set(&self.cont, u64::from(left > 1));
-            row.set(&self.last, u64::from(left == 1));
-            row.set(&self.constant, step.constant.0);
-            row.set(&self.ends, u64::from(step.ends));
+            row.set(&self.cont, u64::from(more));
+            row.set(&self.last, u64::from(!more));
+            row.set(&self.to_sum, step.to_sum.0);
+            row.set(&self.to_leaf, step.to_leaf.0);
+            row.set(&self.keep_sum, u64::from(step.keep_sum));
+            row.set(&self.keep_leaf, u64::from(step.keep_leaf));
+            row.set(&self.ends, u64::from(step.ends == Ends::Table));
+            row.set(&self.emits, u64::from(step.ends == Ends::Flush));
             row.set(&self.index, gpow(sums.len() as u64).0);
-            row.set(&self.keep, u64::from(left > 1 && !step.ends));
-            row.set(&self.reset, u64::from(left > 1 && step.ends));
+            row.set(&self.flush, gpow(leaves.len() as u64).0);
+            row.set(&self.keep, u64::from(more && step.ends == Ends::Nothing));
+            row.set(&self.reset, u64::from(more && step.ends == Ends::Table));
+            row.set(&self.hop, u64::from(more && step.ends == Ends::Flush));
             row.set_ext(&self.sum, sum);
-            let fold = step.first == First::Sum;
-            row.set(&self.fold, u64::from(fold));
-            row.set(&self.fetch, u64::from(!fold));
+            row.set_ext(&self.leaf, leaf);
+            row.set(&self.fold, u64::from(step.first == First::Sum));
+            row.set(&self.fold_leaf, u64::from(step.first == First::Leaf));
             let first = match step.first {
                 First::Sum => sum,
-                First::One => {
-                    let (id, reads, value) = specials.read(1);
-                    row.set(&self.first_id, id);
-                    row.set(&self.first_reads, reads);
-                    value
-                }
-                First::Evaluation(at) => {
-                    let (id, reads, value) = evaluations.read(at);
+                First::Leaf => leaf,
+                First::Read(value) => {
+                    let (id, reads, value) = read(value);
+                    row.set(&self.fetch, 1);
                     row.set(&self.first_id, id);
                     row.set(&self.first_reads, reads);
                     value
                 }
             };
-            let (id, reads, second) = match (step.second, fold) {
-                (Some(at), _) => evaluations.read(at),
-                (None, true) => specials.read(0),
-                (None, false) => specials.read(1),
-            };
+            let (id, reads, second) = read(step.second);
             row.set(&self.second_id, id);
             row.set(&self.second_reads, reads);
             let product = first * second;
             row.set_ext(&self.first, first);
             row.set_ext(&self.second, second);
             row.set_ext(&self.product, product);
-            sum = if fold { product } else { sum + product * step.constant };
+            sum = if step.keep_sum { sum } else { E::ZERO } + product * step.to_sum;
+            leaf = if step.keep_leaf { leaf } else { E::ZERO } + product * step.to_leaf;
             row.set_ext(&self.sum_next, sum);
-            if step.ends {
-                sums.push(sum);
-                sum = E::ZERO;
+            row.set_ext(&self.leaf_next, leaf);
+            match step.ends {
+                Ends::Nothing => {}
+                Ends::Table => sums.push(sum),
+                Ends::Flush => leaves.push(leaf),
             }
             trace.push(self.table, row);
         }
-        sums
+        (sums, leaves)
     }
 }
