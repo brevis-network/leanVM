@@ -98,18 +98,18 @@ index a2587ada3b..673e1cc7cd 100644
          self.proof.extend(verifier::E::new(c0, c1).to_bytes());
      }
 diff --git a/crates/lean_circuit/src/prove.rs b/crates/lean_circuit/src/prove.rs
-index cb547b8810..004b21a6f3 100644
+index 52aa54d7d4..855657897f 100644
 --- a/crates/lean_circuit/src/prove.rs
 +++ b/crates/lean_circuit/src/prove.rs
-@@ -177,6 +177,7 @@ pub fn prove_with_iv(
-     let stats = Stats::of(circuit, &layout);
+@@ -244,6 +244,7 @@ pub fn prove_with_key(
+     let stats = Stats::of(circuit, layout);
      let mu = layout.stack_log;
      let n_lanes = (layout.placed_words as usize).div_ceil(1 << (mu - LOG_BATCH)).max(1);
-+    count_layout(circuit, &layout, n_lanes, log_inv_rate);
++    count_layout(circuit, layout, n_lanes, log_inv_rate);
  
      // The global columns: table `t`'s from `bases[t]`.
      let bases: Vec<usize> = circuit
-@@ -285,6 +286,11 @@ pub fn prove_with_iv(
+@@ -353,6 +354,11 @@ pub fn prove_with_key(
          ps.grind(fiat_shamir::grinding_bits(n_powers as u128 - 1));
          let xi = ps.sample();
          let pows = primitives::field::powers(xi, n_powers);
@@ -121,7 +121,7 @@ index cb547b8810..004b21a6f3 100644
          let mut offset = 0;
          let airs: Vec<Air> = circuit
              .tables
-@@ -335,5 +341,66 @@ pub fn prove_with_iv(
+@@ -403,5 +409,66 @@ pub fn prove_with_key(
      drop(columns);
      stack.shrink_to_fit();
      crate::stage!("PCS open", || pcs::open(&mut ps, committed, stack, &claims, &ring));
