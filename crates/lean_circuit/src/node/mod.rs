@@ -1072,12 +1072,12 @@ impl Node {
         let handed = self
             .leaves
             .walk(trace, id, &steps, &mut evaluations, &mut specials, &[]);
-        // The program hands out a gated leaf less one. A flush's row weighs its leaf by its block's selector, and a
-        // table's last hands the table's two sums to its row of the shape.
+        // The program hands out a leaf less its last term, the one of a gated leaf or `beta`. A flush's row weighs its
+        // leaf by its block's selector, and a table's last hands the table's two sums to its row of the shape.
         assert_eq!(handed.len(), native_leaves.len(), "a leaf a flush");
         let flushes: Vec<FlushAt> = (handed.iter().zip(&native_leaves).zip(&selectors).enumerate())
             .map(|(at, ((&handed, &(table, pull, gated, native)), &selector))| {
-                let leaf = if gated { handed + E::ONE } else { handed };
+                let leaf = handed + if gated { E::ONE } else { beta };
                 assert_eq!(leaf, native, "flush {at}: its leaf at the point");
                 FlushAt {
                     table,
@@ -1091,7 +1091,7 @@ impl Node {
         row.set(&c.flushes, gpow(flushes.len() as u64).0);
         row.set(&c.entries[18], gpow(trace.len(self.flushes.table) as u64).0);
         let mut table_forms = vec![None; shapes.len()];
-        for (table, sums) in self.flushes.walk(trace, id, &flushes) {
+        for (table, sums) in self.flushes.walk(trace, id, &flushes, beta) {
             table_forms[table] = Some(sums);
         }
         row.set(&c.entries[16], gpow(trace.len(self.shape.table) as u64).0);
@@ -1971,7 +1971,7 @@ impl Child {
         // The child's flushes, a row each, take the leaves the program hands out: how many is the kind's.
         t.push(
             "child: flushes",
-            Flushes::call(bus, &entries[18], &id, flushes_count.clone()),
+            Flushes::call(bus, &entries[18], &id, flushes_count.clone(), &beta),
         );
         t.pull("child: flushes return", vec![c(bus.fl_ret), id.clone()]);
         // The evaluations are scalars: no challenge is drawn among them.

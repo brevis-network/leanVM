@@ -108,8 +108,9 @@ fn operands(monomial: Monomial, offset: usize) -> (Value, Value) {
     }
 }
 
-/// The program of `circuit`'s flushes: each flush's leaf, a table at a time. A gated flush's is handed out less
-/// one: `gate (1 + fingerprint)`.
+/// The program of `circuit`'s flushes: each flush's leaf, a table at a time, less what the flush's row adds.
+/// A flush with no gate hands out its fingerprint less `beta`, the coordinates under their weights; a gated one
+/// `gate (1 + fingerprint)`, its leaf less one.
 pub fn flushes(circuit: &Circuit) -> Vec<Step> {
     let one = Value::Special(ONE);
     let mut steps = Vec::new();
@@ -145,21 +146,18 @@ pub fn flushes(circuit: &Circuit) -> Vec<Step> {
                     }
                 }
             }
-            // The fingerprint is `beta` more; a gate multiplies one more than it.
-            let plus = |second: usize| Step {
-                to_leaf: K(1),
-                ..Step::new(First::Read(one), Value::Special(second))
-            };
-            match flush.gate {
-                None => steps.push(plus(BETA)),
-                Some(gate) => {
-                    steps.push(plus(ONE_BETA));
-                    steps.push(Step {
-                        to_leaf: K(1),
-                        keep_leaf: false,
-                        ..Step::new(First::Leaf, Value::Evaluation(offset + gate))
-                    });
-                }
+            // A gate multiplies one more than the fingerprint, which is `beta` more than the coordinates' sum.
+            assert!(steps.len() > start, "a flush of a coordinate at least");
+            if let Some(gate) = flush.gate {
+                steps.push(Step {
+                    to_leaf: K(1),
+                    ..Step::new(First::Read(one), Value::Special(ONE_BETA))
+                });
+                steps.push(Step {
+                    to_leaf: K(1),
+                    keep_leaf: false,
+                    ..Step::new(First::Leaf, Value::Evaluation(offset + gate))
+                });
             }
             steps[start].keep_leaf = false;
             steps.last_mut().expect("a flush's steps").ends = Ends::Flush;

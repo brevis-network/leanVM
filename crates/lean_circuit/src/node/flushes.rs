@@ -5,7 +5,8 @@
 //! A row takes its flush's leaf, which the rows of the child's program hand out, multiplies it by the selector, and
 //! adds it to its side's sum; the last of a table's rows hands the two sums to the table's row of the shape.
 //!
-//! A gated flush's leaf is `1 + gate (1 + fingerprint)`: the program hands out the product, and the row adds the one.
+//! The program hands a leaf out less its last term, which the row adds: `beta`, the fingerprint's, for a flush with
+//! no gate, and the one of `1 + gate (1 + fingerprint)` for a gated one.
 //!
 //! Not sound yet: a flush's selector is a free value, until the child's shape gives the blocks their places; so are
 //! which table a flush is of, its side, and whether it is gated, which are the kind's.
@@ -47,6 +48,7 @@ pub struct Flushes {
     /// Whether the next row is in the same table.
     keep: Expr,
     reset: Expr,
+    beta: Ext,
     leaf: Ext,
     selector: Ext,
     weighted: Ext,
@@ -62,8 +64,8 @@ impl Flushes {
         let [ret, cnt, act, index, of] = ["ret", "cnt", "act", "index", "of"].map(|name| t.committed(name));
         let [cont, last, pull, gated, ends, keep, reset] =
             ["cont", "last", "pull", "gated", "ends", "keep", "reset"].map(|name| t.boolean(name));
-        let [leaf, selector, pushed, pulled] =
-            ["leaf", "selector", "pushed", "pulled"].map(|name| Ext::committed(&mut t, name));
+        let [beta, leaf, selector, pushed, pulled] =
+            ["beta", "leaf", "selector", "pushed", "pulled"].map(|name| Ext::committed(&mut t, name));
         let weighted = define(&mut t, "weighted", &selector.times(&leaf));
         let sums = [pushed, pulled];
         let sums_next = [
@@ -84,6 +86,7 @@ impl Flushes {
                 vec![c(bus.fl_wire), id, ret.clone(), cnt, act.clone(), index],
                 sums[0].coords().to_vec(),
                 sums[1].coords().to_vec(),
+                beta.coords().to_vec(),
             ]
             .concat()
         };
@@ -91,8 +94,9 @@ impl Flushes {
             "flush: state",
             state(id, cnt.clone(), index.clone(), [&sums[0], &sums[1]]),
         );
-        // A gated flush's leaf is one more than what the program hands out.
-        let handed = Ext(&leaf.0 + &gated, leaf.1.clone());
+        // A gated flush's leaf is one more than what the program hands out, and another's `beta` more.
+        let plain = &act + &gated;
+        let handed = Ext(&(&leaf.0 + &gated) + &(&plain * &beta.0), &leaf.1 + &(&plain * &beta.1));
         t.pull("flush: leaf", Program::flush_leaf(bus, &ret, index.clone(), &handed));
         let nothing = Ext::zero();
         for (gate, label, carried) in [
@@ -134,6 +138,7 @@ impl Flushes {
             ends,
             keep,
             reset,
+            beta,
             leaf,
             selector,
             weighted,
@@ -142,8 +147,9 @@ impl Flushes {
         }
     }
 
-    /// The tuple that calls the table at row `entry` for the caller `ret`, over `count` flushes.
-    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr) -> Vec<Expr> {
+    /// The tuple that calls the table at row `entry` for the caller `ret`, over `count` flushes, with the bus's
+    /// `beta`.
+    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr, beta: &Ext) -> Vec<Expr> {
         [
             vec![
                 Expr::constant(bus.fl_wire),
@@ -154,6 +160,7 @@ impl Flushes {
                 Expr::one(),
             ],
             vec![Expr::zero(); 4],
+            beta.coords().to_vec(),
         ]
         .concat()
     }
@@ -168,9 +175,9 @@ impl Flushes {
         .concat()
     }
 
-    /// Walk a child's flushes for the caller `ret`, a table's after another's. Returns, a table that has flushes,
-    /// its index and its two sums.
-    pub fn walk(&self, trace: &mut Trace, ret: u64, flushes: &[FlushAt]) -> Vec<(usize, [E; 2])> {
+    /// Walk a child's flushes for the caller `ret`, a table's after another's, with the bus's `beta`.
+    /// Returns, a table that has flushes, its index and its two sums.
+    pub fn walk(&self, trace: &mut Trace, ret: u64, flushes: &[FlushAt], beta: E) -> Vec<(usize, [E; 2])> {
         let mut forms = Vec::new();
         let mut sums = [E::ZERO; 2];
         for (i, flush) in flushes.iter().enumerate() {
@@ -191,6 +198,7 @@ impl Flushes {
             row.set(&self.ends, u64::from(ends));
             row.set(&self.keep, u64::from(left > 1 && !ends));
             row.set(&self.reset, u64::from(left > 1 && ends));
+            row.set_ext(&self.beta, beta);
             row.set_ext(&self.leaf, flush.leaf);
             row.set_ext(&self.selector, flush.selector);
             let weighted = flush.selector * flush.leaf;
