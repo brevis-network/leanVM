@@ -63,13 +63,22 @@ fn run<P: isa::Prover>(cli: Cli) {
             let _ = (n, xmss_per_leaf, leaf_log_inv_rate, plan);
             panic!("the recursion circuit is not ported to this branch: it is being redesigned");
         }
-        Command::Circuit { xmss, sphincs, blobs } => {
+        Command::Circuit {
+            xmss,
+            sphincs,
+            blobs,
+            describe,
+        } => {
             assert_eq!(
                 P::NAME,
                 "stable",
                 "the circuit proves on the stable prover's pool: pass --prover stable"
             );
-            circuit::run_circuit(xmss, sphincs, blobs, cli.log_inv_rate, plan);
+            if describe {
+                circuit::describe_circuit(xmss, sphincs, blobs);
+            } else {
+                circuit::run_circuit(xmss, sphincs, blobs, cli.log_inv_rate, plan);
+            }
         }
     }
 }
@@ -183,6 +192,9 @@ enum Command {
         /// Blobs in one LeanDA commitment (128 KiB each).
         #[arg(long, default_value_t = 0)]
         blobs: usize,
+        /// Print the circuit's structure as JSON, for `bench/cost_model`, and prove nothing.
+        #[arg(long)]
+        describe: bool,
     },
     /// Aggregate n leanXMSS circuit leaves with the recursion circuit, the VM's `recursion` on circuits.
     CircuitRecursion {

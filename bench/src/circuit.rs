@@ -117,6 +117,90 @@ impl Program for Da {
     }
 }
 
+/// A polynomial's monomials as JSON, each the list of its columns: none for a constant, one or two.
+fn monomials(e: &verifier::circuit::Expr) -> String {
+    use verifier::circuit::Monomial;
+    let terms: Vec<String> = e
+        .terms()
+        .iter()
+        .map(|&(m, _)| match m {
+            Monomial::One => "[]".to_string(),
+            Monomial::Linear(a) => format!("[{a}]"),
+            Monomial::Quadratic(a, b) => format!("[{a},{b}]"),
+        })
+        .collect();
+    format!("[{}]", terms.join(","))
+}
+
+/// A circuit's structure as JSON, for `bench/cost_model`: per table its rows, height, columns (`c` committed, `s`
+/// structure, `i` and `o` the Keccak component's input and output lanes), and the monomials of its constraints and
+/// of its flushes' coordinates.
+fn description(circuit: &verifier::circuit::Circuit) -> String {
+    use verifier::circuit::{Column, Direction};
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let tables: Vec<String> = circuit
+        .tables
+        .iter()
+        .map(|t| {
+            let columns: String = t
+                .columns
+                .iter()
+                .map(|c| match c {
+                    Column::Committed => 'c',
+                    Column::Structure(_) => 's',
+                    Column::KeccakIn(_) => 'i',
+                    Column::KeccakOut(_) => 'o',
+                })
+                .collect();
+            let constraints: Vec<String> = t.constraints.iter().map(monomials).collect();
+            let flushes: Vec<String> = t
+                .flushes
+                .iter()
+                .map(|f| {
+                    let coords: Vec<String> = f.coords.iter().map(monomials).collect();
+                    format!(
+                        "{{\"push\":{},\"gate\":{},\"coords\":[{}]}}",
+                        f.direction == Direction::Push,
+                        f.gate.map_or("null".to_string(), |g| g.to_string()),
+                        coords.join(",")
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"name\":{},\"rows\":{},\"log_height\":{},\"columns\":\"{columns}\",\"constraints\":[{}],\"flushes\":[{}]}}",
+                quote(&t.name),
+                t.rows,
+                t.log_height,
+                constraints.join(","),
+                flushes.join(",")
+            )
+        })
+        .collect();
+    format!(
+        "{{\"name\":{},\"keccak_table\":{},\"tables\":[\n{}\n]}}",
+        quote(&circuit.name),
+        circuit.keccak.table,
+        tables.join(",\n")
+    )
+}
+
+/// Print one program's circuit as JSON ([`description`]) without proving it.
+pub fn describe_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize) {
+    let programs = [n_xmss, n_sphincs, n_blobs].iter().filter(|&&n| n > 0).count();
+    assert_eq!(programs, 1, "one program at a time: leanXMSS, leanSPHINCS or leanDA");
+    let circuit = if n_xmss > 0 {
+        XmssCircuit::new(n_xmss).circuit
+    } else if n_sphincs > 0 {
+        SphincsCircuit::new(n_sphincs).circuit
+    } else {
+        assert_eq!(n_blobs, lean_da::DA_MAX_ROWS, "the leanDA circuit proves a full matrix");
+        let blobs = crate::benchmark::blobs(n_blobs, 0);
+        let commitment = lean_da::BlobMatrix::build(&blobs).expect("a full matrix").commitment();
+        DaCircuit::new(verifier::da::membership_challenge(&commitment)).circuit
+    };
+    println!("{}", description(&circuit));
+}
+
 /// Prove one program as a circuit, then verify the proof from the claims.
 pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate: usize, plan: Plan) {
     let programs = [n_xmss, n_sphincs, n_blobs].iter().filter(|&&n| n > 0).count();
