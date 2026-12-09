@@ -1,4 +1,4 @@
-//! The Keccak reduction's two openings in the node: a row a child.
+//! The Keccak reduction's two openings in the node, and its first claim's value: a row a child.
 //!
 //! An opening takes a claim down to the committed states.
 //! It runs a sumcheck over the slots, a slot a lane of a segment's state, and each lane then has a weight: its slots'
@@ -11,6 +11,10 @@
 //! layers' weights take (`weights`), the lanes' weights and the slices in the place of the two kernels.
 //! The slices are no kernel, so their products with the last layer's bit kernel a shift apart are sums of 64 terms,
 //! a constraint each.
+//!
+//! The row holds the first claim's lane weights and segment, for the outputs' opening.
+//! So it also derives the claim's value: the scalar the claim adds, and under its segment the evaluations of the
+//! Keccak table's output lanes, which the row reads, each under its lane's weight.
 
 use verifier::circuit::{Count, Expr, TableBuilder, TableKind, gpow};
 use verifier::layout::K_BITS;
@@ -50,6 +54,7 @@ pub struct KeccakOpenings {
     sid: Expr,
     cid: Expr,
     last_id: Expr,
+    out_id: Expr,
     act: Expr,
     committed: Ext,
     value: Ext,
@@ -78,6 +83,9 @@ pub struct KeccakOpenings {
     shifted: Vec<Ext>,
     by_lane: Vec<Ext>,
     dot: Ext,
+    outputs: Vec<Ext>,
+    dot_outputs: Ext,
+    first_value: Ext,
 }
 
 impl KeccakOpenings {
@@ -85,7 +93,8 @@ impl KeccakOpenings {
     #[allow(clippy::too_many_lines)]
     pub fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
         let mut t = TableBuilder::new("node keccak openings", rows);
-        let [ret, sid, cid, last_id, act] = ["ret", "sid", "cid", "last id", "act"].map(|name| t.committed(name));
+        let [ret, sid, cid, last_id, out_id, act] =
+            ["ret", "sid", "cid", "last id", "out id", "act"].map(|name| t.committed(name));
         let cells = |t: &mut TableBuilder, name: &str, count: usize| -> Vec<Ext> {
             (0..count).map(|i| Ext::committed(t, &format!("{name} {i}"))).collect()
         };
@@ -155,6 +164,15 @@ impl KeccakOpenings {
         let dot = define(&mut t, "dot", &sum);
         assert_eq(&mut t, &instances.times(&dot), &after[2]);
 
+        // The first claim's value: the scalar it added, and under its segment the output lanes' evaluations, each
+        // under its lane's weight.
+        let outputs = cells(&mut t, "output", LANES);
+        let sum = (0..LANES).fold(Ext::zero(), |sum, lane| {
+            sum.plus(&lanes_first[lane].times(&outputs[lane]))
+        });
+        let dot_outputs = define(&mut t, "outputs dot", &sum);
+        let first_value = define(&mut t, "first value", &committed.plus(&sigma_first.times(&dot_outputs)));
+
         let c = |channel: K| Expr::constant(channel);
         let flat = |values: &[Ext]| -> Vec<Expr> { values.iter().flat_map(Ext::coords).collect() };
         let id = t.structure("id", row_ids(0, 1));
@@ -165,10 +183,20 @@ impl KeccakOpenings {
                 vec![c(bus.ko_wire), id.clone(), ret.clone(), sid.clone(), cid.clone()],
                 committed.coords().to_vec(),
                 value.coords().to_vec(),
-                vec![last_id.clone(), act.clone()],
+                vec![last_id.clone(), out_id.clone(), act.clone()],
             ]
             .concat(),
         );
+        for (lane, output) in outputs.iter().enumerate() {
+            t.pull(
+                format!("keccak openings: output {lane}"),
+                [
+                    vec![c(bus.scalar), &out_id * gpow(lane as u64)],
+                    output.coords().to_vec(),
+                ]
+                .concat(),
+            );
+        }
         // The three sumchecks, of degree two: the outputs' slots from the scalar the first claim added, then the
         // pack's instances from the last claim, then the inputs' slots.
         let rounds = [SLOT_BITS, PACK_BITS, SLOT_BITS];
@@ -259,6 +287,8 @@ impl KeccakOpenings {
                 ret.clone(),
                 &counters[2][0] * gpow(K_BITS as u64),
                 counters[2][1].clone(),
+                first_value.0.clone(),
+                first_value.1.clone(),
             ],
         );
         let table = tables.len();
@@ -269,6 +299,7 @@ impl KeccakOpenings {
             sid,
             cid,
             last_id,
+            out_id,
             act,
             committed,
             value,
@@ -297,11 +328,15 @@ impl KeccakOpenings {
             shifted,
             by_lane,
             dot,
+            outputs,
+            dot_outputs,
+            first_value,
         }
     }
 
     /// The tuple that calls a child's row at `entry`: the counters, the scalar the first claim added, the last
-    /// claim's value, and the identifier of the last coordinate of its point.
+    /// claim's value, the identifier of the last coordinate of its point, and the identifier of the first of the
+    /// output lanes' evaluations.
     #[allow(clippy::too_many_arguments)]
     pub fn call(
         bus: &Bus,
@@ -312,19 +347,31 @@ impl KeccakOpenings {
         committed: &Ext,
         value: &Ext,
         last_id: Expr,
+        out_id: Expr,
     ) -> Vec<Expr> {
         [
             vec![Expr::constant(bus.ko_wire), entry.clone(), ret.clone(), sid, cid],
             committed.coords().to_vec(),
             value.coords().to_vec(),
-            vec![last_id, Expr::one()],
+            vec![last_id, out_id, Expr::one()],
+        ]
+        .concat()
+    }
+
+    /// The tuple the row returns to the caller `ret`: the counters past the openings, and the first claim's value.
+    pub fn returned(bus: &Bus, ret: &Expr, sid: &Expr, cid: &Expr, first_value: &Ext) -> Vec<Expr> {
+        [
+            vec![Expr::constant(bus.ko_ret), ret.clone(), sid.clone(), cid.clone()],
+            first_value.coords().to_vec(),
         ]
         .concat()
     }
 
     /// Walk a child's two openings for the caller `ret`, over the scalars `next` gives: `committed` is the scalar
     /// the first claim added, `first` its bit weights and `sigma_first` its segment's coordinate, `end` what the
-    /// layers left, and `last_id` the identifier of the last coordinate of the last claim's point.
+    /// layers left, `last_id` the identifier of the last coordinate of the last claim's point, and `outputs` the
+    /// output lanes' evaluations, read from the scalar `out_id` on.
+    /// Returns the first claim's value.
     ///
     /// # Panics
     ///
@@ -344,7 +391,9 @@ impl KeccakOpenings {
         sigma_first: E,
         end: &KeccakEnd,
         last_id: u64,
-    ) {
+        out_id: u64,
+        outputs: &[E],
+    ) -> E {
         let z = trace.len(self.table) as u64;
         let mut row = trace.row(self.table);
         let set = |row: &mut Row, columns: &[Ext], values: &[E]| {
@@ -357,6 +406,7 @@ impl KeccakOpenings {
         row.set(&self.sid, sponge.sid());
         row.set(&self.cid, sponge.cid());
         row.set(&self.last_id, last_id);
+        row.set(&self.out_id, out_id);
         row.set(&self.act, 1);
         row.set_ext(&self.committed, committed);
         row.set_ext(&self.value, end.value);
@@ -442,7 +492,16 @@ impl KeccakOpenings {
         set(&mut row, &self.shifted, &shifted);
         set(&mut row, &self.by_lane, &by_lane);
         row.set_ext(&self.dot, dot);
+
+        // The first claim's value.
+        let dot_outputs =
+            (lanes_first.iter().zip(outputs)).fold(E::ZERO, |sum, (&weight, &output)| sum + weight * output);
+        let first_value = committed + sigma_first * dot_outputs;
+        set(&mut row, &self.outputs, outputs);
+        row.set_ext(&self.dot_outputs, dot_outputs);
+        row.set_ext(&self.first_value, first_value);
         trace.push(self.table, row);
+        first_value
     }
 
     /// Sumcheck `k` of the row at index `z`: its rounds, and what the row holds of it.

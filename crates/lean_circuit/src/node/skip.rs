@@ -6,7 +6,8 @@
 //! phases after it draw the challenges the native verifier draws.
 //! Nothing here is sound: the number of events and each grind's bits are free values.
 
-use verifier::circuit::{Circuit, CircuitLayout, Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use keccak256::STATE_LANES;
+use verifier::circuit::{Circuit, CircuitLayout, Column, Count, Direction, Expr, TableBuilder, TableKind, gpow};
 use verifier::keccak::LANE_BITS;
 use verifier::{E, K};
 
@@ -55,8 +56,12 @@ pub struct Script {
     pub xi_bits: u32,
     /// The rounds of the table sumcheck.
     pub table_rounds: usize,
-    /// From the tables' evaluations to the challenges that weigh the Keccak reduction's output lanes.
+    /// The tables' evaluations before those of the Keccak table's output lanes.
     pub head: Vec<Event>,
+    /// The tables' evaluations after them.
+    pub middle: Vec<Event>,
+    /// The bits of the grind the Keccak reduction's first challenge is under.
+    pub first_bits: u32,
     /// The Keccak reduction's layers.
     pub keccak_layers: usize,
     /// The ring switch's challenges and the batching challenge.
@@ -95,19 +100,33 @@ impl Script {
         let powers = constraints + verifier::N_BUS_TREES;
         let xi_bits = verifier::grinding_bits(powers as u128 - 1);
         let table_rounds = circuit.tables.iter().map(|t| t.log_height).max().unwrap_or(0);
-        scalars(s, circuit.tables.iter().map(|t| t.width()).sum());
+        // The output lanes' evaluations, which the Keccak reduction's first claim reads, are apart from the others.
+        let table = &circuit.tables[circuit.keccak.table];
+        let first_output = (table.columns.iter())
+            .position(|column| matches!(column, Column::KeccakOut(0)))
+            .expect("a Keccak table's output lanes");
+        for lane in 0..STATE_LANES {
+            assert!(
+                matches!(table.columns[first_output + lane], Column::KeccakOut(l) if l == lane),
+                "the output lanes' columns in a row, by lane"
+            );
+        }
+        let widths: Vec<usize> = circuit.tables.iter().map(|t| t.width()).collect();
+        let before = widths[..circuit.keccak.table].iter().sum::<usize>() + first_output;
+        let after = widths.iter().sum::<usize>() - before - STATE_LANES;
+        assert!(
+            before > 0 && after > 0,
+            "evaluations on both sides of the output lanes'"
+        );
+        scalars(s, before);
+        let mut middle = Vec::new();
+        scalars(&mut middle, after);
 
-        // The Keccak reduction: the segment and the lane, then a layer per round of a segment, then the openings.
+        // The Keccak reduction has its rows: the first claim's challenges and the scalar it adds are the child row's
+        // to read, then a layer per round of a segment, then the two openings.
         let shape = layout.keccak.1;
         let segments = shape.segments();
-        let segment_bits = segments.next_power_of_two().trailing_zeros() as usize;
-        challenges(
-            s,
-            verifier::grinding_bits((segment_bits + LANE_BITS) as u128),
-            segment_bits,
-        );
-        challenges(s, 0, LANE_BITS);
-        // The scalar the first claim adds is the child row's to read; the layers and the two openings have their rows.
+        let first_bits = verifier::grinding_bits((1 + LANE_BITS) as u128);
         assert!(
             segments == 2 && shape.slot_bits() == 6,
             "two segments, a committed state between them"
@@ -153,6 +172,8 @@ impl Script {
             xi_bits,
             table_rounds,
             head,
+            middle,
+            first_bits,
             keccak_layers: shape.depth,
             tail,
             levels,
