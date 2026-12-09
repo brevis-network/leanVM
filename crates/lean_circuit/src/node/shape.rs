@@ -17,7 +17,7 @@ use verifier::{K, MAX_TABLE_LOG};
 
 use verifier::E;
 
-use super::ext::Ext;
+use super::ext::{Ext, assert_eq, define};
 use super::interp::Program;
 use super::{Bus, Relay, Trace, g_inv, next_ids, row_ids};
 
@@ -57,10 +57,17 @@ pub struct Shape {
     /// The least height and the greatest before, packed.
     least_word: Expr,
     before_word: Expr,
-    /// The table's index among the child's, and its constraints at the table sumcheck's point, batched: what the
-    /// rows that evaluate the child's constraints hand out.
+    /// The table's index among the child's, and whether it is the first, or past it.
     index: Expr,
+    first: Expr,
+    later: Expr,
+    /// The table sumcheck's last check, a table at a time from the last: what the tables after it leave; the seed
+    /// the table's constraints start from, which is that over the table's weight; what the constraints' rows hand
+    /// back, `sum_i xi^i C_i + xi^n seed`; and that under the weight, which the table before takes.
+    after: Ext,
+    seed: Ext,
     constraints: Ext,
+    chain: Ext,
     /// The table's weight in the table sumcheck's last check, which it reads on the relay channel by its height:
     /// where the weights start there, and how often this one was read before.
     weights_id: Expr,
@@ -95,7 +102,12 @@ impl Shape {
             "weight reads",
         ]
         .map(|name| t.committed(name));
-        let [constraints, weight] = ["constraints", "weight"].map(|name| Ext::committed(&mut t, name));
+        let [constraints, weight, after, seed] =
+            ["constraints", "weight", "after", "seed"].map(|name| Ext::committed(&mut t, name));
+        let [first, later] = ["first", "later"].map(|name| t.boolean(name));
+        t.constrain(&(&(&first + &act) + &later));
+        assert_eq(&mut t, &seed.times(&weight), &after);
+        let chain = define(&mut t, "chain", &weight.times(&constraints));
         let [cont, last, keccak] = ["cont", "last", "keccak"].map(|name| t.boolean(name));
         let bits = |t: &mut TableBuilder, name: &str| -> Vec<Expr> {
             (0..BITS).map(|j| t.boolean(format!("{name} {j}"))).collect()
@@ -140,7 +152,8 @@ impl Shape {
         let c = |channel: K| Expr::constant(channel);
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
-        let state = |id: Expr, cnt: Expr, word: Expr, index: Expr| {
+        let previous_id = t.structure("previous id", row_ids(u64::MAX - 1, 1));
+        let state = |id: Expr, cnt: Expr, word: Expr, index: Expr, later: Expr| {
             vec![
                 c(bus.sh_wire),
                 id,
@@ -150,17 +163,60 @@ impl Shape {
                 word,
                 index,
                 weights_id.clone(),
+                later,
             ]
         };
         t.pull(
             "shape: state",
-            state(id, cnt.clone(), before_word.clone(), index.clone()),
+            state(
+                id.clone(),
+                cnt.clone(),
+                before_word.clone(),
+                index.clone(),
+                later.clone(),
+            ),
         );
         t.flush(
             Direction::Push,
             "shape: next state".into(),
-            state(next_id, &cnt * g_inv(), packed(&greatest), &index * gpow(1)),
+            state(
+                next_id,
+                &cnt * g_inv(),
+                packed(&greatest),
+                &index * gpow(1),
+                Expr::one(),
+            ),
             Some(&cont),
+        );
+        // The last check comes back up the rows: a table takes what the tables after it leave, the last table what
+        // the flushes' forms leave, and the first hands the whole to the caller.
+        t.flush(
+            Direction::Pull,
+            "shape: from the table after".into(),
+            [vec![c(bus.sh_back), id], after.coords().to_vec()].concat(),
+            Some(&cont),
+        );
+        t.flush(
+            Direction::Pull,
+            "shape: the forms".into(),
+            Self::forms(bus, &ret, &after),
+            Some(&last),
+        );
+        t.flush(
+            Direction::Push,
+            "shape: to the table before".into(),
+            [vec![c(bus.sh_back), previous_id], chain.coords().to_vec()].concat(),
+            Some(&later),
+        );
+        t.flush(
+            Direction::Push,
+            "shape: the last check".into(),
+            Self::terminal(bus, &ret, &chain),
+            Some(&first),
+        );
+        t.push(
+            "shape: table's seed",
+            Program::table_seed(bus, &ret, index.clone(), &seed),
         );
         // The table's weight is the one of its height.
         let weight_id = &weights_id * &power(&act, &height);
@@ -207,7 +263,12 @@ impl Shape {
             least_word,
             before_word,
             index,
+            first,
+            later,
+            after,
+            seed,
             constraints,
+            chain,
             weights_id,
             weight_reads,
             weight,
@@ -226,7 +287,22 @@ impl Shape {
             Expr::zero(),
             Expr::one(),
             weights_id,
+            Expr::zero(),
         ]
+    }
+
+    /// The tuple that gives the rows of the caller `ret` what the flushes' forms leave the last check.
+    pub fn forms(bus: &Bus, ret: &Expr, forms: &Ext) -> Vec<Expr> {
+        [vec![Expr::constant(bus.sh_forms), ret.clone()], forms.coords().to_vec()].concat()
+    }
+
+    /// The tuple that hands the caller `ret` the last check's value.
+    pub fn terminal(bus: &Bus, ret: &Expr, value: &Ext) -> Vec<Expr> {
+        [
+            vec![Expr::constant(bus.sh_terminal), ret.clone()],
+            value.coords().to_vec(),
+        ]
+        .concat()
     }
 
     /// The tuple the rows return to the caller `ret`: `g` to the greatest height.
@@ -239,9 +315,10 @@ impl Shape {
         vec![Expr::constant(bus.sh_keccak), ret.clone(), height.clone()]
     }
 
-    /// Walk a child's tables for the caller `ret`: `constraints` holds each table's constraints at the table
-    /// sumcheck's point, batched, and `weights` the tables' weights by height, on the relay channel.
-    /// Returns the greatest height, and each table's weight.
+    /// Walk a child's tables for the caller `ret`: `chain` holds, a table, what the tables after it leave the last
+    /// check, its seed, and what its constraints' rows hand back; `weights` the tables' weights by height, on the
+    /// relay channel.
+    /// Returns the greatest height, each table's weight, and the last check's value.
     ///
     /// # Panics
     ///
@@ -251,11 +328,12 @@ impl Shape {
         trace: &mut Trace,
         ret: u64,
         tables: &[TableShape],
-        constraints: &[E],
+        chain: &[(E, E, E)],
         weights: &mut Relay,
-    ) -> (usize, Vec<E>) {
+    ) -> (usize, Vec<E>, E) {
         let mut own = Vec::with_capacity(tables.len());
-        assert_eq!(tables.len(), constraints.len(), "a sum a table");
+        let mut terminal = E::ZERO;
+        assert_eq!(tables.len(), chain.len(), "a link a table");
         let unary = |n: usize| -> Vec<u64> { (0..BITS).map(|j| u64::from(n > j)).collect() };
         let word = |n: usize| -> u64 { (1u64 << n) - 1 };
         let set = |row: &mut super::ext::Row, columns: &[Expr], values: &[u64]| {
@@ -286,8 +364,18 @@ impl Shape {
             row.set(&self.least_word, word(table.least));
             row.set(&self.before_word, word(greatest));
             row.set(&self.index, gpow(i as u64).0);
-            row.set_ext(&self.constraints, constraints[i]);
+            let (after, seed, constraints) = chain[i];
+            row.set(&self.first, u64::from(i == 0));
+            row.set(&self.later, u64::from(i > 0));
+            row.set_ext(&self.after, after);
+            row.set_ext(&self.seed, seed);
+            row.set_ext(&self.constraints, constraints);
             let (_, reads, weight) = weights.read(height);
+            assert_eq!(seed * weight, after, "table {i}: its seed, under its weight");
+            row.set_ext(&self.chain, weight * constraints);
+            if i == 0 {
+                terminal = weight * constraints;
+            }
             row.set(&self.weights_id, weights.id(0));
             row.set(&self.weight_reads, reads);
             row.set_ext(&self.weight, weight);
@@ -296,6 +384,6 @@ impl Shape {
             set(&mut row, &self.greatest, &unary(greatest));
             trace.push(self.table, row);
         }
-        (greatest, own)
+        (greatest, own, terminal)
     }
 }

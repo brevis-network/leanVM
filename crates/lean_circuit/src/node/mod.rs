@@ -214,11 +214,17 @@ pub struct Bus {
     sh_wire: K,
     sh_ret: K,
     sh_keccak: K,
+    /// The table sumcheck's last check, which comes back up the shape's rows: from a row to the one before, the
+    /// flushes' forms to the last row, and the whole from the first row to the child row.
+    sh_back: K,
+    sh_forms: K,
+    sh_terminal: K,
     /// The rows that evaluate a child's constraints: their state, their return, and each table's sum.
     cn_wire: K,
     cn_ret: K,
     cn_sum: K,
     cn_leaf: K,
+    cn_seed: K,
     /// The rows that evaluate a child's flushes' leaves: their state and their return.
     cf_wire: K,
     cf_ret: K,
@@ -435,6 +441,9 @@ struct Child {
     /// How many flushes the child has, and how many steps the program of their leaves.
     flushes: Expr,
     leaf_program: Expr,
+    /// What the flushes' forms leave the table sumcheck's last check: a free value until the flushes' rows weigh
+    /// their leaves.
+    forms: Ext,
     /// `beta`, where the row reads it to put one more than it beside the evaluations, and how often that is read.
     beta: Ext,
     beta_at: Expr,
@@ -585,10 +594,14 @@ impl Node {
             sh_wire: fresh(),
             sh_ret: fresh(),
             sh_keccak: fresh(),
+            sh_back: fresh(),
+            sh_forms: fresh(),
+            sh_terminal: fresh(),
             cn_wire: fresh(),
             cn_ret: fresh(),
             cn_sum: fresh(),
             cn_leaf: fresh(),
+            cn_seed: fresh(),
             cf_wire: fresh(),
             cf_ret: fresh(),
             tw_wire: fresh(),
@@ -985,71 +998,109 @@ impl Node {
         let (_, beta_at, _) = specials.read(interp::BETA);
         row.set_ext(&c.beta, beta);
         row.set(&c.beta_at, beta_at);
+        // What the native verifier has at the point: each flush's leaf, the fingerprint of its tuple under the bus's
+        // weights and `beta`, or one more than its gate times one more than that.
+        let weights = [&[weight_first][..], &sampled[..sampled.len() - 1]].concat();
+        let mut offset = 0;
+        let mut native_leaves = Vec::new();
+        for (t, table) in child.circuit.tables.iter().enumerate() {
+            let column = |c: usize| evaluations.values[offset + c];
+            for flush in &table.flushes {
+                let fingerprint =
+                    (flush.coords.iter().zip(&weights)).fold(beta, |sum, (coord, &w)| sum + w * coord.eval(column));
+                let leaf = match flush.gate {
+                    None => fingerprint,
+                    Some(gate) => E::ONE + column(gate) * (E::ONE + fingerprint),
+                };
+                let pull = flush.direction == verifier::circuit::Direction::Pull;
+                native_leaves.push((t, pull, flush.gate.is_some(), leaf));
+            }
+            offset += table.width();
+        }
+        // Each flush's block in its side's tree, the largest first, and its selector: `eq` of the block's place and
+        // the bus's point past the block's variables. The push side's first block is the public tuple's.
+        let heights: Vec<usize> = shapes.iter().map(|shape| shape.log_height).collect();
+        let mut selectors = vec![E::ZERO; native_leaves.len()];
+        for side in [false, true] {
+            let own: Vec<usize> = (0..native_leaves.len())
+                .filter(|&f| native_leaves[f].1 == side)
+                .collect();
+            let mut sizes: Vec<usize> = if side { Vec::new() } else { vec![0] };
+            sizes.extend(own.iter().map(|&f| heights[native_leaves[f].0]));
+            let (offsets, _) = verifier::stack_offsets(&sizes);
+            for (b, &f) in own.iter().enumerate() {
+                let b = b + usize::from(!side);
+                let place = offsets[b] >> sizes[b];
+                selectors[f] = (end.point[sizes[b]..].iter().enumerate()).fold(E::ONE, |product, (bit, &zeta)| {
+                    product * if place >> bit & 1 == 1 { zeta } else { E::ONE + zeta }
+                });
+            }
+        }
+        // The last check, a table at a time from the last: the flushes' forms, the push side's under `xi^N` and the
+        // pull side's under `xi^(N+1)` for `N` constraints in all, are what the tables' constraints start from.
+        let point: Vec<E> = table_point.iter().rev().copied().collect();
+        let table_weights = verifier::table_weights(&heights, &point, &end.point);
+        let forms = (native_leaves.iter().zip(&selectors)).fold(E::ZERO, |sum, (&(t, pull, _, leaf), &selector)| {
+            sum + table_weights[t] * selector * leaf * if pull { xi } else { E::ONE }
+        });
+        row.set_ext(&c.forms, forms);
+        let mut chain = vec![(E::ZERO, E::ZERO, E::ZERO); shapes.len()];
+        let mut after = forms;
+        let mut offset: usize = child.circuit.tables.iter().map(verifier::circuit::Table::width).sum();
+        for (t, table) in child.circuit.tables.iter().enumerate().rev() {
+            offset -= table.width();
+            let column = |c: usize| evaluations.values[offset + c];
+            let seed = after * table_weights[t].inv();
+            let handed =
+                (table.constraints.iter().rev()).fold(seed, |sum, constraint| sum * xi + constraint.eval(column));
+            chain[t] = (after, seed, handed);
+            after = table_weights[t] * handed;
+        }
+        assert_eq!(after, read.table_terminal, "the table sumcheck's last check");
+
+        // The two programs, a row a multiplication: each table's constraints, by Horner's rule from its seed, go to
+        // its row of the shape, each flush's leaf to the flush's row.
+        let seeds: Vec<E> = chain.iter().map(|link| link.1).collect();
         let steps = interp::constraints(child.circuit);
         row.set(&c.program, gpow(steps.len() as u64).0);
         row.set(&c.entries[17], gpow(trace.len(self.constraints.table) as u64).0);
         let sums = self
             .constraints
-            .walk(trace, id, &steps, &mut evaluations, &mut specials);
+            .walk(trace, id, &steps, &mut evaluations, &mut specials, &seeds);
+        for (t, (&sum, link)) in sums.iter().zip(&chain).enumerate() {
+            assert_eq!(sum, link.2, "table {t}: its constraints at the point, from its seed");
+        }
         let steps = interp::flushes(child.circuit);
         row.set(&c.leaf_program, gpow(steps.len() as u64).0);
         row.set(&c.entries[19], gpow(trace.len(self.leaves.table) as u64).0);
-        let handed = self.leaves.walk(trace, id, &steps, &mut evaluations, &mut specials);
+        let handed = self
+            .leaves
+            .walk(trace, id, &steps, &mut evaluations, &mut specials, &[]);
         let counts: Vec<u64> = (0..interp::SPECIALS).map(|j| specials.left(j)).collect();
         row.set(&c.one_beta_reads, counts[interp::ONE_BETA]);
         self.samples.close(trace, first_sample, &counts[1..=sampled.len()]);
         row.set(&c.weight_reads, counts[sampled.len() + 1]);
         row.set(&c.xi_reads, counts[sampled.len() + 2]);
         row.set(&c.one_reads, counts[sampled.len() + 3]);
-        // The native sums: each table's constraints on its evaluations, under the powers of `xi`.
-        let mut offset = 0;
-        for (t, table) in child.circuit.tables.iter().enumerate() {
-            let column = |c: usize| evaluations.values[offset + c];
-            let native =
-                (table.constraints.iter().rev()).fold(E::ZERO, |sum, constraint| sum * xi + constraint.eval(column));
-            assert_eq!(sums[t], native, "table {t}: its constraints at the point");
-            offset += table.width();
-        }
-        // The native leaves: a flush's fingerprint, the tuple's coordinates under the bus's weights and `beta`, or
-        // one more than its gate times one more than that.
-        let (weights, beta) = (
-            [&[weight_first][..], &sampled[..sampled.len() - 1]].concat(),
-            sampled[sampled.len() - 1],
-        );
-        let mut offset = 0;
-        let mut leaves = Vec::with_capacity(handed.len());
-        for table in &child.circuit.tables {
-            let column = |c: usize| evaluations.values[offset + c];
-            for flush in &table.flushes {
-                let fingerprint =
-                    (flush.coords.iter().zip(&weights)).fold(beta, |sum, (coord, &w)| sum + w * coord.eval(column));
-                let native = match flush.gate {
-                    None => fingerprint,
-                    Some(gate) => E::ONE + column(gate) * (E::ONE + fingerprint),
-                };
-                // The program hands out a gated leaf less one.
-                let gated = flush.gate.is_some();
-                let at = leaves.len();
-                let leaf = if gated { handed[at] + E::ONE } else { handed[at] };
+        // The program hands out a gated leaf less one.
+        assert_eq!(handed.len(), native_leaves.len(), "a leaf a flush");
+        let leaves: Vec<(E, bool)> = (handed.iter().zip(&native_leaves).enumerate())
+            .map(|(at, (&handed, &(_, _, gated, native)))| {
+                let leaf = if gated { handed + E::ONE } else { handed };
                 assert_eq!(leaf, native, "flush {at}: its leaf at the point");
-                leaves.push((leaf, gated));
-            }
-            offset += table.width();
-        }
-        assert_eq!(leaves.len(), handed.len(), "a leaf a flush");
+                (leaf, gated)
+            })
+            .collect();
         row.set(&c.flushes, gpow(leaves.len() as u64).0);
         row.set(&c.entries[18], gpow(trace.len(self.flushes.table) as u64).0);
         self.flushes.walk(trace, id, &leaves);
         row.set(&c.entries[16], gpow(trace.len(self.shape.table) as u64).0);
-        let (greatest, table_weights) = self.shape.walk(trace, id, &shapes, &sums, &mut by_height);
+        let (greatest, read_weights, terminal) = self.shape.walk(trace, id, &shapes, &chain, &mut by_height);
         assert_eq!(greatest, script.table_rounds, "the table sumcheck's rounds");
-        // The native weights: each table's, by its height, at the sumcheck's point and the bus's.
-        let heights: Vec<usize> = shapes.iter().map(|shape| shape.log_height).collect();
-        let point: Vec<E> = table_point.iter().rev().copied().collect();
+        assert_eq!(read_weights, table_weights, "the tables' weights");
         assert_eq!(
-            table_weights,
-            verifier::table_weights(&heights, &point, &end.point),
-            "the tables' weights"
+            terminal, read.table_terminal,
+            "the last check the shape's rows put together"
         );
         row.set(&c.sid_keccak, sponge.sid());
         row.set(&c.cid_keccak, sponge.cid());
@@ -1599,7 +1650,7 @@ impl Child {
             "one beta reads",
         ]
         .map(|name| t.committed(name));
-        let beta = Ext::committed(&mut t, "beta");
+        let [beta, forms] = ["beta", "forms"].map(|name| Ext::committed(&mut t, name));
         let keccak_end = Ext::committed(&mut t, "keccak end");
         // The coordinates of the Keccak table's point that say which instance of a pack: the first claim's instance
         // weights are their kernel.
@@ -1797,6 +1848,11 @@ impl Child {
             Shape::call(bus, &entries[16], &id, tables_count.clone(), &base * gpow(WEIGHTS)),
         );
         t.pull("child: shape return", Shape::returned(bus, &id, &table_rounds));
+        // The table sumcheck's last check: the tables' constraints and the flushes' forms at the point, under the
+        // powers of `xi` and the tables' weights, are the claim the rounds left. The shape's rows put it together
+        // from the forms' part, which is a free value until the flushes' rows weigh their leaves.
+        t.push("child: flushes' forms", Shape::forms(bus, &id, &forms));
+        t.pull("child: last check", Shape::terminal(bus, &id, &table_end));
         t.pull(
             "child: keccak table's height",
             Shape::keccak_height(bus, &id, &keccak_height),
@@ -2186,6 +2242,7 @@ impl Child {
             one_reads,
             flushes: flushes_count,
             leaf_program: leaf_steps,
+            forms,
             beta,
             beta_at,
             one_beta_reads,

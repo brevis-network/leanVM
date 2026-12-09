@@ -79,6 +79,8 @@ pub struct Step {
     pub keep_sum: bool,
     pub keep_leaf: bool,
     pub ends: Ends,
+    /// Whether the row is the first of a table's constraints: the sum is then the table's seed.
+    pub starts: bool,
 }
 
 impl Step {
@@ -91,6 +93,7 @@ impl Step {
             keep_sum: true,
             keep_leaf: true,
             ends: Ends::Nothing,
+            starts: false,
         }
     }
 }
@@ -166,21 +169,21 @@ pub fn flushes(circuit: &Circuit) -> Vec<Step> {
     steps
 }
 
-/// The program of `circuit`'s constraints: a table at a time, from its last constraint to its first.
+/// The program of `circuit`'s constraints: a table at a time, from its last constraint to its first, by Horner's
+/// rule from a seed the table is given. A table of constraints `C_0 .. C_(n-1)` hands out
+/// `sum_i xi^i C_i + xi^n seed`.
 pub fn constraints(circuit: &Circuit) -> Vec<Step> {
     let one = Value::Special(ONE);
     let mut steps = Vec::new();
     let mut offset = 0;
     for table in &circuit.tables {
         let start = steps.len();
-        for (i, constraint) in table.constraints.iter().enumerate().rev() {
-            if i + 1 < table.constraints.len() {
-                steps.push(Step {
-                    to_sum: K(1),
-                    keep_sum: false,
-                    ..Step::new(First::Sum, Value::Special(XI))
-                });
-            }
+        for constraint in table.constraints.iter().rev() {
+            steps.push(Step {
+                to_sum: K(1),
+                keep_sum: false,
+                ..Step::new(First::Sum, Value::Special(XI))
+            });
             for &(monomial, constant) in constraint.terms() {
                 let (first, second) = operands(monomial, offset);
                 steps.push(Step {
@@ -189,11 +192,11 @@ pub fn constraints(circuit: &Circuit) -> Vec<Step> {
                 });
             }
         }
-        // A table of no term still hands out its sum, zero.
+        // A table of no constraint hands its seed on.
         if steps.len() == start {
             steps.push(Step::new(First::Read(one), one));
         }
-        steps[start].keep_sum = false;
+        steps[start].starts = true;
         steps.last_mut().expect("a table's steps").ends = Ends::Table;
         offset += table.width();
     }
@@ -233,6 +236,8 @@ pub struct Program {
     sum_next: Ext,
     /// The flushes' table has the leaf too.
     leaf: Option<LeafCells>,
+    /// The constraints' table has whether the row is a table's first, where the sum is the table's seed.
+    starts: Option<Expr>,
 }
 
 /// The cells of the second running value: its constant, whether the first value is it, whether it goes on from its
@@ -312,6 +317,7 @@ impl Program {
                 next,
             }
         });
+        let starts = (!leaves).then(|| t.boolean("starts"));
         let folds = leaf.as_ref().map_or(fold.clone(), |l| &fold + &l.fold);
         t.constrain(&(&(&fetch + &act) + &folds));
         for unread in [&first_reads, &first_id] {
@@ -333,10 +339,28 @@ impl Program {
             ]
             .concat()
         };
+        // A table's first row takes its sum from the table's seed, not from the row before.
+        let carried = starts
+            .as_ref()
+            .map_or(sum.clone(), |starts| sum.times_base(&(&act + starts)));
         t.pull(
             "program: state",
-            state(id, cnt.clone(), index.clone(), &sum, leaf.as_ref().map(|l| &l.value)),
+            state(
+                id,
+                cnt.clone(),
+                index.clone(),
+                &carried,
+                leaf.as_ref().map(|l| &l.value),
+            ),
         );
+        if let Some(starts) = &starts {
+            t.flush(
+                Direction::Pull,
+                "program: table's seed".into(),
+                Self::table_seed(bus, &ret, index.clone(), &sum),
+                Some(starts),
+            );
+        }
         t.flush(
             Direction::Pull,
             "program: first value".into(),
@@ -358,9 +382,12 @@ impl Program {
             Relay::at(bus, &second_id, &second_reads * gpow(1), &second),
         );
         let left = &cnt * g_inv();
-        for (gate, label, next_index) in [
-            (&keep, "program: next state", index.clone()),
-            (&reset, "program: next unit's state", &index * gpow(1)),
+        // The next table's rows start from its seed: the state carries no sum to them.
+        let nothing = Ext::zero();
+        let to_next_unit = if leaves { &sum_next } else { &nothing };
+        for (gate, label, next_index, carried) in [
+            (&keep, "program: next state", index.clone(), &sum_next),
+            (&reset, "program: next unit's state", &index * gpow(1), to_next_unit),
         ] {
             t.flush(
                 Direction::Push,
@@ -369,7 +396,7 @@ impl Program {
                     next_id.clone(),
                     left.clone(),
                     next_index,
-                    &sum_next,
+                    carried,
                     leaf.as_ref().map(|l| &l.next),
                 ),
                 Some(gate),
@@ -414,6 +441,7 @@ impl Program {
             sum,
             sum_next,
             leaf,
+            starts,
         }
     }
 
@@ -441,6 +469,15 @@ impl Program {
         vec![Expr::constant(back), ret.clone()]
     }
 
+    /// The tuple that gives the rows of the caller `ret` the seed of its table `index`.
+    pub fn table_seed(bus: &Bus, ret: &Expr, index: Expr, seed: &Ext) -> Vec<Expr> {
+        [
+            vec![Expr::constant(bus.cn_seed), ret.clone(), index],
+            seed.coords().to_vec(),
+        ]
+        .concat()
+    }
+
     /// The tuple that hands the caller `ret` the constraints' sum of its table `index`.
     pub fn table_sum(bus: &Bus, ret: &Expr, index: Expr, sum: &Ext) -> Vec<Expr> {
         [
@@ -459,8 +496,9 @@ impl Program {
         .concat()
     }
 
-    /// Walk a child's program for the caller `ret`: `evaluations` are the child's on the relay channel, and
-    /// `specials` the values beside them. Returns what the rows hand out: each table's sum, or each flush's leaf.
+    /// Walk a child's program for the caller `ret`: `evaluations` are the child's on the relay channel, `specials`
+    /// the values beside them, and `seeds` each table's seed, for the constraints' program.
+    /// Returns what the rows hand out: each table's sum, or each flush's leaf.
     ///
     /// # Panics
     ///
@@ -472,6 +510,7 @@ impl Program {
         steps: &[Step],
         evaluations: &mut Relay,
         specials: &mut Relay,
+        seeds: &[E],
     ) -> Vec<E> {
         let mut handed = Vec::new();
         let (mut sum, mut leaf) = (E::ZERO, E::ZERO);
@@ -500,6 +539,14 @@ impl Program {
             row.set(&self.index, gpow(handed.len() as u64).0);
             row.set(&self.keep, u64::from(more && !hands));
             row.set(&self.reset, u64::from(more && hands));
+            if let Some(starts) = &self.starts {
+                row.set(starts, u64::from(step.starts));
+                if step.starts {
+                    sum = seeds[handed.len()];
+                }
+            } else {
+                assert!(!step.starts, "a step of the flushes' program");
+            }
             row.set_ext(&self.sum, sum);
             row.set(&self.fold, u64::from(step.first == First::Sum));
             if let Some(l) = &self.leaf {
