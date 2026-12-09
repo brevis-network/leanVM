@@ -62,7 +62,7 @@ fn one_node_walks_leaves_of_every_size() {
     let mut shapes = Vec::new();
     for n in [1, 8, 16, 32, 100] {
         let leaf = leaf(n);
-        let instance = node.instance(&leaf.child());
+        let instance = node.instance(&[leaf.child()]);
         if let Err(errors) = check(&instance.circuit, &instance.witness, &instance.public) {
             panic!("{n} signatures: {}", report(&errors));
         }
@@ -90,12 +90,45 @@ fn one_node_walks_leaves_of_every_size() {
     assert_eq!(stacks, [16, 17, 18, 19, 21], "the stacks the sizes were chosen for");
 }
 
+/// One node over several children: leaves of different sizes, a row of the child table each, every loop called a
+/// child at a time. The node's public input is the chain over its children, so it changes with their order.
+#[test]
+fn one_node_walks_several_children() {
+    let node = Node::new(2);
+    let iv = node.kind.iv();
+    let leaves = [leaf(8), leaf(1), leaf(16)];
+    let children: Vec<ChildProof> = leaves.iter().map(Leaf::child).collect();
+    let instance = node.instance(&children);
+    if let Err(errors) = check(&instance.circuit, &instance.witness, &instance.public) {
+        panic!("three children: {}", report(&errors));
+    }
+    let (proof, _) = prove_kind(
+        iv,
+        &instance.params,
+        &instance.circuit,
+        &instance.witness,
+        &instance.public,
+        1,
+    )
+    .expect("the node proves");
+    assert_eq!(
+        verify_kind(&node.kind, iv, &instance.public, &proof).expect("the node verifies"),
+        instance.params
+    );
+    assert_eq!(instance.params[0], 3, "a row a child");
+    let swapped = node.instance(&[children[1], children[0], children[2]]);
+    assert_ne!(
+        swapped.public, instance.public,
+        "the statement is of the children in their order"
+    );
+}
+
 /// What the tables check: a changed value in a row of each fails the circuit.
 #[test]
 fn a_changed_row_fails() {
     let node = Node::new(2);
     let leaf = leaf(3);
-    let instance = node.instance(&leaf.child());
+    let instance = node.instance(&[leaf.child()]);
     check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
     for (t, table) in instance.circuit.tables.iter().enumerate() {
         if t == instance.circuit.keccak.table {
@@ -130,7 +163,7 @@ fn node_cost() {
     let iv = node.kind.iv();
     for n in [100, 1300] {
         let leaf = leaf(n);
-        let instance = node.instance(&leaf.child());
+        let instance = node.instance(&[leaf.child()]);
         check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
         println!(
             "leaf of {n} signatures: stack 2^{}, bus depth {}",
@@ -231,7 +264,7 @@ fn node_cost() {
 fn node_over_node_cost() {
     let below = Node::new(2);
     let leaf = leaf(1300);
-    let first = below.instance(&leaf.child());
+    let first = below.instance(&[leaf.child()]);
     let (proof, _) = prove_kind(
         below.kind.iv(),
         &first.params,
@@ -257,7 +290,7 @@ fn node_over_node_cost() {
         public_input: first.public,
         proof: &proof[header..],
     };
-    let instance = above.instance(&child);
+    let instance = above.instance(&[child]);
     check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
     let mut total = 0;
     for (t, table) in instance.circuit.tables.iter().enumerate() {
@@ -353,6 +386,6 @@ fn structure_cost() {
     let leaf = leaf(1300);
     let child = leaf.child();
     report("leaf of 1300 signatures", child.circuit);
-    let instance = node.instance(&child);
+    let instance = node.instance(&[child]);
     report("node over that leaf", &instance.circuit);
 }

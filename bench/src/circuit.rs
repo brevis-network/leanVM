@@ -328,7 +328,7 @@ pub fn run_node(
     plan: Plan,
 ) {
     use lean_circuit::node::{ChildProof, Node};
-    assert_eq!(n, 1, "the node takes one child so far");
+    assert!(n > 0, "a node of a child at least");
     let signers = signers_cache::get_signers::<StableProver>(xmss_per_leaf)[..xmss_per_leaf].to_vec();
     let leaf = XmssCircuit::new(xmss_per_leaf);
     let (leaf_witness, leaf_public) = leaf.witness(&signers);
@@ -352,7 +352,7 @@ pub fn run_node(
     };
     // The node over the leaf, once: its proof is the child of the node above it, which walks the node's rate.
     let below = Node::new(leaf_log_inv_rate);
-    let first = below.instance(&child);
+    let first = below.instance(&[child]);
     let (first_proof, _) = lean_circuit::prove_kind(
         below.kind.iv(),
         &first.params,
@@ -373,12 +373,14 @@ pub fn run_node(
     } else {
         (child, Node::new(leaf_log_inv_rate))
     };
+    // The same proof `n` times: a node's cost is in its children's sizes, not in what they say.
+    let children = vec![child; n];
     let node_iv = node.kind.iv();
     let trace_span = tracing::info_span!("node", log_inv_rate).entered();
     let ((proof, stats, instance, witness_time), time) = plan.warm_then_measure(|last| {
         let _quiet = (!last).then(bench_harness::suppress_tracing);
         let started = std::time::Instant::now();
-        let instance = node.instance(&child);
+        let instance = node.instance(&children);
         let witness_time = started.elapsed();
         let (proof, stats) = lean_circuit::prove_kind(
             node_iv,
@@ -398,7 +400,7 @@ pub fn run_node(
     drop(trace_span);
     report(
         &format!(
-            "\nnode over {} of {} leanXMSS signatures, leaf rate = 1/{}, node rate = 1/{}",
+            "\nnode over {n} x {} of {} leanXMSS signatures, leaf rate = 1/{}, node rate = 1/{}",
             if over_node {
                 "a node's proof over one leaf"
             } else {
@@ -434,7 +436,8 @@ pub fn run_node(
     println!("                                evaluations and places. By programs, tables' rows, a count of");
     println!("                                constraints and a choice of columns that are free values still");
     println!("  not checked yet             : the child's shape and IV, and the point the Keccak reduction starts");
-    println!("                                at");
+    println!("                                at. The node's public input is a chain over its children's IVs and");
+    println!("                                public inputs, not yet the list of their claims");
 }
 
 #[cfg(any())] // not ported to main's leanXMSS and proof format yet
