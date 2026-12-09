@@ -387,13 +387,13 @@ pub fn run_node(n: usize, xmss_per_leaf: usize, leaf_log_inv_rate: usize, log_in
     );
     println!("  checked                     : the transcript, the bus's GKR, the rounds of the table sumcheck,");
     println!("                                the Keccak reduction from its first claim's value to its two");
-    println!("                                openings, WHIR's folds, the queries' leaves, Merkle paths and folds,");
-    println!("                                the claim each level hands the next, the final polynomial, the last");
-    println!("                                sumcheck, the weights WHIR's own claims leave and its last check");
+    println!("                                openings, the ring switch's target, WHIR's folds, the queries'");
+    println!("                                leaves, Merkle paths and folds, the claim each level hands the next,");
+    println!("                                the final polynomial, the last sumcheck, the weights WHIR's own");
+    println!("                                claims leave and its last check");
     println!("  not checked yet             : the leaf's shape and IV, what the table sumcheck starts from and");
-    println!("                                ends in, the point the Keccak reduction starts at, the ring switch,");
-    println!("                                the claim WHIR starts from and the stacked claims' weight in its");
-    println!("                                last check");
+    println!("                                ends in, the point the Keccak reduction starts at, the claim WHIR");
+    println!("                                starts from and the stacked claims' weight in its last check");
 }
 
 #[cfg(any())] // not ported to main's leanXMSS and proof format yet

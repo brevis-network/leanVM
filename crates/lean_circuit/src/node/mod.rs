@@ -17,6 +17,7 @@ mod ext;
 mod gkr;
 mod keccak;
 mod openings;
+mod ring;
 mod rounds;
 mod skip;
 mod transcript;
@@ -36,6 +37,7 @@ use self::ext::{Ext, Row, assert_eq};
 use self::gkr::{Layers, Rounds};
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
 use self::openings::KeccakOpenings;
+use self::ring::Ring;
 use self::rounds::Plain;
 use self::skip::{Script, Skip};
 use self::transcript::{Grind, Sponge, Tr};
@@ -170,6 +172,12 @@ pub struct Bus {
     /// The loop that puts a point no table derives yet on the point channel.
     ps_wire: K,
     ps_ret: K,
+    /// The ring switch: its rows' state, the map's challenges beside it, its target's return, and the slices it
+    /// hands the row that checks them.
+    ring_wire: K,
+    ring_ret: K,
+    ring_side: [K; 3],
+    ring_slice: K,
     /// A value rows read as often as they ask: a reader takes the tuple under a count and puts it back under the
     /// next, and the row the value is of puts it under no count and takes it back under the last.
     relay: K,
@@ -355,7 +363,10 @@ struct Child {
     sid_layers: Expr,
     cid_layers: Expr,
     keccak_point: Expr,
-    skipped_tail: Expr,
+    ring_bits: Expr,
+    ring_map: Vec<Ext>,
+    gamma: Ext,
+    ring_target: Ext,
     sid_openings: Expr,
     cid_openings: Expr,
     keccak_committed: Ext,
@@ -411,6 +422,7 @@ pub struct Node {
     weights: KeccakWeights,
     openings: KeccakOpenings,
     products: EqProducts,
+    ring: Ring,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -479,6 +491,10 @@ impl Node {
             kl_mu_end: [fresh(), fresh(), fresh()],
             ps_wire: fresh(),
             ps_ret: fresh(),
+            ring_wire: fresh(),
+            ring_ret: fresh(),
+            ring_side: [fresh(), fresh(), fresh()],
+            ring_slice: fresh(),
             relay: fresh(),
             eq_wire: fresh(),
             eq_ret: fresh(),
@@ -531,6 +547,7 @@ impl Node {
         let weights = KeccakWeights::build(&mut tables, &bus, rows(19));
         let openings = KeccakOpenings::build(&mut tables, &bus, rows(20));
         let products = EqProducts::build(&mut tables, &bus, rows(21));
+        let ring = Ring::build(&mut tables, &bus, rows(22));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -538,7 +555,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 22,
+            params: 23,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -565,6 +582,7 @@ impl Node {
             weights,
             openings,
             products,
+            ring,
         }
     }
 
@@ -604,6 +622,7 @@ impl Node {
             self.weights.table,
             self.openings.table,
             self.products.table,
+            self.ring.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -764,9 +783,9 @@ impl Node {
         // The tables' evaluations: no table checks them yet. The walk goes round those of the Keccak table's output
         // lanes, which the first claim's value reads.
         row.set(&c.entries[5], gpow(trace.len(self.skip.table) as u64).0);
-        row.set(&c.skipped, gpow(script.head.len() as u64).0);
+        row.set(&c.skipped, gpow(script.head as u64).0);
         self.skip
-            .walk(tr, grind, trace, &mut sponge, &mut next, &script.head, id, 1);
+            .walk(tr, grind, trace, &mut sponge, &mut next, script.head, id, 1);
         let out_id = sponge.sid();
         row.set(&c.sid_out, out_id);
         let outputs: Vec<E> = (0..STATE_LANES)
@@ -777,9 +796,9 @@ impl Node {
             })
             .collect();
         row.set(&c.entries[15], gpow(trace.len(self.skip.table) as u64).0);
-        row.set(&c.skipped_middle, gpow(script.middle.len() as u64).0);
+        row.set(&c.skipped_middle, gpow(script.middle as u64).0);
         self.skip
-            .walk(tr, grind, trace, &mut sponge, &mut next, &script.middle, id, 6);
+            .walk(tr, grind, trace, &mut sponge, &mut next, script.middle, id, 6);
         row.set(&c.sid_keccak, sponge.sid());
         row.set(&c.cid_keccak, sponge.cid());
 
@@ -879,7 +898,7 @@ impl Node {
 
         // The two openings, a row.
         row.set(&c.entries[14], gpow(trace.len(self.openings.table) as u64).0);
-        let first_value = self.openings.walk(
+        let (first_value, slices, slices_id) = self.openings.walk(
             &self.plain,
             tr,
             grind,
@@ -899,11 +918,22 @@ impl Node {
         row.set(&c.sid_openings, sponge.sid());
         row.set(&c.cid_openings, sponge.cid());
 
-        // The ring switch's challenges and the batching challenge: no table checks them yet.
-        row.set(&c.entries[12], gpow(trace.len(self.skip.table) as u64).0);
-        row.set(&c.skipped_tail, gpow(script.tail.len() as u64).0);
-        self.skip
-            .walk(tr, grind, trace, &mut sponge, &mut next, &script.tail, id, 5);
+        // The ring switch: the map's challenges under the batching grind, the batching challenge, and the target, a
+        // row a slice.
+        let nonce = next();
+        let mut map = vec![tr.grind(grind, trace, &mut sponge, nonce, script.ring_bits)];
+        map.extend((1..2 * ring::MAP).map(|_| tr.challenge(grind, trace, &mut sponge)));
+        let gamma = tr.challenge(grind, trace, &mut sponge);
+        row.set(&c.ring_bits, gpow(u64::from(script.ring_bits)).0);
+        for (column, &challenge) in c.ring_map.iter().zip(&map) {
+            row.set_ext(column, challenge);
+        }
+        row.set_ext(&c.gamma, gamma);
+        row.set(&c.entries[12], gpow(trace.len(self.ring.table) as u64).0);
+        let (f, g) = map.split_at(ring::MAP);
+        let ring_target = self.ring.walk(trace, id, &slices, slices_id, f, g);
+        assert_eq!(ring_target, read.ring_target, "the ring switch's target");
+        row.set_ext(&c.ring_target, ring_target);
         row.set(&c.sid_head, sponge.sid());
         row.set(&c.cid_head, sponge.cid());
 
@@ -1185,7 +1215,7 @@ impl Child {
             sid_layers,
             cid_layers,
             keccak_point,
-            skipped_tail,
+            ring_bits,
             sid_openings,
             cid_openings,
         ] = [
@@ -1195,13 +1225,19 @@ impl Child {
             "sid layers",
             "cid layers",
             "keccak point",
-            "skipped tail",
+            "ring bits",
             "sid openings",
             "cid openings",
         ]
         .map(|name| t.committed(name));
         let keccak_value = Ext::committed(&mut t, "keccak value");
         let keccak_committed = Ext::committed(&mut t, "keccak committed");
+        // The ring switch: its map's challenges, `f` then `g`, the batching challenge drawn after them, and its
+        // target.
+        let ring_map: Vec<Ext> = (0..2 * ring::MAP)
+            .map(|j| Ext::committed(&mut t, &format!("ring map {j}")))
+            .collect();
+        let [gamma, ring_target] = ["gamma", "ring target"].map(|name| Ext::committed(&mut t, name));
         let keccak_end = Ext::committed(&mut t, "keccak end");
         // The coordinates of the Keccak table's point that say which instance of a pack: the first claim's instance
         // weights are their kernel.
@@ -1418,33 +1454,23 @@ impl Child {
         // output lanes, which the first claim's value reads and the walk goes round.
         t.push(
             "child: skip",
-            Skip::call(
-                bus,
-                &entries[5],
-                sid_table.clone(),
-                cid_table.clone(),
-                skipped.clone(),
-                &id,
-                1,
-            ),
+            Skip::call(bus, &entries[5], sid_table.clone(), skipped.clone(), &id, 1),
         );
-        t.pull("child: skip return", Skip::returned(bus, &id, 1, &sid_out, &cid_keccak));
+        t.pull("child: skip return", Skip::returned(bus, &id, 1, &sid_out));
+        // The evaluations are scalars: no challenge is drawn among them.
+        t.constrain(&(&cid_table + &cid_keccak));
         t.push(
             "child: skip middle",
             Skip::call(
                 bus,
                 &entries[15],
                 &sid_out * gpow(STATE_LANES as u64),
-                cid_keccak.clone(),
                 skipped_middle.clone(),
                 &id,
                 6,
             ),
         );
-        t.pull(
-            "child: skip middle return",
-            Skip::returned(bus, &id, 6, &sid_keccak, &cid_keccak),
-        );
+        t.pull("child: skip middle return", Skip::returned(bus, &id, 6, &sid_keccak));
         // The Keccak reduction's first claim. Its challenges: the segment's under a grind, whose nonce counts as a
         // scalar, then the lanes'. The scalar it adds, the committed state's, follows them.
         let first_bits = verifier::grinding_bits((1 + verifier::keccak::LANE_BITS) as u128);
@@ -1582,23 +1608,33 @@ impl Child {
             "child: keccak openings return",
             KeccakOpenings::returned(bus, &id, &sid_openings, &cid_openings, &keccak_value),
         );
-        // The ring switch's challenges and the batching challenge: unchecked for now.
+        // The ring switch. Its map's challenges are drawn under the batching grind, whose nonce is a scalar and whose
+        // bits the stacked claims' count sets: a free value until the child's shape has its rows. The batching
+        // challenge follows them.
+        let sid_ring = &sid_openings * gpow(1);
+        for (j, challenge) in ring_map.iter().chain([&gamma]).enumerate() {
+            let bits = if j == 0 { ring_bits.clone() } else { Expr::one() };
+            t.pull(
+                format!("child: ring challenge {j}"),
+                [
+                    vec![c(bus.challenge), &cid_openings * gpow(j as u64), sid_ring.clone()],
+                    challenge.coords().to_vec(),
+                    vec![bits],
+                ]
+                .concat(),
+            );
+        }
+        t.constrain(&(&sid_ring + &sid_head));
+        t.constrain(&(&(&cid_openings * gpow(2 * ring::MAP as u64 + 1)) + &cid_head));
+        // Its target, a row a slice from the last, which is the scalar before the openings' end.
         t.push(
-            "child: skip tail",
-            Skip::call(
-                bus,
-                &entries[12],
-                sid_openings.clone(),
-                cid_openings.clone(),
-                skipped_tail.clone(),
-                &id,
-                5,
-            ),
+            "child: ring switch",
+            Ring::call(bus, &entries[12], &id, &sid_openings * g_inv()),
         );
-        t.pull(
-            "child: skip tail return",
-            Skip::returned(bus, &id, 5, &sid_head, &cid_head),
-        );
+        for tuple in Ring::side(bus, &entries[12], &ring_map) {
+            t.push("child: ring map", tuple);
+        }
+        t.pull("child: ring target", Ring::returned(bus, &id, &ring_target));
         // WHIR, from the commitment's root: as many levels as the row says.
         t.push(
             "child: whir",
@@ -1692,7 +1728,10 @@ impl Child {
             sid_layers,
             cid_layers,
             keccak_point,
-            skipped_tail,
+            ring_bits,
+            ring_map,
+            gamma,
+            ring_target,
             sid_openings,
             cid_openings,
             keccak_committed,

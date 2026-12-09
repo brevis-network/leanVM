@@ -243,11 +243,7 @@ impl KeccakOpenings {
         for (z, slice) in slices.iter().enumerate() {
             t.pull(
                 format!("keccak openings: slice {z}"),
-                [
-                    vec![c(bus.scalar), &counters[2][0] * gpow(z as u64)],
-                    slice.coords().to_vec(),
-                ]
-                .concat(),
+                super::ring::Ring::slice(bus, &ret, c(K(z as u64)), slice),
             );
         }
         // What the row reads of the claims: the first's lane weights and segment and the last's lane weights and bit
@@ -371,7 +367,8 @@ impl KeccakOpenings {
     /// the first claim added, `first` its bit weights and `sigma_first` its segment's coordinate, `end` what the
     /// layers left, `last_id` the identifier of the last coordinate of the last claim's point, and `outputs` the
     /// output lanes' evaluations, read from the scalar `out_id` on.
-    /// Returns the first claim's value.
+    /// Returns the first claim's value, and the inputs' slices with the index of the first among the transcript's
+    /// scalars.
     ///
     /// # Panics
     ///
@@ -393,7 +390,7 @@ impl KeccakOpenings {
         last_id: u64,
         out_id: u64,
         outputs: &[E],
-    ) -> E {
+    ) -> (E, Vec<E>, u64) {
         let z = trace.len(self.table) as u64;
         let mut row = trace.row(self.table);
         let set = |row: &mut Row, columns: &[Ext], values: &[E]| {
@@ -438,6 +435,7 @@ impl KeccakOpenings {
             plain, tr, grind, trace, sponge, next, &mut row, 1, z, end.value, PACK_BITS,
         );
         let (after, slot) = self.sumcheck(plain, tr, grind, trace, sponge, next, &mut row, 2, z, after, SLOT_BITS);
+        let slices_id = sponge.sid();
         let slices: Vec<E> = (0..K_BITS)
             .map(|_| {
                 let slice = next();
@@ -501,7 +499,7 @@ impl KeccakOpenings {
         row.set_ext(&self.dot_outputs, dot_outputs);
         row.set_ext(&self.first_value, first_value);
         trace.push(self.table, row);
-        first_value
+        (first_value, slices, slices_id)
     }
 
     /// Sumcheck `k` of the row at index `z`: its rounds, and what the row holds of it.

@@ -1,10 +1,10 @@
-//! The transcript events the node does not check yet, walked as they are: a row reads a scalar, or draws a
-//! challenge, and uses neither.
+//! The tables' evaluations the node does not check yet, walked as they are: a row reads a scalar and uses nothing of
+//! it.
 //!
-//! The phases between the bus's GKR and the end of the proof come table by table.
-//! Until a phase has its tables, its reads and draws pass through here, so the transcript runs to its end and the
-//! phases after it draw the challenges the native verifier draws.
-//! Nothing here is sound: the number of events and each grind's bits are free values.
+//! Until the tables' claims have their rows, the evaluations pass through here, so the transcript runs to its end.
+//! Nothing here is sound: how many scalars a walk reads is a free value.
+//! The module also holds the script of a child's proof past its bus's GKR: what each phase reads, by the child's
+//! shape.
 
 use keccak256::STATE_LANES;
 use verifier::circuit::{Circuit, CircuitLayout, Column, Count, Direction, Expr, TableBuilder, TableKind, gpow};
@@ -14,17 +14,6 @@ use verifier::{E, K};
 use super::ext::Ext;
 use super::transcript::{Grind, Sponge, Tr};
 use super::{Bus, Trace, g_inv, next_ids, row_ids};
-
-/// One event of a transcript.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event {
-    /// A scalar read and absorbed.
-    Scalar,
-    /// A challenge drawn.
-    Challenge,
-    /// A grind of that many bits: its nonce, and the challenge its permutation gives.
-    Grind(u32),
-}
 
 /// What a WHIR level reads, in the segments the node's level row walks.
 #[derive(Clone, Debug, Default)]
@@ -55,31 +44,17 @@ pub struct Script {
     /// The rounds of the table sumcheck.
     pub table_rounds: usize,
     /// The tables' evaluations before those of the Keccak table's output lanes.
-    pub head: Vec<Event>,
+    pub head: usize,
     /// The tables' evaluations after them.
-    pub middle: Vec<Event>,
+    pub middle: usize,
     /// The bits of the grind the Keccak reduction's first challenge is under.
     pub first_bits: u32,
     /// The Keccak reduction's layers.
     pub keccak_layers: usize,
-    /// The ring switch's challenges and the batching challenge.
-    pub tail: Vec<Event>,
+    /// The bits of the grind the ring switch's challenges and the batching challenge are under.
+    pub ring_bits: u32,
     /// WHIR, level by level.
     pub levels: Vec<LevelScript>,
-}
-
-fn scalars(events: &mut Vec<Event>, count: usize) {
-    events.extend(std::iter::repeat_n(Event::Scalar, count));
-}
-
-/// `count` challenges, the first under a grind of `bits` bits: no grind at all for no bit.
-fn challenges(events: &mut Vec<Event>, bits: u32, count: usize) {
-    if count == 0 {
-        assert_eq!(bits, 0, "a grind is followed by a challenge");
-        return;
-    }
-    events.push(if bits > 0 { Event::Grind(bits) } else { Event::Challenge });
-    events.extend(std::iter::repeat_n(Event::Challenge, count - 1));
 }
 
 impl Script {
@@ -90,8 +65,6 @@ impl Script {
     ///
     /// If the circuit has no layout or the commitment no configuration: no proof of it verifies.
     pub fn after_gkr(circuit: &Circuit, layout: &CircuitLayout, log_inv_rate: usize) -> Self {
-        let mut head = Vec::new();
-        let s = &mut head;
         // The table sumcheck, its challenge and its rounds of degree three, has its rows. Every column's evaluation
         // follows it.
         let constraints: usize = circuit.tables.iter().map(|t| t.constraints.len()).sum();
@@ -116,9 +89,7 @@ impl Script {
             before > 0 && after > 0,
             "evaluations on both sides of the output lanes'"
         );
-        scalars(s, before);
-        let mut middle = Vec::new();
-        scalars(&mut middle, after);
+        let (head, middle) = (before, after);
 
         // The Keccak reduction has its rows: the first claim's challenges and the scalar it adds are the child row's
         // to read, then a layer per round of a segment, then the two openings.
@@ -130,13 +101,9 @@ impl Script {
             "two segments, a committed state between them"
         );
         assert_eq!(verifier::grinding_bits(2), 0, "a layer's last challenge takes no grind");
-        let mut tail = Vec::new();
-        let s = &mut tail;
-
-        // The ring switch under the batching grind, then the batching challenge.
-        let claims = verifier::circuit::stacked_claims(layout);
-        challenges(s, verifier::batch_grinding_bits(claims), 16);
-        challenges(s, 0, 1);
+        // The ring switch's challenges under the batching grind, then the batching challenge: the child row's to read.
+        let ring_bits = verifier::batch_grinding_bits(verifier::circuit::stacked_claims(layout));
+        assert!(ring_bits > 0, "a batching grind");
 
         // WHIR, level by level.
         let config = verifier::derive_config(layout.stack_log, log_inv_rate).expect("a commitment's configuration");
@@ -172,111 +139,56 @@ impl Script {
             middle,
             first_bits,
             keccak_layers: shape.depth,
-            tail,
+            ring_bits,
             levels,
         }
     }
 }
 
-/// The table: a row an event.
+/// The table: a row a scalar.
 #[derive(Clone, Debug)]
 pub struct Skip {
     /// Its index among the circuit's tables.
     pub table: usize,
     sid: Expr,
-    cid: Expr,
-    sid_next: Expr,
-    cid_next: Expr,
     cnt: Expr,
     ret: Expr,
     tag: Expr,
     act: Expr,
-    gbits: Expr,
-    scalar: Expr,
-    nonce: Expr,
-    challenge: Expr,
     cont: Expr,
     last: Expr,
     value: Ext,
 }
 
 impl Skip {
-    /// The table, of `rows` events.
+    /// The table, of `rows` scalars.
     pub fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
         let mut t = TableBuilder::new("node skip", rows);
-        let [sid, cid, sid_next, cid_next, cnt, ret, tag, act, gbits] =
-            ["sid", "cid", "sid'", "cid'", "cnt", "ret", "tag", "act", "grind bits"].map(|name| t.committed(name));
-        let [scalar, nonce, challenge, cont, last] =
-            ["scalar", "nonce", "challenge", "cont", "last"].map(|name| t.boolean(name));
+        let [sid, cnt, ret, tag, act] = ["sid", "cnt", "ret", "tag", "act"].map(|name| t.committed(name));
+        let [cont, last] = ["cont", "last"].map(|name| t.boolean(name));
         let value = Ext::committed(&mut t, "value");
-        // A row reads a scalar, or lets a nonce by, or neither; and it draws a challenge or not.
-        t.constrain(&(&scalar * &nonce));
-        t.constrain(&(&scalar * &challenge));
-        // A row that draws no challenge has no grind to name.
-        t.constrain(&(&(&act + &challenge) * &(&gbits + &act)));
-        let absorbed = &scalar + &nonce;
-        t.constrain(&(&(&sid * &(&act + &(&absorbed * (K(1) + gpow(1))))) + &sid_next));
-        t.constrain(&(&(&cid * &(&act + &(&challenge * (K(1) + gpow(1))))) + &cid_next));
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
 
         let c = |channel: K| Expr::constant(channel);
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
+        let state =
+            |id: Expr, sid: Expr, cnt: Expr| vec![c(bus.sk_wire), id, sid, cnt, ret.clone(), tag.clone(), act.clone()];
+        t.pull("skip: state", state(id, sid.clone(), cnt.clone()));
         t.pull(
-            "skip: state",
-            vec![
-                c(bus.sk_wire),
-                id,
-                sid.clone(),
-                cid.clone(),
-                cnt.clone(),
-                ret.clone(),
-                tag.clone(),
-                act.clone(),
-            ],
-        );
-        t.flush(
-            Direction::Pull,
-            "skip: scalar".into(),
+            "skip: scalar",
             [vec![c(bus.scalar), sid.clone()], value.coords().to_vec()].concat(),
-            Some(&scalar),
-        );
-        t.flush(
-            Direction::Pull,
-            "skip: challenge".into(),
-            [
-                vec![c(bus.challenge), cid.clone(), sid_next.clone()],
-                value.coords().to_vec(),
-                vec![gbits.clone()],
-            ]
-            .concat(),
-            Some(&challenge),
         );
         t.flush(
             Direction::Push,
             "skip: next state".into(),
-            vec![
-                c(bus.sk_wire),
-                next_id,
-                sid_next.clone(),
-                cid_next.clone(),
-                &cnt * g_inv(),
-                ret.clone(),
-                tag.clone(),
-                act.clone(),
-            ],
+            state(next_id, &sid * gpow(1), &cnt * g_inv()),
             Some(&cont),
         );
         t.flush(
             Direction::Push,
             "skip: return".into(),
-            vec![
-                c(bus.sk_ret),
-                ret.clone(),
-                tag.clone(),
-                sid_next.clone(),
-                cid_next.clone(),
-            ],
+            vec![c(bus.sk_ret), ret.clone(), tag.clone(), &sid * gpow(1)],
             Some(&last),
         );
         let table = tables.len();
@@ -284,30 +196,22 @@ impl Skip {
         Self {
             table,
             sid,
-            cid,
-            sid_next,
-            cid_next,
             cnt,
             ret,
             tag,
             act,
-            gbits,
-            scalar,
-            nonce,
-            challenge,
             cont,
             last,
             value,
         }
     }
 
-    /// The tuple that calls the table at row `entry` for `count` events, from the counters `sid` and `cid`.
-    pub fn call(bus: &Bus, entry: &Expr, sid: Expr, cid: Expr, count: Expr, ret: &Expr, tag: u64) -> Vec<Expr> {
+    /// The tuple that calls the table at row `entry` for `count` scalars, from the index `sid`.
+    pub fn call(bus: &Bus, entry: &Expr, sid: Expr, count: Expr, ret: &Expr, tag: u64) -> Vec<Expr> {
         vec![
             Expr::constant(bus.sk_wire),
             entry.clone(),
             sid,
-            cid,
             count,
             ret.clone(),
             Expr::constant(K(tag)),
@@ -315,19 +219,17 @@ impl Skip {
         ]
     }
 
-    /// The tuple the table returns to the caller `ret` of the call tagged `tag`: the counters past the events.
-    pub fn returned(bus: &Bus, ret: &Expr, tag: u64, sid: &Expr, cid: &Expr) -> Vec<Expr> {
+    /// The tuple the table returns to the caller `ret` of the call tagged `tag`: the index past the scalars.
+    pub fn returned(bus: &Bus, ret: &Expr, tag: u64, sid: &Expr) -> Vec<Expr> {
         vec![
             Expr::constant(bus.sk_ret),
             ret.clone(),
             Expr::constant(K(tag)),
             sid.clone(),
-            cid.clone(),
         ]
     }
 
-    /// Walk `events` for the caller `ret`, its call tagged `tag`, over the scalars `next` gives.
-    /// Returns each event's value, in order: the scalar read or the challenge drawn.
+    /// Walk `count` scalars for the caller `ret`, its call tagged `tag`, over the scalars `next` gives.
     #[allow(clippy::too_many_arguments)]
     pub fn walk(
         &self,
@@ -336,48 +238,24 @@ impl Skip {
         trace: &mut Trace,
         sponge: &mut Sponge,
         next: &mut dyn FnMut() -> E,
-        events: &[Event],
+        count: usize,
         ret: u64,
         tag: u64,
-    ) -> Vec<E> {
-        let mut values = Vec::with_capacity(events.len());
-        for (i, &event) in events.iter().enumerate() {
-            let left = (events.len() - i) as u64;
+    ) {
+        for i in 0..count {
+            let left = (count - i) as u64;
             let mut row = trace.row(self.table);
             row.set(&self.sid, sponge.sid());
-            row.set(&self.cid, sponge.cid());
             row.set(&self.cnt, gpow(left).0);
             row.set(&self.ret, ret);
             row.set(&self.tag, tag);
             row.set(&self.act, 1);
             row.set(&self.cont, u64::from(left > 1));
             row.set(&self.last, u64::from(left == 1));
-            row.set(&self.gbits, 1);
-            let value = match event {
-                Event::Scalar => {
-                    let value = next();
-                    tr.absorb(grind, trace, sponge, value, false);
-                    row.set(&self.scalar, 1);
-                    value
-                }
-                Event::Challenge => {
-                    row.set(&self.challenge, 1);
-                    tr.challenge(grind, trace, sponge)
-                }
-                Event::Grind(bits) => {
-                    row.set(&self.nonce, 1);
-                    row.set(&self.challenge, 1);
-                    row.set(&self.gbits, gpow(u64::from(bits)).0);
-                    let nonce = next();
-                    tr.grind(grind, trace, sponge, nonce, bits)
-                }
-            };
-            values.push(value);
+            let value = next();
+            tr.absorb(grind, trace, sponge, value, false);
             row.set_ext(&self.value, value);
-            row.set(&self.sid_next, sponge.sid());
-            row.set(&self.cid_next, sponge.cid());
             trace.push(self.table, row);
         }
-        values
     }
 }

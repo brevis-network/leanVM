@@ -171,6 +171,8 @@ pub struct CircuitRead {
     /// What the walk of the Keccak reduction derived.
     pub keccak: KeccakTrace,
     /// The batched claim WHIR starts from.
+    /// The ring switch's target.
+    pub ring_target: E,
     pub whir_target: E,
     /// The point WHIR ends on: every fold's first challenge, then the last sumcheck's.
     pub whir_point: Vec<E>,
@@ -325,6 +327,7 @@ pub fn read_circuit_with_iv(
     let (input_point, slices) = openings.inputs;
     let batch_bits = crate::batch_grinding_bits(stacked_claims(&layout));
     let (target, weight, grind) = ring_switch(input_point, &slices, batch_bits, &mut transcript)?;
+    let ring_target = target;
     let mut stack_claims: Vec<StackClaim> =
         vec![(Box::new(move |x| q.eq_above(x) * weight(&x[..q.variables])), target)];
 
@@ -360,6 +363,7 @@ pub fn read_circuit_with_iv(
         table_target,
         table_terminal,
         keccak,
+        ring_target,
         whir_target,
         whir_point,
         whir_weight,
