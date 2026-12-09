@@ -239,7 +239,7 @@ pub fn verify_whir(
     target: E,
     root: Digest,
     evaluate_basis: &dyn Fn(&[E]) -> E,
-) -> Result<(), VerifierError> {
+) -> Result<(Vec<E>, E), VerifierError> {
     let config = derive_config(log_n, log_inv_rate)?;
     let levels = config.folds.len();
 
@@ -295,19 +295,21 @@ pub fn verify_whir(
                 }
             }
             let (tail, claim) = sumcheck(transcript, claim, 3, &vec![None; mu])?;
-            if !transcript.checked() {
-                return Ok(());
-            }
             // Each glued claim is rebound at the terminal point: the alphas its
             // level drew after it was made, then the tail.
             let point = [&alphas[..], &tail].concat();
+            if !transcript.checked() {
+                return Ok((point, E::ZERO));
+            }
             let lane_folds = config.folds[0];
-            let mut weight = evaluate_basis(&[&point[lane_folds..], &point[..lane_folds]].concat());
+            let basis = evaluate_basis(&[&point[lane_folds..], &point[..lane_folds]].concat());
+            let mut weight = basis;
             for glued_claim in &glued {
                 weight += glued_claim.scalar * (glued_claim.weight_at)(&point[glued_claim.fold_start..])?;
             }
             let terminal = weight * multilinear_eval(&folded[..1 << mu], &tail)?;
-            return require(terminal == claim, VerifierError::WhirTerminal);
+            require(terminal == claim, VerifierError::WhirTerminal)?;
+            return Ok((point, basis));
         }
 
         let halves = transcript.next_scalars(2)?;

@@ -158,8 +158,18 @@ pub struct Levels {
     /// The last sumcheck's challenges, and how often each was read.
     tail: [Ext; RESIDUAL[1]],
     tail_reads: [Expr; RESIDUAL[1]],
-    /// The weight the out-of-domain claim leaves at the last point.
+    /// The weights the out-of-domain claim and the queries' claims leave at the last point.
     ood_weight: Ext,
+    query_weight: Ext,
+    /// The weights the claims before this level left at the last point, the stacked claims' first, and with this
+    /// level's.
+    glued: Ext,
+    glued_next: Ext,
+    /// The last check: the kernel of the last sumcheck's point, the final polynomial's value there, and its product
+    /// with the weights.
+    tail_kernel: Vec<Ext>,
+    final_value: Ext,
+    terminal: Ext,
 }
 
 /// The bit rows' table: a row a challenge.
@@ -196,6 +206,11 @@ pub struct Bits {
     weight: Ext,
     acc_out: Ext,
     weight_out: Ext,
+    /// Where the last point's coordinates past the level start, and the queries' weight there, before the row's
+    /// queries and after.
+    pid: Expr,
+    wacc: Ext,
+    wacc_out: Ext,
     fin: Expr,
     poly: Vec<Ext>,
 }
@@ -246,6 +261,12 @@ pub struct Queries {
     term: Ext,
     acc_next: Ext,
     weight_next: Ext,
+    /// Where the last point's coordinates past the level start; the queries' weight there before this one; this
+    /// one's, which its subspace rows multiply; and the weight after.
+    pid: Expr,
+    wacc: Ext,
+    induced: Ext,
+    wacc_next: Ext,
 }
 
 /// The paths' table: a row a level of a query's Merkle path.
@@ -281,6 +302,16 @@ pub struct Subspace {
     ret: Expr,
     act: Expr,
     top: Expr,
+    /// Whether the query's claim leaves a weight and the row is not past its coordinates, and whether the row is
+    /// one of the coordinates: it then reads the last point's and multiplies its factor in.
+    alive: Expr,
+    live: Expr,
+    pid: Expr,
+    reads: Expr,
+    coordinate: Ext,
+    term: Ext,
+    product: Ext,
+    product_next: Ext,
     /// The subspace's roots and their inverses, a pair a row of a group.
     constants: Vec<(K, K)>,
 }
@@ -329,8 +360,8 @@ fn c(channel: K) -> Expr {
 }
 
 /// The tuples beside a state, to the row `id`: the folds' challenges by how many folds follow them, the last three
-/// folds' then the others'; the high part's coefficients; `lambda` with the running sum and weight and whether the
-/// level is the last; then the final polynomial's coefficients, six a tuple, where `poly` holds them.
+/// folds' then the others'; the high part's coefficients; `lambda` with the running sum and weight, whether the
+/// level is the last, and `more`; then the final polynomial's coefficients, six a tuple, where `poly` holds them.
 #[allow(clippy::too_many_arguments)]
 fn side(
     channels: &[K],
@@ -341,6 +372,7 @@ fn side(
     acc: &Ext,
     weight: &Ext,
     fin: &Expr,
+    more: &[Expr],
     poly: &[Ext],
 ) -> Vec<Vec<Expr>> {
     let pairs = |folds: &[[Ext; 2]]| -> Vec<Expr> { folds.iter().flatten().flat_map(Ext::coords).collect() };
@@ -356,6 +388,7 @@ fn side(
             acc.coords().to_vec(),
             weight.coords().to_vec(),
             vec![fin.clone()],
+            more.to_vec(),
         ]
         .concat(),
     ];
@@ -363,17 +396,6 @@ fn side(
         tuples.push([lead(4 + k), flat(coefficients)].concat());
     }
     tuples
-}
-
-/// A level's out-of-domain point: the level's row, the index of its first challenge and the scalars before them,
-/// its challenges, and the coordinate of the last point its first pairs with.
-#[derive(Clone, Debug)]
-struct Ood {
-    row: usize,
-    cid: u64,
-    sid: u64,
-    point: Vec<E>,
-    from: usize,
 }
 
 /// A challenge a level's queries are cut from, as the transcript gave it.
@@ -444,15 +466,19 @@ impl Whir {
         openings: &[Vec<MerklePath>],
         mut root: [u64; DIGEST],
         mut claim: E,
+        point: &[E],
+        stacked: E,
         ret: u64,
     ) {
         assert_eq!(script.len(), openings.len(), "an opening a level");
         let lv = &self.levels;
-        // The last point, as the levels give it: every fold's `alpha`, then the last sumcheck's challenges. And each
-        // level's out-of-domain point, whose weight there waits for the point.
+        // The last point, `point`, is every fold's `alpha`, then the last sumcheck's challenges: the levels give it
+        // as the walk goes, and the claims they leave read its later coordinates before the walk reaches them.
+        let mut relay = Relay::new(sponge.base, point.to_vec());
         let mut alphas: Vec<E> = Vec::new();
         let mut tail: Vec<E> = Vec::new();
-        let mut oods: Vec<Ood> = Vec::new();
+        // The weights the claims leave at the last point: the stacked claims', `stacked`, then each level's.
+        let mut glued = stacked;
         for (level, (l, paths)) in script.iter().zip(openings).enumerate() {
             let level0 = level == 0;
             assert_eq!(l.rounds, FOLDS[usize::from(level0)], "six folds, then four a level");
@@ -471,6 +497,7 @@ impl Whir {
             row.set(&lv.act, 1);
             row.set(&lv.cont, u64::from(l.root));
             row.set(&lv.last, u64::from(!l.root));
+            row.set_ext(&lv.glued, glued);
             let counters = |row: &mut Row, columns: &[Expr; 2], sponge: &Sponge| {
                 row.set(&columns[0], sponge.sid());
                 row.set(&columns[1], sponge.cid());
@@ -515,6 +542,7 @@ impl Whir {
             let mut next_root = root;
             let mut high = vec![E::ZERO; l.rounds];
             let mut ood = E::ZERO;
+            let mut ood_weight = E::ZERO;
             if l.root {
                 for (half, column) in lv.next_root.iter().enumerate() {
                     let value = read(tr, grind, trace, sponge, next);
@@ -525,18 +553,24 @@ impl Whir {
                     *coefficient = read(tr, grind, trace, sponge, next);
                     row.set_ext(column, *coefficient);
                 }
-                // The out-of-domain point: its first challenge is the one its grind's permutation gives.
+                // The out-of-domain point: its first challenge is the one its grind's permutation gives. Its claim
+                // leaves a weight at the last point, against the coordinates past this level's.
                 let cid = sponge.cid();
                 let nonce = next();
-                let mut point = vec![tr.grind(grind, trace, sponge, nonce, verifier::OOD_GRINDING_BITS)];
-                point.extend((1..l.mu).map(|_| tr.challenge(grind, trace, sponge)));
-                oods.push(Ood {
-                    row: z as usize,
+                let mut at = vec![tr.grind(grind, trace, sponge, nonce, verifier::OOD_GRINDING_BITS)];
+                at.extend((1..l.mu).map(|_| tr.challenge(grind, trace, sponge)));
+                row.set(&lv.entries[1], gpow(trace.len(products.table) as u64).0);
+                ood_weight = products.walk(
+                    trace,
+                    &mut relay,
+                    &at,
                     cid,
-                    sid: sponge.sid(),
-                    point,
-                    from: alphas.len(),
-                });
+                    sponge.sid(),
+                    verifier::OOD_GRINDING_BITS,
+                    alphas.len(),
+                    gpow(SINK_RET + z).0,
+                );
+                row.set_ext(&lv.ood_weight, ood_weight);
             }
             counters(&mut row, &lv.after_middle, sponge);
             if l.root {
@@ -598,6 +632,18 @@ impl Whir {
                 for (column, &challenge) in lv.tail.iter().zip(&tail) {
                     row.set_ext(column, challenge);
                 }
+                // The last check: the final polynomial at the sumcheck's point, under the weights, is the claim
+                // the sumcheck left.
+                let mut padded = tail.clone();
+                padded.resize(RESIDUAL[1], E::ZERO);
+                let (kernel, cells) = super::weights::kernel_values(E::ONE, &padded);
+                for (column, &cell) in lv.tail_kernel.iter().zip(&cells) {
+                    row.set_ext(column, cell);
+                }
+                let value = (kernel.iter().zip(&poly)).fold(E::ZERO, |sum, (&weight, &value)| sum + weight * value);
+                row.set_ext(&lv.final_value, value);
+                row.set_ext(&lv.terminal, glued * value);
+                assert_eq!(glued * value, end, "WHIR's last check");
             }
             counters(&mut row, &lv.after_tail, sponge);
 
@@ -609,9 +655,25 @@ impl Whir {
                 last: !l.root,
                 poly,
             };
-            let (batched, weight_end) = self.fill_queries(trace, l, paths, root, level0, id, &samples, &constants);
+            let (batched, weight_end, query_weight) = self.fill_queries(
+                trace,
+                l,
+                paths,
+                root,
+                level0,
+                id,
+                &samples,
+                &constants,
+                &mut relay,
+                alphas.len(),
+            );
             row.set_ext(&lv.batched, batched);
             row.set_ext(&lv.weight_end, weight_end);
+            row.set_ext(&lv.query_weight, query_weight);
+            if l.root {
+                glued += lambda * ood_weight + lambda * lambda * query_weight;
+            }
+            row.set_ext(&lv.glued_next, glued);
             let products = [lambda * ood, lambda * lambda];
             row.set_ext(&lv.products[0], products[0]);
             row.set_ext(&lv.products[1], products[1]);
@@ -621,25 +683,8 @@ impl Whir {
             root = next_root;
         }
 
-        // The last point is known: each out-of-domain claim's weight there, against the coordinates past its level.
+        assert_eq!([alphas, tail].concat(), point, "the point the native verifier ended on");
         let first_row = trace.len(lv.table) - script.len();
-        let mut relay = Relay::new(sponge.base, [alphas, tail].concat());
-        for ood in &oods {
-            let entry = trace.len(products.table) as u64;
-            let weight = products.walk(
-                trace,
-                &mut relay,
-                &ood.point,
-                ood.cid,
-                ood.sid,
-                verifier::OOD_GRINDING_BITS,
-                ood.from,
-                gpow(SINK_RET + ood.row as u64).0,
-            );
-            let row = trace.row_mut(lv.table, ood.row);
-            row.set(&lv.entries[1], gpow(entry).0);
-            row.set_ext(&lv.ood_weight, weight);
-        }
         // How often each coordinate was read: the count its level's row takes it back under.
         let mut start = 0;
         for (level, l) in script.iter().enumerate() {
@@ -669,13 +714,15 @@ impl Whir {
         ret: u64,
         samples: &[Sample],
         constants: &Constants,
-    ) -> (E, E) {
+        relay: &mut Relay,
+        from: usize,
+    ) -> (E, E, E) {
         let b = &self.bits;
         let k = usize::from(level0);
         let per_word = WORD / l.depth;
         let native = verifier::Subspace::new(l.mu);
         let mut left = l.count;
-        let (mut acc, mut weight) = (E::ZERO, E::ONE);
+        let (mut acc, mut weight, mut induced) = (E::ZERO, E::ONE, E::ZERO);
         for (index, sample) in samples.iter().enumerate() {
             let z = trace.len(b.table) as u64;
             let id = gpow(z).0;
@@ -710,6 +757,8 @@ impl Whir {
             }
             row.set_ext(&b.acc, acc);
             row.set_ext(&b.weight, weight);
+            row.set(&b.pid, relay.id(from));
+            row.set_ext(&b.wacc, induced);
             let word = u128::from(sample.value.c0) | u128::from(sample.value.c1) << 64;
             let taken = per_word.min(left);
             for i in 0..WORD {
@@ -728,7 +777,7 @@ impl Whir {
                 let path = &paths[first + chunk];
                 assert_eq!(path.leaf_index, position, "a query the native verifier opened");
                 let key = BIT_RANGE * z + (chunk * l.depth) as u64;
-                (acc, weight) = self.fill_query(
+                (acc, weight, induced) = self.fill_query(
                     trace,
                     path,
                     key,
@@ -738,17 +787,20 @@ impl Whir {
                     taken - chunk,
                     id,
                     constants,
-                    (acc, weight),
+                    (acc, weight, induced),
                     &native,
+                    relay,
+                    from,
                 );
             }
             row.set_ext(&b.acc_out, acc);
             row.set_ext(&b.weight_out, weight);
+            row.set_ext(&b.wacc_out, induced);
             trace.push(b.table, row);
             left -= taken;
         }
         assert_eq!(left, 0, "every query cut");
-        (acc, weight)
+        (acc, weight, induced)
     }
 
     /// One query: its row, its leaf's blocks, its path's levels and its point's subspace values. `key` is the exponent
@@ -766,9 +818,11 @@ impl Whir {
         left: usize,
         ret: u64,
         constants: &Constants,
-        sum: (E, E),
+        sum: (E, E, E),
         native: &verifier::Subspace,
-    ) -> (E, E) {
+        relay: &mut Relay,
+        from: usize,
+    ) -> (E, E, E) {
         let q = &self.queries[usize::from(level0)];
         let depth = l.depth;
         let id = q.id(trace.len(q.table));
@@ -837,11 +891,17 @@ impl Whir {
 
         // The point's subspace values.
         row.set(&q.entries[2], gpow(trace.len(self.subspace.table) as u64).0);
-        let what = self.subspace.walk(trace, K(x), l.mu, id);
+        let (what, induced) = self.subspace.walk(trace, relay, K(x), l.mu, id, from, !constants.last);
         assert_eq!(what[..=l.mu], native.at(K(x)), "the native subspace values");
-
+        // The weight the query's claim leaves at the last point, under the query's power of `lambda`.
+        let induced_next = sum.2 + sum.1 * induced;
+        row.set(&q.pid, relay.id(from));
+        row.set_ext(&q.wacc, sum.2);
+        row.set_ext(&q.induced, induced);
+        row.set_ext(&q.wacc_next, induced_next);
         // The fold, the high part's correction, and the level's sum.
-        let (value, sum) = q.fill(&mut row, &path.leaf, K(x), &what, l.mu, constants, sum);
+        let (value, sum) = q.fill(&mut row, &path.leaf, K(x), &what, l.mu, constants, (sum.0, sum.1));
+        let sum = (sum.0, sum.1, induced_next);
         assert_eq!(
             value,
             fold_row(lanes_of(&path.leaf, level0), K(x), &constants.rounds),
@@ -1114,6 +1174,7 @@ impl Levels {
         let tail: [Ext; RESIDUAL[1]] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("tail {i}")));
         let tail_reads: [Expr; RESIDUAL[1]] = t.committed_array("tail reads");
         let ood_weight = Ext::committed(&mut t, "ood weight");
+        let query_weight = Ext::committed(&mut t, "query weight");
         let poly: Vec<Ext> = (0..POLY)
             .map(|j| Ext::committed(&mut t, &format!("poly {j}")))
             .collect();
@@ -1204,6 +1265,17 @@ impl Levels {
                 t.constrain(&(&idle(gate) * &value));
             }
         }
+        // The last check, on the last level: the final polynomial at the last sumcheck's point, under the weights,
+        // is the claim the sumcheck left. A residual of fewer than five variables has zero for the others'
+        // coordinates, and the kernel is zero wherever one of their bits is set.
+        let glued = Ext::committed(&mut t, "glued");
+        let (kernel, tail_kernel) = super::weights::kernel(&mut t, "tail kernel", &act, &tail);
+        let sum = (kernel.iter().zip(&poly)).fold(Ext::zero(), |sum, (weight, value)| sum.plus(&weight.times(value)));
+        let final_value = define(&mut t, "final value", &sum);
+        let terminal = define(&mut t, "terminal", &glued.times(&final_value));
+        for limb in terminal.plus(&claim_end).coords() {
+            t.constrain(&(&last * &limb));
+        }
         // The scalars past the polynomial: none past the folds on a level that has no polynomial.
         let past = residual
             .iter()
@@ -1239,6 +1311,15 @@ impl Levels {
             &claim_next,
             &claim_folded.plus(&products[0]).plus(&products[1].times(&batched)),
         );
+        // The weights the claims leave at the last point: this level's out-of-domain claim under `lambda` and its
+        // queries' under `lambda^2`, as the next claim takes their values.
+        let glued_next = define(
+            &mut t,
+            "glued'",
+            &glued
+                .plus(&lambda.times(&ood_weight))
+                .plus(&products[1].times(&query_weight)),
+        );
 
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
@@ -1254,6 +1335,10 @@ impl Levels {
                 vec![pid_in.clone(), ret.clone(), act.clone()],
             ]
             .concat(),
+        );
+        t.pull(
+            "whir level: weights",
+            [vec![c(bus.lv_side), id.clone()], glued.coords().to_vec()].concat(),
         );
         // The row is where the last point's coordinates it holds are from: each goes on the relay channel under no
         // count, and comes back under the count its readers left.
@@ -1399,6 +1484,8 @@ impl Levels {
             &Ext::zero(),
             &one,
             &last,
+            // Where the last point's coordinates past the level start, and the queries' weight there from zero.
+            &[pid.clone(), Expr::zero(), Expr::zero()],
             &poly,
         ) {
             t.push("whir level: queries' constants", tuple);
@@ -1418,6 +1505,7 @@ impl Levels {
                 vec![c(bus.bt_side_ret), id.clone()],
                 batched.coords().to_vec(),
                 weight_end.coords().to_vec(),
+                query_weight.coords().to_vec(),
             ]
             .concat(),
         );
@@ -1488,7 +1576,7 @@ impl Levels {
             [
                 vec![
                     c(bus.lv_wire),
-                    next_id,
+                    next_id.clone(),
                     after_tail[0].clone(),
                     after_tail[1].clone(),
                     &left * g_inv(),
@@ -1499,6 +1587,12 @@ impl Levels {
                 vec![pid.clone(), ret.clone(), act.clone()],
             ]
             .concat(),
+            Some(&cont),
+        );
+        t.flush(
+            Direction::Push,
+            "whir level: next weights".into(),
+            [vec![c(bus.lv_side), next_id], glued_next.coords().to_vec()].concat(),
             Some(&cont),
         );
         t.flush(
@@ -1553,6 +1647,12 @@ impl Levels {
             tail,
             tail_reads,
             ood_weight,
+            query_weight,
+            glued,
+            glued_next,
+            tail_kernel,
+            final_value,
+            terminal,
         }
     }
 }
@@ -1591,6 +1691,9 @@ impl Bits {
         let high: [Ext; FOLDS[1]] = std::array::from_fn(|j| Ext::committed(&mut t, &format!("high {j}")));
         let [lambda, acc, weight, acc_out, weight_out] =
             ["lambda", "acc", "weight", "acc out", "weight out"].map(|name| Ext::committed(&mut t, name));
+        let [wacc, wacc_out] = ["induced", "induced out"].map(|name| Ext::committed(&mut t, name));
+        let pid = t.committed("pid");
+        let carried = |wacc: &Ext| vec![pid.clone(), wacc.0.clone(), wacc.1.clone()];
         let fin = t.committed("last level");
         let poly: Vec<Ext> = (0..POLY)
             .map(|j| Ext::committed(&mut t, &format!("poly {j}")))
@@ -1643,6 +1746,7 @@ impl Bits {
             &acc,
             &weight,
             &fin,
+            &carried(&wacc),
             &poly,
         ) {
             t.pull("whir bits: constants", tuple);
@@ -1696,6 +1800,7 @@ impl Bits {
                 &acc,
                 &weight,
                 &fin,
+                &carried(&wacc),
                 final_poly,
             ) {
                 t.flush(
@@ -1712,6 +1817,7 @@ impl Bits {
                     vec![c(bus.qr_ret[k]), id.clone()],
                     acc_out.coords().to_vec(),
                     weight_out.coords().to_vec(),
+                    wacc_out.coords().to_vec(),
                 ]
                 .concat(),
                 Some(gate),
@@ -1738,6 +1844,7 @@ impl Bits {
             &acc_out,
             &weight_out,
             &fin,
+            &carried(&wacc_out),
             &poly,
         ) {
             t.flush(Direction::Push, "whir bits: next constants".into(), tuple, Some(&cont));
@@ -1755,6 +1862,7 @@ impl Bits {
                 vec![c(bus.bt_side_ret), ret.clone()],
                 acc_out.coords().to_vec(),
                 weight_out.coords().to_vec(),
+                wacc_out.coords().to_vec(),
             ]
             .concat(),
             Some(&last),
@@ -1792,6 +1900,9 @@ impl Bits {
             weight,
             acc_out,
             weight_out,
+            pid,
+            wacc,
+            wacc_out,
             fin,
             poly,
         }
@@ -1889,6 +2000,11 @@ impl Queries {
         let term = define(&mut t, "term", &values[0].plus(&novel.times_base(&what[PLACES])));
         let acc_next = define(&mut t, "acc'", &acc.plus(&weight.times(&term)));
         let weight_next = define(&mut t, "weight'", &weight.times(&lambda));
+        // The weight the query's claim leaves at the last point, under the query's power of `lambda`.
+        let pid = t.committed("pid");
+        let [wacc, induced] = ["induced before", "induced"].map(|name| Ext::committed(&mut t, name));
+        let wacc_next = define(&mut t, "induced'", &wacc.plus(&weight.times(&induced)));
+        let carried = |wacc: &Ext| vec![pid.clone(), wacc.0.clone(), wacc.1.clone()];
         // On the last level the leaf folds to the final polynomial's value at the point: the polynomial in the novel
         // basis, whose vector `j` is the product of the subspace values at the bits of `j`.
         let mut powers: Vec<Option<Expr>> = vec![None; POLY];
@@ -1938,6 +2054,7 @@ impl Queries {
             &acc,
             &weight,
             &fin,
+            &carried(&wacc),
             &poly,
         ) {
             t.pull("whir query: constants", tuple);
@@ -1996,7 +2113,8 @@ impl Queries {
         );
         keccak_output_part(&mut t, &shared.keccak, "whir query: top", &top, 0, &lanes[..2], None);
         keccak_output_part(&mut t, &shared.keccak, "whir query: top", &top, 1, &lanes[2..], None);
-        // The subspace values of the query's point.
+        // The subspace values of the query's point. Their rows multiply the weight the query's claim leaves at the
+        // last point, against the coordinates past the level: on every level but the last, which leaves none.
         t.push(
             "whir query: subspace",
             vec![
@@ -2006,6 +2124,10 @@ impl Queries {
                 mu.clone(),
                 id.clone(),
                 Expr::one(),
+                Expr::one() + fin.clone(),
+                pid.clone(),
+                Expr::one(),
+                Expr::zero(),
             ],
         );
         for (i, value) in what[..PLACES].iter().enumerate() {
@@ -2016,7 +2138,11 @@ impl Queries {
         }
         t.pull(
             "whir query: what past the coordinates",
-            vec![c(bus.what_top), id, what[PLACES].clone()],
+            [
+                vec![c(bus.what_top), id, what[PLACES].clone()],
+                induced.coords().to_vec(),
+            ]
+            .concat(),
         );
         t.flush(
             Direction::Push,
@@ -2033,6 +2159,7 @@ impl Queries {
             &acc_next,
             &weight_next,
             &fin,
+            &carried(&wacc_next),
             &poly,
         ) {
             t.flush(Direction::Push, "whir query: next constants".into(), tuple, Some(&cont));
@@ -2044,6 +2171,7 @@ impl Queries {
                 vec![c(bus.qr_ret[k]), ret.clone()],
                 acc_next.coords().to_vec(),
                 weight_next.coords().to_vec(),
+                wacc_next.coords().to_vec(),
             ]
             .concat(),
             Some(&last),
@@ -2086,6 +2214,10 @@ impl Queries {
             term,
             acc_next,
             weight_next,
+            pid,
+            wacc,
+            induced,
+            wacc_next,
         }
     }
 
@@ -2281,6 +2413,18 @@ impl Subspace {
         let inverse = t.structure("inverse", verifier::circuit::Structure::by_low_bits(&inverses));
         t.constrain(&(&(&basis * &inverse) + &what));
         t.constrain(&(&(&(&basis * &basis) + &(&root * &basis)) + &basis_next));
+        // The weight the query's claim leaves at the last point: `prod_k (1 + p_k (1 + what_k))` over the level's
+        // coordinates, `p` the last point's past the level. A row of a coordinate reads its `p_k` on the relay
+        // channel; the rows from the one past the coordinates on, and every row of a last level's query, read none.
+        let [alive, pid, reads] = ["alive", "pid", "reads"].map(|name| t.committed(name));
+        let live = t.boolean("live");
+        t.constrain(&(&(&alive * &(&act + &top)) + &live));
+        let [coordinate, product] = ["coordinate", "product"].map(|name| Ext::committed(&mut t, name));
+        for value in coordinate.coords().into_iter().chain([reads.clone()]) {
+            t.constrain(&(&(&act + &live) * &value));
+        }
+        let term = define(&mut t, "term", &coordinate.times_base(&(&act + &what)));
+        let product_next = define(&mut t, "product'", &product.times(&Ext::base(&act).plus(&term)));
 
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
@@ -2291,20 +2435,51 @@ impl Subspace {
         );
         t.pull(
             "whir subspace: state",
-            vec![c(bus.qg_wire), id, basis.clone(), cnt.clone(), ret.clone(), act.clone()],
+            [
+                vec![
+                    c(bus.qg_wire),
+                    id,
+                    basis.clone(),
+                    cnt.clone(),
+                    ret.clone(),
+                    act.clone(),
+                    alive.clone(),
+                    pid.clone(),
+                ],
+                product.coords().to_vec(),
+            ]
+            .concat(),
         );
         t.flush(
             Direction::Push,
             "whir subspace: next state".into(),
-            vec![
-                c(bus.qg_wire),
-                next_id,
-                basis_next.clone(),
-                &cnt * g_inv(),
-                ret.clone(),
-                act.clone(),
-            ],
+            [
+                vec![
+                    c(bus.qg_wire),
+                    next_id,
+                    basis_next.clone(),
+                    &cnt * g_inv(),
+                    ret.clone(),
+                    act.clone(),
+                    live.clone(),
+                    &pid * gpow(1),
+                ],
+                product_next.coords().to_vec(),
+            ]
+            .concat(),
             Some(&not_end),
+        );
+        t.flush(
+            Direction::Pull,
+            "whir subspace: coordinate".into(),
+            Relay::at(bus, &pid, reads.clone(), &coordinate),
+            Some(&live),
+        );
+        t.flush(
+            Direction::Push,
+            "whir subspace: coordinate back".into(),
+            Relay::at(bus, &pid, &reads * gpow(1), &coordinate),
+            Some(&live),
         );
         // The query reads the first values, each by its place, and the one past the last coordinate.
         for i in 0..PLACES as u64 {
@@ -2319,7 +2494,11 @@ impl Subspace {
         t.flush(
             Direction::Push,
             "whir subspace: what past the coordinates".into(),
-            vec![c(bus.what_top), ret.clone(), what.clone()],
+            [
+                vec![c(bus.what_top), ret.clone(), what.clone()],
+                product.coords().to_vec(),
+            ]
+            .concat(),
             Some(&top),
         );
         let table = tables.len();
@@ -2333,12 +2512,31 @@ impl Subspace {
             ret,
             act,
             top,
+            alive,
+            live,
+            pid,
+            reads,
+            coordinate,
+            term,
+            product,
+            product_next,
             constants: roots.into_iter().zip(inverses).collect(),
         }
     }
 
-    /// The group of the query `ret` at the point `x`: its subspace values, a row each.
-    fn walk(&self, trace: &mut Trace, x: K, mu: usize, ret: u64) -> Vec<K> {
+    /// The group of the query `ret` at the point `x`: its subspace values, a row each, and the weight its claim
+    /// leaves at the last point, against the coordinates from `from` on. A query of the last level, `glued` false,
+    /// leaves none: its rows read nothing and the weight is one.
+    fn walk(
+        &self,
+        trace: &mut Trace,
+        relay: &mut Relay,
+        x: K,
+        mu: usize,
+        ret: u64,
+        from: usize,
+        glued: bool,
+    ) -> (Vec<K>, E) {
         assert_eq!(
             trace.len(self.table) % GROUP,
             0,
@@ -2346,10 +2544,28 @@ impl Subspace {
         );
         let mut basis = x;
         let mut values = Vec::with_capacity(GROUP);
+        let mut product = E::ONE;
+        let mut weight = E::ONE;
         for (i, &(root, inverse)) in self.constants.iter().enumerate() {
             let what = basis * inverse;
             let next = basis.square() + root * basis;
             let mut row = trace.row(self.table);
+            row.set(&self.alive, u64::from(glued && i <= mu));
+            row.set(&self.live, u64::from(glued && i < mu));
+            row.set(&self.pid, relay.id(from + i));
+            row.set_ext(&self.product, product);
+            if i == mu {
+                weight = product;
+            }
+            if glued && i < mu {
+                let (_, reads, coordinate) = relay.read(from + i);
+                let term = coordinate * (K::ONE + what);
+                row.set(&self.reads, reads);
+                row.set_ext(&self.coordinate, coordinate);
+                row.set_ext(&self.term, term);
+                product *= E::ONE + term;
+            }
+            row.set_ext(&self.product_next, product);
             row.set(&self.basis, basis.0);
             row.set(&self.what, what.0);
             row.set(&self.basis_next, next.0);
@@ -2367,7 +2583,7 @@ impl Subspace {
             values.push(what);
             basis = next;
         }
-        values
+        (values, weight)
     }
 }
 

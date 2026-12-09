@@ -97,6 +97,11 @@ impl Relay {
         (gpow(self.from + j as u64).0, gpow(count).0, self.values[j])
     }
 
+    /// The identifier of coordinate `j`, or the one it would have past the point's last.
+    fn id(&self, j: usize) -> u64 {
+        gpow(self.from + j as u64).0
+    }
+
     /// The count coordinate `j` is left under: the one the row it is of takes it back under.
     fn left(&self, j: usize) -> u64 {
         gpow(self.reads[j]).0
@@ -174,6 +179,8 @@ pub struct Bus {
     /// WHIR: the levels, the bit rows and their bits, the queries, the paths and the leaves.
     lv_wire: K,
     lv_ret: K,
+    /// Beside a level's state: the weights the claims so far leave at the last point.
+    lv_side: K,
     fd_wire: K,
     fd_ret: K,
     fd_chal: K,
@@ -356,6 +363,7 @@ struct Child {
     cid_head: Expr,
     levels: Expr,
     target: Ext,
+    whir_weight: Ext,
     sid_end: Expr,
     cid_end: Expr,
     values: [Ext; 3],
@@ -476,6 +484,7 @@ impl Node {
             eq_ret: fresh(),
             lv_wire: fresh(),
             lv_ret: fresh(),
+            lv_side: fresh(),
             fd_wire: fresh(),
             fd_ret: fresh(),
             fd_chal: fresh(),
@@ -905,6 +914,7 @@ impl Node {
         row.set(&c.entries[6], gpow(trace.len(self.whir.levels.table) as u64).0);
         row.set(&c.levels, gpow(script.levels.len() as u64).0);
         row.set_ext(&c.target, read.whir_target);
+        row.set_ext(&c.whir_weight, read.whir_weight);
         self.whir.walk(
             &self.products,
             &self.plain,
@@ -917,6 +927,8 @@ impl Node {
             &read.openings,
             root.try_into().expect("a root of four lanes"),
             read.whir_target,
+            &read.whir_point,
+            read.whir_weight,
             id,
         );
         row.set(&c.sid_end, sponge.sid());
@@ -1201,8 +1213,10 @@ impl Child {
             ["xi bits", "sid xi", "table rounds", "sid table", "cid table"].map(|name| t.committed(name));
         let xi_ground = t.boolean("xi ground");
         let [xi, table_claim, table_end] = ["xi", "table claim", "table end"].map(|name| Ext::committed(&mut t, name));
-        // The batched claim WHIR starts from: free until the stacked claims have their tables.
+        // The batched claim WHIR starts from, and the stacked claims' batched weight at the point it ends on: free
+        // until the stacked claims have their tables.
         let target = Ext::committed(&mut t, "whir target");
+        let whir_weight = Ext::committed(&mut t, "whir weight");
         let rate = Ext::committed(&mut t, "rate");
         let root: [Ext; 2] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("root {i}")));
         let ood_first = Ext::committed(&mut t, "ood first");
@@ -1604,6 +1618,11 @@ impl Child {
             ]
             .concat(),
         );
+        // The levels add the weights their claims leave to the stacked claims'.
+        t.push(
+            "child: whir weight",
+            [vec![c(bus.lv_side), entries[6].clone()], whir_weight.coords().to_vec()].concat(),
+        );
         t.pull(
             "child: whir return",
             vec![c(bus.lv_ret), id.clone(), sid_end.clone(), cid_end.clone()],
@@ -1681,6 +1700,7 @@ impl Child {
             cid_head,
             levels,
             target,
+            whir_weight,
             sid_end,
             cid_end,
             values,

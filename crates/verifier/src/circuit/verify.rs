@@ -172,6 +172,10 @@ pub struct CircuitRead {
     pub keccak: KeccakTrace,
     /// The batched claim WHIR starts from.
     pub whir_target: E,
+    /// The point WHIR ends on: every fold's first challenge, then the last sumcheck's.
+    pub whir_point: Vec<E>,
+    /// The stacked claims' batched weight at that point: zero when the walk checks nothing.
+    pub whir_weight: E,
 }
 
 /// Verify as `verify_circuit_with_iv` does, and return what the walk read and derived.
@@ -340,7 +344,7 @@ pub fn read_circuit_with_iv(
     stack_claims.push(ood);
     let rate = usize::try_from(rate.c0).map_err(|_| VerifierError::PcsInverseRate)?;
     let lanes = crate::layout::committed_lanes(layout.placed_words, layout.stack_log);
-    let whir_target = stacked_opening(
+    let (whir_target, whir_point, whir_weight) = stacked_opening(
         &mut transcript,
         root,
         layout.stack_log,
@@ -357,6 +361,8 @@ pub fn read_circuit_with_iv(
         table_terminal,
         keccak,
         whir_target,
+        whir_point,
+        whir_weight,
     })
 }
 
