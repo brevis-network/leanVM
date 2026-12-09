@@ -33,7 +33,7 @@ use verifier::circuit::{
 use verifier::{E, K};
 
 use self::eq::EqProducts;
-use self::ext::{Ext, Row, assert_eq, define};
+use self::ext::{Ext, Row, assert_eq};
 use self::gkr::{Layers, Rounds};
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
 use self::openings::KeccakOpenings;
@@ -61,8 +61,6 @@ const KECCAK_POINT: u64 = 1 << 30;
 const KECCAK_SINK_RET: u64 = 1 << 43;
 /// The coordinates of an instance of a pack: the low ones of the Keccak table's point.
 const PACK_BITS: usize = verifier::keccak::PACK.trailing_zeros() as usize;
-/// The exponent that sets a child row's second return from the products of `eq` factors apart from its first.
-const OOD_RET: u64 = 1 << 46;
 /// Challenges the bus draws after its grind's: the rest of its weights, then `beta`.
 const BUS_SAMPLES: u64 = 1 << verifier::layout::BUS_BITS;
 
@@ -331,17 +329,13 @@ struct Child {
     rate: Ext,
     root: [Ext; 2],
     ood_value: Ext,
-    /// The weight the out-of-domain claim leaves at the point WHIR ends on: its two factors, where the first ends
-    /// among the challenges, and their product.
-    ood_low: Ext,
-    ood_high: Ext,
-    cid_ood_mid: Expr,
+    /// The weight the out-of-domain claim leaves at the point WHIR ends on.
     ood_weight: Ext,
     weight_first: Ext,
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 17],
+    entries: [Expr; 16],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -699,49 +693,32 @@ impl Node {
         row.set(&c.stack, gpow(stack_log as u64 - 1).0);
         row.set(&c.depth, gpow(depth as u64).0);
         // The out-of-domain point, a challenge a variable of the stack, the first under the grind. Its claim leaves
-        // a weight at the point WHIR ends on, which the native verifier's walk gave: `eq` of the two, the last
-        // point's first coordinates, the lanes', last.
-        let mut relay = Relay::new(base, read.whir_point.clone());
+        // a weight at the point WHIR ends on, which the native verifier's walk gave: `eq` of the two, the last point
+        // in the stack's order of variables, its first coordinates, the lanes', last. The relay holds it so.
         let lanes = verifier::INITIAL_FOLDING_FACTOR;
+        let rotated = [&read.whir_point[lanes..], &read.whir_point[..lanes]].concat();
+        let mut relay = Relay::new(base, rotated.clone());
         let cid = sponge.cid();
         let nonce = next();
         let mut ood_point = vec![tr.grind(grind, trace, &mut sponge, nonce, verifier::OOD_GRINDING_BITS)];
         ood_point.extend((1..stack_log).map(|_| tr.challenge(grind, trace, &mut sponge)));
-        let (low, high) = ood_point.split_at(stack_log - lanes);
         row.set(&c.entries[1], gpow(trace.len(self.products.table) as u64).0);
-        let ood_low = self.products.walk(
+        let ood_weight = self.products.walk(
             trace,
             &mut relay,
-            low,
+            &ood_point,
             cid,
             sponge.sid(),
             verifier::OOD_GRINDING_BITS,
-            lanes,
+            0,
             id,
         );
-        let cid_mid = (K(cid) * gpow(low.len() as u64)).0;
-        row.set(&c.cid_ood_mid, cid_mid);
-        row.set(&c.entries[16], gpow(trace.len(self.products.table) as u64).0);
-        let ood_high = self.products.walk(
-            trace,
-            &mut relay,
-            high,
-            cid_mid,
-            sponge.sid(),
-            0,
-            0,
-            gpow(OOD_RET + z as u64).0,
-        );
-        // The native weight: `eq` of the out-of-domain point and the last point with its lanes' coordinates last.
-        let rotated = [&read.whir_point[lanes..], &read.whir_point[..lanes]].concat();
         assert_eq!(
-            ood_low * ood_high,
+            ood_weight,
             verifier::eq_eval(&ood_point, &rotated),
             "the weight the out-of-domain claim leaves"
         );
-        row.set_ext(&c.ood_low, ood_low);
-        row.set_ext(&c.ood_high, ood_high);
-        row.set_ext(&c.ood_weight, ood_low * ood_high);
+        row.set_ext(&c.ood_weight, ood_weight);
         row.set(&c.cid_ood, sponge.cid());
         row.set_ext(&c.ood_value, read_scalar(trace, &mut sponge, &mut next));
 
@@ -1246,7 +1223,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 17] = t.committed_array("entry");
+        let entries: [Expr; 16] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -1302,9 +1279,7 @@ impl Child {
         let rate = Ext::committed(&mut t, "rate");
         let root: [Ext; 2] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("root {i}")));
         let ood_value = Ext::committed(&mut t, "ood value");
-        let [ood_low, ood_high] = ["ood weight low", "ood weight high"].map(|name| Ext::committed(&mut t, name));
-        let cid_ood_mid = t.committed("cid ood mid");
-        let ood_weight = define(&mut t, "ood weight", &ood_low.times(&ood_high));
+        let ood_weight = Ext::committed(&mut t, "ood weight");
         let weight_first = Ext::committed(&mut t, "weight first");
         let shared_root = Ext::committed(&mut t, "shared");
         let count = Ext::committed(&mut t, "count");
@@ -1377,8 +1352,8 @@ impl Child {
             );
         }
         // The out-of-domain point, a challenge a variable of the stack, the first under the grind: rows that multiply
-        // `eq` factors read it, against the point WHIR ends on, whose first coordinates, the lanes', pair with the
-        // out-of-domain point's last. The two products' product is the weight the out-of-domain claim leaves there.
+        // `eq` factors read it, against the point WHIR ends on in the stack's order of variables, as the relay
+        // channel holds it. The product is the weight the out-of-domain claim leaves there.
         let challenge = |cid: Expr, scalars: u64, value: &Ext, bits: Expr| {
             [
                 vec![c(bus.challenge), cid, at(scalars)],
@@ -1387,42 +1362,23 @@ impl Child {
             ]
             .concat()
         };
-        let lanes = verifier::INITIAL_FOLDING_FACTOR as u64;
-        let second = &id * gpow(OOD_RET);
         t.push(
-            "child: ood weight, past the lanes",
+            "child: ood weight",
             EqProducts::call(
                 bus,
                 &entries[1],
                 base.clone(),
                 at(4),
                 c(gpow(u64::from(verifier::OOD_GRINDING_BITS))),
-                &base * gpow(lanes),
-                // `stack` counts the stack's variables less one: the count is the variables less the lanes'.
-                &stack * gpow(u64::MAX - (lanes - 1)),
+                base.clone(),
+                // `stack` counts the stack's variables less one.
+                &stack * gpow(1),
                 &id,
             ),
         );
         t.pull(
-            "child: ood weight, past the lanes, return",
-            EqProducts::returned(bus, &id, &ood_low, &cid_ood_mid),
-        );
-        t.push(
-            "child: ood weight, the lanes",
-            EqProducts::call(
-                bus,
-                &entries[16],
-                cid_ood_mid.clone(),
-                at(4),
-                Expr::one(),
-                base.clone(),
-                c(gpow(lanes)),
-                &second,
-            ),
-        );
-        t.pull(
-            "child: ood weight, the lanes, return",
-            EqProducts::returned(bus, &second, &ood_high, &cid_ood),
+            "child: ood weight return",
+            EqProducts::returned(bus, &id, &ood_weight, &cid_ood),
         );
         let call = |entry: &Expr, scalars: u64, cid: Expr, count: Expr, tag: u64| {
             vec![
@@ -1722,8 +1678,14 @@ impl Child {
                 root.iter().flat_map(Ext::coords).collect(),
                 vec![Expr::one()],
                 target.coords().to_vec(),
-                // The identifier the last point's coordinates start from, on the relay channel.
-                vec![base.clone(), id.clone(), Expr::one()],
+                // Where the last point's coordinates are on the relay channel, which holds them in the stack's order
+                // of variables: the first level's start a lanes' worth before the others, and end past them all.
+                vec![
+                    &base * gpow(u64::MAX - verifier::INITIAL_FOLDING_FACTOR as u64),
+                    &(&base * &stack) * gpow(1),
+                    id.clone(),
+                    Expr::one(),
+                ],
             ]
             .concat(),
         );
@@ -1767,9 +1729,6 @@ impl Child {
             rate,
             root,
             ood_value,
-            ood_low,
-            ood_high,
-            cid_ood_mid,
             ood_weight,
             weight_first,
             shared: shared_root,

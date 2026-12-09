@@ -151,8 +151,11 @@ pub struct Levels {
     claim_next: Ext,
     claim_end: Ext,
     /// Where the last point's coordinates are on the relay channel: past the levels before, and past this one's.
+    /// The channel holds the point in the stack's order of variables, the first level's coordinates last: that
+    /// level's own are before `pid_top`.
     pid_in: Expr,
     pid: Expr,
+    pid_top: Expr,
     /// How often each `alpha` was read, by how many folds follow.
     alpha_reads: [Expr; FOLDS[1]],
     /// The last sumcheck's challenges, and how often each was read.
@@ -514,9 +517,19 @@ impl Whir {
                 row.set_ext(&lv.challenges[follow][1], beta);
             }
             counters(&mut row, &lv.after_folds, sponge);
-            row.set(&lv.pid_in, gpow(sponge.base + alphas.len() as u64).0);
+            // The relay holds the point in the stack's order, the first level's coordinates last: the coordinates
+            // past a level start `lanes` before where the transcript has them.
+            let lanes = FOLDS[1] as u64;
+            row.set(
+                &lv.pid_in,
+                (gpow(sponge.base + alphas.len() as u64) * gpow(u64::MAX - lanes)).0,
+            );
+            if level0 {
+                row.set(&lv.pid_top, relay.id(relay.values.len()));
+            }
             alphas.extend(rounds.iter().map(|&(alpha, _)| alpha));
-            row.set(&lv.pid, gpow(sponge.base + alphas.len() as u64).0);
+            let past = alphas.len() - FOLDS[1];
+            row.set(&lv.pid, relay.id(past));
             // Past the next root's two scalars and the high part's, where a level that has them reads them.
             row.set(&lv.sid_high, sponge.scalar_id(sponge.scalars + 2 + l.rounds as u64));
 
@@ -566,7 +579,7 @@ impl Whir {
                     cid,
                     sponge.sid(),
                     verifier::OOD_GRINDING_BITS,
-                    alphas.len(),
+                    past,
                     gpow(SINK_RET + z).0,
                 );
                 row.set_ext(&lv.ood_weight, ood_weight);
@@ -654,18 +667,8 @@ impl Whir {
                 last: !l.root,
                 poly,
             };
-            let (batched, weight_end, query_weight) = self.fill_queries(
-                trace,
-                l,
-                paths,
-                root,
-                level0,
-                id,
-                &samples,
-                &constants,
-                relay,
-                alphas.len(),
-            );
+            let (batched, weight_end, query_weight) =
+                self.fill_queries(trace, l, paths, root, level0, id, &samples, &constants, relay, past);
             row.set_ext(&lv.batched, batched);
             row.set_ext(&lv.weight_end, weight_end);
             row.set_ext(&lv.query_weight, query_weight);
@@ -682,10 +685,11 @@ impl Whir {
             root = next_root;
         }
 
+        let point = [alphas, tail].concat();
         assert_eq!(
-            [alphas, tail].concat(),
+            [&point[FOLDS[1]..], &point[..FOLDS[1]]].concat(),
             relay.values,
-            "the point the native verifier ended on"
+            "the point the native verifier ended on, the first level's coordinates last"
         );
         trace.len(lv.table) - script.len()
     }
@@ -694,16 +698,20 @@ impl Whir {
     /// takes its coordinates back under the count their readers left.
     pub fn close(&self, trace: &mut Trace, relay: &Relay, script: &[LevelScript], first_row: usize) {
         let lv = &self.levels;
+        // Coordinate `j` of the point, as the transcript has it, is on the relay `lanes` before, or past the others
+        // if it is the first level's.
+        let (lanes, all) = (FOLDS[1], relay.values.len());
+        let at = |j: usize| if j < lanes { all - lanes + j } else { j - lanes };
         let mut start = 0;
         for (level, l) in script.iter().enumerate() {
             let row = trace.row_mut(lv.table, first_row + level);
             for follow in 0..l.rounds {
-                row.set(&lv.alpha_reads[follow], relay.left(start + l.rounds - 1 - follow));
+                row.set(&lv.alpha_reads[follow], relay.left(at(start + l.rounds - 1 - follow)));
             }
             start += l.rounds;
             if !l.root {
                 for i in 0..l.mu {
-                    row.set(&lv.tail_reads[i], relay.left(start + i));
+                    row.set(&lv.tail_reads[i], relay.left(at(start + i)));
                 }
             }
         }
@@ -1177,7 +1185,7 @@ impl Levels {
         let [ood, lambda, batched, weight_end] =
             ["ood", "lambda", "batched", "weight end"].map(|name| Ext::committed(&mut t, name));
         let entries: [Expr; 4] = t.committed_array("entry");
-        let [pid_in, pid] = ["pid in", "pid"].map(|name| t.committed(name));
+        let [pid_in, pid, pid_top] = ["pid in", "pid", "pid top"].map(|name| t.committed(name));
         let alpha_reads: [Expr; FOLDS[1]] = t.committed_array("alpha reads");
         let tail: [Ext; RESIDUAL[1]] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("tail {i}")));
         let tail_reads: [Expr; RESIDUAL[1]] = t.committed_array("tail reads");
@@ -1340,7 +1348,7 @@ impl Levels {
                 root.to_vec(),
                 vec![first.clone()],
                 claim.coords().to_vec(),
-                vec![pid_in.clone(), ret.clone(), act.clone()],
+                vec![pid_in.clone(), pid_top.clone(), ret.clone(), act.clone()],
             ]
             .concat(),
         );
@@ -1350,8 +1358,17 @@ impl Levels {
         );
         // The row is where the last point's coordinates it holds are from: each goes on the relay channel under no
         // count, and comes back under the count its readers left.
+        // The first level's coordinates are the stack's last variables, the lanes': theirs end at `pid_top`, where
+        // every other level's end where the coordinates past it start.
+        let own_end = &(&first * &pid_top) + &(&(&act + &first) * &pid);
         for (follow, reads) in alpha_reads.iter().enumerate() {
-            let at = &pid * gpow(u64::MAX - 1 - follow as u64);
+            let back = gpow(u64::MAX - 1 - follow as u64);
+            // Only the first level has the last two, and a gated tuple is linear.
+            let at = if follow < FOLDS[0] {
+                &own_end * back
+            } else {
+                &pid_top * back
+            };
             let gate = (follow >= FOLDS[0]).then_some(&first);
             let alpha = &challenges[follow][0];
             t.flush(
@@ -1592,7 +1609,7 @@ impl Levels {
                 next_root.iter().flat_map(Ext::coords).collect(),
                 vec![Expr::zero()],
                 claim_next.coords().to_vec(),
-                vec![pid.clone(), ret.clone(), act.clone()],
+                vec![pid.clone(), Expr::zero(), ret.clone(), act.clone()],
             ]
             .concat(),
             Some(&cont),
@@ -1651,6 +1668,7 @@ impl Levels {
             claim_end,
             pid_in,
             pid,
+            pid_top,
             alpha_reads,
             tail,
             tail_reads,
