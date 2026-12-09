@@ -1,0 +1,224 @@
+//! A child's shape in the node: a row a table of the child.
+//!
+//! A proof's shape is its tables' heights, which its kind and its parameters set: a table of `rows` rows is
+//! `max(least, ceil(log2 rows))` high, `least` the kind's least height for it.
+//! A row holds a table's rows as bits and derives its height from them. The rows walk the child's tables, keep the
+//! greatest height, which is how many rounds the table sumcheck runs, and hand out the Keccak table's, which is how
+//! long the Keccak reduction's points are.
+//!
+//! Heights are small numbers a row compares, so it holds them in unary: bit `j` says the height is above `j`.
+//! A state carries one as a single word, the bits packed.
+//!
+//! Not checked yet: the rows themselves and the kind's least heights are free values, until the rows are derived
+//! from the proof's parameters and the kind's description is bound.
+
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::{K, MAX_TABLE_LOG};
+
+use super::{Bus, Trace, g_inv, next_ids, row_ids};
+
+/// Bits of a table's rows, less one, and of a height in unary: heights are at most that.
+const BITS: usize = MAX_TABLE_LOG + 1;
+
+/// A child's table, as the shape's rows take it: its rows, its height, the least the kind gives it, and whether it
+/// is the Keccak table.
+#[derive(Clone, Copy, Debug)]
+pub struct TableShape {
+    pub rows: u64,
+    pub log_height: usize,
+    pub least: usize,
+    pub keccak: bool,
+}
+
+/// The shape's table.
+#[derive(Clone, Debug)]
+pub struct Shape {
+    /// Its index among the circuit's tables.
+    pub table: usize,
+    ret: Expr,
+    cnt: Expr,
+    act: Expr,
+    cont: Expr,
+    last: Expr,
+    keccak: Expr,
+    /// The bits of the table's rows less one.
+    low: Vec<Expr>,
+    /// In unary: how many bits the rows less one take, the kind's least height, the table's height, the greatest
+    /// height before the row, and the greatest with it.
+    reach: Vec<Expr>,
+    least: Vec<Expr>,
+    height: Vec<Expr>,
+    before: Vec<Expr>,
+    greatest: Vec<Expr>,
+    /// The least height and the greatest before, packed.
+    least_word: Expr,
+    before_word: Expr,
+}
+
+/// A number in unary, packed: bit `j` at `x^j`.
+fn packed(unary: &[Expr]) -> Expr {
+    (unary.iter().enumerate()).fold(Expr::zero(), |sum, (j, bit)| &sum + &(bit * K(1 << j)))
+}
+
+/// `g` to a number in unary: each bit set takes it one power up.
+fn power(act: &Expr, unary: &[Expr]) -> Expr {
+    (unary.iter().enumerate()).fold(act.clone(), |sum, (j, bit)| {
+        &sum + &(bit * (gpow(j as u64 + 1) + gpow(j as u64)))
+    })
+}
+
+impl Shape {
+    /// The table, of `rows` rows: one a table of a child.
+    pub fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
+        let mut t = TableBuilder::new("node shape", rows);
+        let [ret, cnt, act, least_word, before_word] =
+            ["ret", "cnt", "act", "least word", "greatest before word"].map(|name| t.committed(name));
+        let [cont, last, keccak] = ["cont", "last", "keccak"].map(|name| t.boolean(name));
+        let bits = |t: &mut TableBuilder, name: &str| -> Vec<Expr> {
+            (0..BITS).map(|j| t.boolean(format!("{name} {j}"))).collect()
+        };
+        let low = bits(&mut t, "rows bit");
+        let reach = bits(&mut t, "reach");
+        let least = bits(&mut t, "least");
+        let before = bits(&mut t, "greatest before");
+        let idle = |e: &Expr| &act + e;
+        t.constrain(&(&last * &(cnt.clone() + gpow(1))));
+        // `reach` is unary, and says how many bits the rows less one take: no bit at or past it, and the one before
+        // it set.
+        for j in 0..BITS {
+            if j + 1 < BITS {
+                t.constrain(&(&reach[j + 1] * &idle(&reach[j])));
+            }
+            t.constrain(&(&low[j] * &idle(&reach[j])));
+            let ends = if j + 1 < BITS {
+                &reach[j] + &reach[j + 1]
+            } else {
+                reach[j].clone()
+            };
+            t.constrain(&(&ends * &idle(&low[j])));
+        }
+        // The words the state and the kind give are their bits.
+        t.constrain(&(&packed(&least) + &least_word));
+        t.constrain(&(&packed(&before) + &before_word));
+        // The height is the greater of the two, and the greatest so far the greater of it and the one before: in
+        // unary, the bits' or.
+        let or = |t: &mut TableBuilder, name: &str, a: &[Expr], b: &[Expr]| -> Vec<Expr> {
+            (0..BITS)
+                .map(|j| {
+                    let out = t.committed(format!("{name} {j}"));
+                    t.constrain(&(&(&(&a[j] + &b[j]) + &(&a[j] * &b[j])) + &out));
+                    out
+                })
+                .collect()
+        };
+        let height = or(&mut t, "height", &reach, &least);
+        let greatest = or(&mut t, "greatest", &before, &height);
+
+        let c = |channel: K| Expr::constant(channel);
+        let id = t.structure("id", row_ids(0, 1));
+        let next_id = t.structure("next id", next_ids());
+        let state = |id: Expr, cnt: Expr, word: Expr| vec![c(bus.sh_wire), id, ret.clone(), cnt, act.clone(), word];
+        t.pull("shape: state", state(id, cnt.clone(), before_word.clone()));
+        t.flush(
+            Direction::Push,
+            "shape: next state".into(),
+            state(next_id, &cnt * g_inv(), packed(&greatest)),
+            Some(&cont),
+        );
+        t.flush(
+            Direction::Push,
+            "shape: keccak table's height".into(),
+            Self::keccak_height(bus, &ret, &power(&act, &height)),
+            Some(&keccak),
+        );
+        t.flush(
+            Direction::Push,
+            "shape: return".into(),
+            Self::returned(bus, &ret, &power(&act, &greatest)),
+            Some(&last),
+        );
+        let table = tables.len();
+        tables.push(t.build());
+        Self {
+            table,
+            ret,
+            cnt,
+            act,
+            cont,
+            last,
+            keccak,
+            low,
+            reach,
+            least,
+            height,
+            before,
+            greatest,
+            least_word,
+            before_word,
+        }
+    }
+
+    /// The tuple that calls the table at row `entry` for the caller `ret`, over `count` tables.
+    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr) -> Vec<Expr> {
+        vec![
+            Expr::constant(bus.sh_wire),
+            entry.clone(),
+            ret.clone(),
+            count,
+            Expr::one(),
+            Expr::zero(),
+        ]
+    }
+
+    /// The tuple the rows return to the caller `ret`: `g` to the greatest height.
+    pub fn returned(bus: &Bus, ret: &Expr, greatest: &Expr) -> Vec<Expr> {
+        vec![Expr::constant(bus.sh_ret), ret.clone(), greatest.clone()]
+    }
+
+    /// The tuple that hands the caller `ret` `g` to the Keccak table's height.
+    pub fn keccak_height(bus: &Bus, ret: &Expr, height: &Expr) -> Vec<Expr> {
+        vec![Expr::constant(bus.sh_keccak), ret.clone(), height.clone()]
+    }
+
+    /// Walk a child's tables for the caller `ret`. Returns the greatest height.
+    ///
+    /// # Panics
+    ///
+    /// If a table's height is not the one its rows and its least height give.
+    pub fn walk(&self, trace: &mut Trace, ret: u64, tables: &[TableShape]) -> usize {
+        let unary = |n: usize| -> Vec<u64> { (0..BITS).map(|j| u64::from(n > j)).collect() };
+        let word = |n: usize| -> u64 { (1u64 << n) - 1 };
+        let set = |row: &mut super::ext::Row, columns: &[Expr], values: &[u64]| {
+            for (column, &value) in columns.iter().zip(values) {
+                row.set(column, value);
+            }
+        };
+        let mut greatest = 0;
+        for (i, table) in tables.iter().enumerate() {
+            let left = (tables.len() - i) as u64;
+            let less = table.rows.saturating_sub(1);
+            let reach = (u64::BITS - less.leading_zeros()) as usize;
+            let height = reach.max(table.least);
+            assert_eq!(height, table.log_height, "table {i}: the height its rows give");
+            let mut row = trace.row(self.table);
+            row.set(&self.ret, ret);
+            row.set(&self.cnt, gpow(left).0);
+            row.set(&self.act, 1);
+            row.set(&self.cont, u64::from(left > 1));
+            row.set(&self.last, u64::from(left == 1));
+            row.set(&self.keccak, u64::from(table.keccak));
+            let bits: Vec<u64> = (0..BITS).map(|j| less >> j & 1).collect();
+            set(&mut row, &self.low, &bits);
+            set(&mut row, &self.reach, &unary(reach));
+            set(&mut row, &self.least, &unary(table.least));
+            set(&mut row, &self.height, &unary(height));
+            set(&mut row, &self.before, &unary(greatest));
+            row.set(&self.least_word, word(table.least));
+            row.set(&self.before_word, word(greatest));
+            greatest = greatest.max(height);
+            set(&mut row, &self.greatest, &unary(greatest));
+            trace.push(self.table, row);
+        }
+        greatest
+    }
+}

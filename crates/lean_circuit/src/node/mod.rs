@@ -21,6 +21,7 @@ mod openings;
 mod ring;
 mod ring_weight;
 mod rounds;
+mod shape;
 mod skip;
 mod transcript;
 mod weights;
@@ -43,6 +44,7 @@ use self::openings::KeccakOpenings;
 use self::ring::Ring;
 use self::ring_weight::RingWeight;
 use self::rounds::Plain;
+use self::shape::{Shape, TableShape};
 use self::skip::{Script, Skip};
 use self::transcript::{Grind, Sponge, Tr};
 use self::weights::KeccakWeights;
@@ -193,6 +195,10 @@ pub struct Bus {
     rw_prod: K,
     ring_a: K,
     ring_g: K,
+    /// A child's shape: its rows' state, the greatest height's return, and the Keccak table's height.
+    sh_wire: K,
+    sh_ret: K,
+    sh_keccak: K,
     /// A value rows read as often as they ask: a reader takes the tuple under a count and puts it back under the
     /// next, and the row the value is of puts it under no count and takes it back under the last.
     relay: K,
@@ -350,7 +356,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 17],
+    entries: [Expr; 18],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -384,6 +390,9 @@ struct Child {
     gamma: Ext,
     ring_target: Ext,
     ring_weight: Ext,
+    /// How many tables the child has, and `g` to its Keccak table's height.
+    tables: Expr,
+    keccak_height: Expr,
     sid_openings: Expr,
     cid_openings: Expr,
     keccak_committed: Ext,
@@ -442,6 +451,7 @@ pub struct Node {
     ring: Ring,
     copy: Copy,
     ring_weight: RingWeight,
+    shape: Shape,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -522,6 +532,9 @@ impl Node {
             rw_prod: fresh(),
             ring_a: fresh(),
             ring_g: fresh(),
+            sh_wire: fresh(),
+            sh_ret: fresh(),
+            sh_keccak: fresh(),
             relay: fresh(),
             eq_wire: fresh(),
             eq_ret: fresh(),
@@ -577,6 +590,7 @@ impl Node {
         let ring = Ring::build(&mut tables, &bus, rows(22));
         let copy = Copy::build(&mut tables, &bus, rows(23));
         let ring_weight = RingWeight::build(&mut tables, &bus, rows(24));
+        let shape = Shape::build(&mut tables, &bus, rows(25));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -584,7 +598,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 25,
+            params: 26,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -614,6 +628,7 @@ impl Node {
             ring,
             copy,
             ring_weight,
+            shape,
         }
     }
 
@@ -656,6 +671,7 @@ impl Node {
             self.ring.table,
             self.copy.table,
             self.ring_weight.table,
+            self.shape.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -804,6 +820,25 @@ impl Node {
         row.set_ext(&c.xi, xi);
         row.set(&c.sid_xi, sponge.sid());
         row.set(&c.table_rounds, gpow(script.table_rounds as u64).0);
+        // The child's shape: each table's rows and height. The kind's least height for a table is not in its
+        // instance: the witness takes the height where the rows alone give less.
+        let keccak_table = child.circuit.keccak.table;
+        let shapes: Vec<TableShape> = (child.circuit.tables.iter().enumerate())
+            .map(|(t, table)| {
+                let alone = (u64::BITS - table.rows.saturating_sub(1).leading_zeros()) as usize;
+                TableShape {
+                    rows: table.rows,
+                    log_height: table.log_height,
+                    least: if alone < table.log_height { table.log_height } else { 0 },
+                    keccak: t == keccak_table,
+                }
+            })
+            .collect();
+        row.set(&c.tables, gpow(shapes.len() as u64).0);
+        row.set(&c.keccak_height, gpow(shapes[keccak_table].log_height as u64).0);
+        row.set(&c.entries[17], gpow(trace.len(self.shape.table) as u64).0);
+        let greatest = self.shape.walk(trace, id, &shapes);
+        assert_eq!(greatest, script.table_rounds, "the table sumcheck's rounds");
         row.set_ext(&c.table_claim, read.table_target);
         row.set(&c.entries[7], gpow(trace.len(self.plain.table) as u64).0);
         let mut table_claim = read.table_target;
@@ -1270,7 +1305,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 17] = t.committed_array("entry");
+        let entries: [Expr; 18] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -1309,6 +1344,7 @@ impl Child {
             .collect();
         let [gamma, ring_target, ring_weight] =
             ["gamma", "ring target", "ring weight"].map(|name| Ext::committed(&mut t, name));
+        let [tables_count, keccak_height] = ["tables", "keccak height"].map(|name| t.committed(name));
         let keccak_end = Ext::committed(&mut t, "keccak end");
         // The coordinates of the Keccak table's point that say which instance of a pack: the first claim's instance
         // weights are their kernel.
@@ -1496,6 +1532,19 @@ impl Child {
             .concat(),
         );
         let table_point = &base * gpow(TABLE_POINT);
+        // The child's shape, a row a table: the greatest height is the rounds the table sumcheck runs, and the
+        // Keccak table's is how long the Keccak reduction's points are, less the coordinates of an instance of a
+        // pack and with the segment's. How many tables the child has is its kind's: a free value for now.
+        t.push(
+            "child: shape",
+            Shape::call(bus, &entries[17], &id, tables_count.clone()),
+        );
+        t.pull("child: shape return", Shape::returned(bus, &id, &table_rounds));
+        t.pull(
+            "child: keccak table's height",
+            Shape::keccak_height(bus, &id, &keccak_height),
+        );
+        t.constrain(&(&(&keccak_len * gpow(PACK_BITS as u64 - 1)) + &keccak_height));
         t.push(
             "child: table sumcheck",
             Plain::call(
@@ -1821,6 +1870,8 @@ impl Child {
             gamma,
             ring_target,
             ring_weight,
+            tables: tables_count,
+            keccak_height,
             sid_openings,
             cid_openings,
             keccak_committed,
