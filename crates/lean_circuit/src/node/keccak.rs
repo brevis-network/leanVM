@@ -9,12 +9,21 @@
 //! A claim also carries a weight for each of a state's 1600 bit positions.
 //! The row does not hold them: it holds the two numbers a layer needs of them, their sum over the positions iota
 //! flips and their multilinear extension at the bit position's point.
-//! **Both are free values for now**, until the rows that derive them from the layer before exist; the witness takes
-//! them from the native verifier.
+//! **Both are free values for now**, until the rows that derive them from the layer before exist.
+//!
+//! They need not be derived from 1600 weights (`BitWeights`).
+//! A layer's weights are the transpose of Keccak's linear layer on a vector of rank one, a weight a lane times the
+//! `eq` kernel of the bit position's point.
+//! The linear layer permutes the lanes, rotates each lane's bits by a fixed shift and adds two columns' parities, one
+//! shifted by a bit; so the weights' inner product with another vector of rank one is, a lane at a time, a
+//! coefficient times the inner product of two `eq` kernels a fixed shift apart, which a carry over the six bits
+//! gives.
+//! The witness computes the two numbers that way and checks them against the native verifier's.
 
 use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::keccak::along;
 use verifier::keccak::{EMBED_BITS, LOCAL_BITS, LayerTrace, PACK, PRODUCT_BITS, RMFE_EMBED, RMFE_PROJECT};
-use verifier::{E, K};
+use verifier::{E, K, KECCAK_PI, KECCAK_RC, KECCAK_RHO};
 
 use super::ext::{Ext, assert_eq, define};
 use super::gkr::Rounds;
@@ -82,6 +91,154 @@ pub struct KeccakEnd {
     pub point: Vec<E>,
     /// The exponent of the identifier of the point's first coordinate.
     pub point_exponent: u64,
+}
+
+/// Bits of a lane: the coordinates of a bit position's point that say which bit.
+const LANE_LOG: usize = 6;
+/// Lanes of a state.
+const LANES: usize = 25;
+/// Segments a state's rounds are committed in, and the rounds of one.
+const SEGMENTS: usize = 2;
+const DEPTH: usize = verifier::layout::KECCAK_DEPTH;
+
+const _: () = assert!(SEGMENTS * DEPTH == KECCAK_RC.len() && LOCAL_BITS == LANE_LOG + 5);
+
+/// `eq(point, z)` for every `z`, bit `k` of `z` against coordinate `k`: the native `eq_kernel`.
+fn eq_kernel(point: &[E]) -> Vec<E> {
+    let mut out = vec![E::ONE];
+    for &r in point {
+        let high: Vec<E> = out.iter().map(|&v| v * r).collect();
+        for (v, h) in out.iter_mut().zip(&high) {
+            *v += *h;
+        }
+        out.extend(high);
+    }
+    out
+}
+
+/// `sum_z eq(new, z) eq(old, (z + shift) mod 64)`: the inner product of two `eq` kernels a shift apart.
+///
+/// Adding the shift is an addition with a carry, bit by bit: the sum splits by the carry into bit `b`, and bit
+/// `b` of `z` with that carry fixes bit `b` of `z + shift` and the carry out.
+fn shifted_product(new: &[E], old: &[E], shift: u32) -> E {
+    let mut by_carry = [E::ONE, E::ZERO];
+    for (b, (&r_new, &r_old)) in new.iter().zip(old).enumerate() {
+        let bit = (shift >> b & 1) as usize;
+        let mut next = [E::ZERO; 2];
+        for (carry, &so_far) in by_carry.iter().enumerate() {
+            for z in 0..2 {
+                let total = z + bit + carry;
+                let pick = |r: E, one: bool| if one { r } else { E::ONE + r };
+                next[total >> 1] += so_far * pick(r_new, z == 1) * pick(r_old, total & 1 == 1);
+            }
+        }
+        by_carry = next;
+    }
+    // The carry out of the last bit is the reduction modulo 64.
+    by_carry[0] + by_carry[1]
+}
+
+/// A claim's weights of a state's bit positions, without the 1600 of them.
+#[derive(Clone, Debug)]
+pub enum BitWeights {
+    /// The first claim's: bit `z` of lane `l` weighs `lanes[l] x^z`.
+    First {
+        /// A weight a lane.
+        lanes: Vec<E>,
+    },
+    /// A later claim's: the transpose of Keccak's linear layer on `lanes[l] eq(point, z)`.
+    Later {
+        /// A weight a lane, before the linear layer.
+        lanes: Vec<E>,
+        /// The point whose `eq` kernel weighs the bits of a lane, before the linear layer.
+        point: Vec<E>,
+    },
+}
+
+impl BitWeights {
+    /// The first claim's, from the challenges that weigh the output's lanes.
+    pub fn first(lane_challenges: &[E]) -> Self {
+        Self::First {
+            lanes: eq_kernel(lane_challenges)[..LANES].to_vec(),
+        }
+    }
+
+    /// The weights' sum over the positions iota flips at layer `step`, under the segments' weights, which are
+    /// `1 + sigma` and `sigma` for `sigma` the last coordinate of the claim's point.
+    pub fn iota(&self, sigma: E, step: usize) -> E {
+        let segments = [E::ONE + sigma, sigma];
+        let mut total = E::ZERO;
+        for (segment, &weight) in segments.iter().enumerate() {
+            let constant = KECCAK_RC[DEPTH * (segment + 1) - step - 1];
+            total += weight
+                * match self {
+                    // Lane 0 at the constant's bits: the constant itself, as an element of `K`.
+                    Self::First { lanes } => lanes[0] * K(constant),
+                    Self::Later { lanes, point } => {
+                        let kernel = eq_kernel(point);
+                        (0..64u32)
+                            .filter(|z| constant >> z & 1 == 1)
+                            .map(|z| {
+                                // Lane 0 after the linear layer: itself, column 1's parity, and column 4's a bit on.
+                                (0..LANES).fold(E::ZERO, |sum, lane| {
+                                    let shift = match lane % 5 {
+                                        _ if lane == 0 => 0,
+                                        1 => 0,
+                                        4 => 1,
+                                        _ => return sum,
+                                    };
+                                    let at = (z + shift + KECCAK_RHO[lane]) % 64;
+                                    sum + lanes[KECCAK_PI[lane]] * kernel[at as usize]
+                                })
+                            })
+                            .fold(E::ZERO, |sum, term| sum + term)
+                    }
+                };
+        }
+        total
+    }
+
+    /// The weights' multilinear extension at the bit position's point `local`: six coordinates for the bit, then
+    /// five for the lane.
+    pub fn at(&self, local: &[E]) -> E {
+        let (bit_point, lane_point) = local.split_at(LANE_LOG);
+        let lane_kernel = eq_kernel(lane_point);
+        match self {
+            Self::First { lanes } => {
+                let by_lane = (lanes.iter().zip(&lane_kernel)).fold(E::ZERO, |sum, (&w, &e)| sum + w * e);
+                // `sum_z eq(point, z) x^z`, a factor a bit.
+                let by_bit = (bit_point.iter().enumerate())
+                    .fold(E::ONE, |product, (b, &r)| product * (E::ONE + r + r * K(1 << (1 << b))));
+                by_lane * by_bit
+            }
+            Self::Later { lanes, point } => {
+                let column = |x: usize| (0..5).fold(E::ZERO, |sum, y| sum + lane_kernel[x % 5 + 5 * y]);
+                (0..LANES).fold(E::ZERO, |sum, lane| {
+                    let x = lane % 5;
+                    let shift = KECCAK_RHO[lane];
+                    let own = (lane_kernel[lane] + column(x + 4)) * shifted_product(bit_point, point, shift);
+                    let next = column(x + 1) * shifted_product(bit_point, point, shift + 1);
+                    sum + lanes[KECCAK_PI[lane]] * (own + next)
+                })
+            }
+        }
+    }
+
+    /// The next claim's weights, from the layer's bit position's point and its last challenge.
+    pub fn next(local: &[E], beta: E) -> Self {
+        let (bit_point, lane_point) = local.split_at(LANE_LOG);
+        let kernel = eq_kernel(lane_point);
+        let lanes = (0..LANES)
+            .map(|lane| {
+                let shifted = |k: usize| kernel[along(64 * lane, k) / 64];
+                kernel[lane] + beta * (shifted(4) + beta * shifted(3))
+            })
+            .collect();
+        Self::Later {
+            lanes,
+            point: bit_point.to_vec(),
+        }
+    }
 }
 
 /// The tuples that carry a claim's instance weights beside a layer's state, to the row `id`.
@@ -365,9 +522,9 @@ impl KeccakLayers {
         }
     }
 
-    /// Walk the layers for the caller `ret`, from the first claim's `value`, `point` and instance weights `mu`: the
-    /// point is on the point channel from exponent `rd` on. `derived` holds what the native verifier derived of each
-    /// layer.
+    /// Walk the layers for the caller `ret`, from the first claim's `value`, `point`, instance weights `mu` and bit
+    /// weights `weights`: the point is on the point channel from exponent `rd` on. `derived` holds what the native
+    /// verifier derived of each layer.
     ///
     /// # Panics
     ///
@@ -386,6 +543,7 @@ impl KeccakLayers {
         mut value: E,
         mut point: Vec<E>,
         mut mu: Vec<E>,
+        mut weights: BitWeights,
         mut rd: u64,
         derived: &[LayerTrace],
         ret: u64,
@@ -426,11 +584,17 @@ impl KeccakLayers {
                     .fold(E::ZERO, |f, i| f + mu[i]);
                 sum + coefficient * functional
             });
-            let weights = mu.iter().fold(E::ZERO, |sum, &weight| sum + weight);
+            let instances = mu.iter().fold(E::ZERO, |sum, &weight| sum + weight);
             assert_eq!(
-                projected + native.iota * weights,
+                projected + native.iota * instances,
                 value,
                 "layer {layer}: the product's projection"
+            );
+            let sigma = *point.last().expect("a point of a pack and a segment");
+            assert_eq!(
+                weights.iota(sigma, layer),
+                native.iota,
+                "layer {layer}: the weights at iota's bits"
             );
             for (column, &coefficient) in self.product.iter().zip(&product) {
                 row.set_ext(column, coefficient);
@@ -496,7 +660,13 @@ impl KeccakLayers {
                 claim,
                 "layer {layer}: the values at the bit position"
             );
+            assert_eq!(
+                weights.at(&local),
+                native.at_local,
+                "layer {layer}: the weights at the bit position"
+            );
             let beta = tr.challenge(grind, trace, sponge);
+            weights = BitWeights::next(&local, beta);
             let horner = shifts[1] + beta * shifts[2];
             value = shifts[0] + beta * horner;
             for (column, &shift) in self.shifts.iter().zip(&shifts) {
@@ -513,6 +683,36 @@ impl KeccakLayers {
             value,
             point,
             point_exponent: rd,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn generator() -> impl FnMut() -> E {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            E::new(state, state.rotate_left(29))
+        }
+    }
+
+    /// The carry over the bits gives the inner product of two kernels a shift apart, at every shift.
+    #[test]
+    fn a_shifted_product_is_its_sum() {
+        let mut next = generator();
+        let new: Vec<E> = (0..LANE_LOG).map(|_| next()).collect();
+        let old: Vec<E> = (0..LANE_LOG).map(|_| next()).collect();
+        let (kernel_new, kernel_old) = (eq_kernel(&new), eq_kernel(&old));
+        for shift in 0..130u32 {
+            let direct = (0..64).fold(E::ZERO, |sum, z| {
+                sum + kernel_new[z] * kernel_old[(z + shift as usize) % 64]
+            });
+            assert_eq!(shifted_product(&new, &old, shift % 64), direct, "shift {shift}");
         }
     }
 }

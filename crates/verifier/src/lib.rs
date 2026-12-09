@@ -38,7 +38,7 @@ pub use whir::{
 
 // What the provers and the aggregation's guest constants and witness read of the protocol.
 pub use bus::{N_TREES as N_BUS_TREES, bus_grinding_bits};
-pub use hash::Digest;
+pub use hash::{Digest, KECCAK_PI, KECCAK_RC, KECCAK_RHO};
 pub use multilinear::stack_offsets;
 pub use whir::{Subspace, WhirConfig, derive_config, subspace_roots};
 

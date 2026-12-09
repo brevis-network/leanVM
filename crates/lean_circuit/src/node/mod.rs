@@ -30,7 +30,7 @@ use verifier::{E, K};
 
 use self::ext::{Ext, Row, assert_eq};
 use self::gkr::{Layers, Rounds};
-use self::keccak::{KeccakLayers, mu_tuples};
+use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
 use self::rounds::Plain;
 use self::skip::{Script, Skip};
 use self::transcript::{Grind, Sponge, Tr};
@@ -652,7 +652,8 @@ impl Node {
         // From the tables' evaluations to the Keccak reduction's first claim: no table checks it yet.
         row.set(&c.entries[5], gpow(trace.len(self.skip.table) as u64).0);
         row.set(&c.skipped, gpow(script.head.len() as u64).0);
-        self.skip
+        let head = self
+            .skip
             .walk(tr, grind, trace, &mut sponge, &mut next, &script.head, id, 1);
         row.set(&c.sid_keccak, sponge.sid());
         row.set(&c.cid_keccak, sponge.cid());
@@ -686,6 +687,8 @@ impl Node {
             first.first_value,
             first.first_point.clone(),
             first.first_mu.clone(),
+            // The head ends with the challenges that weigh the output's lanes, then one scalar.
+            BitWeights::first(&head[head.len() - 1 - verifier::keccak::LANE_BITS..head.len() - 1]),
             base + KECCAK_POINT,
             &first.layers,
             id,
