@@ -204,16 +204,52 @@ impl Structure {
     }
 
     /// `sum_v values[v] * [low bits of z == v]`, a value per class of row, `values.len()` a power of two.
+    ///
+    /// A verifier pays for every term, so the column is written in as few as these shapes give: one where the values
+    /// are a product over the bits; a constant and one a bit where they are a sum over the bits; else the commonest
+    /// value everywhere, and each other value on the patterns of high bits that hold it, the bits below free.
     pub fn by_low_bits(values: &[K]) -> Self {
         let bits = values.len().trailing_zeros() as usize;
         assert!(values.len().is_power_of_two(), "a value per class of the low bits");
-        let mut out = Self::default();
-        for (v, &value) in values.iter().enumerate() {
-            if value != K(0) {
-                out = out + Self::pattern(v as u64, bits).scaled(value);
+        let set = |v: usize| (0..bits).filter(move |&k| v >> k & 1 == 1);
+        // A product over the bits: `values[0] prod_(k set) values[2^k] / values[0]`.
+        if values[0] != K(0) {
+            let inverse = values[0].inv();
+            let steps: Vec<K> = (0..bits).map(|k| values[1 << k] * inverse).collect();
+            if (0..values.len()).all(|v| values[v] == set(v).fold(values[0], |product, k| product * steps[k])) {
+                let mut factors: Vec<(K, K)> = steps.iter().map(|&step| (K(1), step)).collect();
+                while factors.last() == Some(&(K(1), K(1))) {
+                    factors.pop();
+                }
+                return Self::separable(vec![Separable {
+                    coeff: values[0],
+                    factors,
+                }]);
             }
         }
-        out
+        // A sum over the bits: `values[0] + sum_(k set) (values[2^k] + values[0])`.
+        let steps: Vec<K> = (0..bits).map(|k| values[1 << k] + values[0]).collect();
+        if (0..values.len()).all(|v| values[v] == set(v).fold(values[0], |sum, k| sum + steps[k])) {
+            let mut out = Self::constant(values[0]).scaled(K(1));
+            for (k, &step) in steps.iter().enumerate() {
+                let mut factors = vec![(K(1), K(1)); k];
+                factors.push((K(0), K(1)));
+                out = out + Self::separable(vec![Separable { coeff: step, factors }]).scaled(K(1));
+            }
+            return out;
+        }
+        // The commonest value, the first of them, then the others where they are.
+        let count = |value: K| values.iter().filter(|&&other| other == value).count();
+        let common = (values.iter().copied()).fold(
+            values[0],
+            |best, value| {
+                if count(value) > count(best) { value } else { best }
+            },
+        );
+        let others: Vec<K> = values.iter().map(|&value| value + common).collect();
+        let mut terms = Vec::new();
+        blocks(&others, 0, bits, bits, &mut terms);
+        Self::constant(common).scaled(K(1)) + Self::separable(terms)
     }
 
     /// The indicator of the rows below `t`, over `bits` bits of the row index.
@@ -372,6 +408,30 @@ impl Structure {
                     .map(|t| E::from(t.coeff) * suffix_sum(&t.eq_weighted(point), n)),
             )
     }
+}
+
+/// The terms of a value per class of the low bits: a block of classes that share their high bits and hold one value
+/// is one term, the bits below free; another splits in two at its highest free bit.
+fn blocks(values: &[K], base: usize, free: usize, bits: usize, terms: &mut Vec<Separable>) {
+    let block = &values[base..base + (1 << free)];
+    if block.iter().all(|&value| value == block[0]) {
+        if block[0] != K(0) {
+            let factors = (0..bits)
+                .map(|k| match (k < free, base >> k & 1 == 1) {
+                    (true, _) => (K(1), K(1)),
+                    (false, true) => (K(0), K(1)),
+                    (false, false) => (K(1), K(0)),
+                })
+                .collect();
+            terms.push(Separable {
+                coeff: block[0],
+                factors,
+            });
+        }
+        return;
+    }
+    blocks(values, base, free - 1, bits, terms);
+    blocks(values, base + (1 << (free - 1)), free - 1, bits, terms);
 }
 
 /// `sum_z kernel[z] * values[z]`, the values zero past their end.
