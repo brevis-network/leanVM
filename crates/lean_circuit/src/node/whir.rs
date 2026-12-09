@@ -31,9 +31,10 @@ use verifier::circuit::{
 use verifier::{E, K, MerklePath};
 
 use super::ext::{Ext, Row, assert_eq, define};
+use super::rounds::Plain;
 use super::skip::{LevelScript, Skip};
 use super::transcript::{Grind, Sponge, Tr};
-use super::{Bus, Trace, g_inv, next_ids, row_ids};
+use super::{Bus, Sink, Trace, g_inv, next_ids, row_ids};
 use crate::programs::common::{
     PAD_FIRST, PAD_LAST, RATE_LANES, Requests, SharedChannels, one_block_expr, one_block_lanes,
 };
@@ -60,6 +61,13 @@ const SIDE_FOLDS: usize = 3;
 const WIDE_IDS: u64 = 1 << 40;
 /// The lanes of a block a leaf row pushes first.
 const HEAD_LANES: usize = 9;
+/// The exponent the identifiers of the last sumchecks' points start from, a range a level row, clear of the GKR's
+/// points'.
+const TAIL_IDS: u64 = 1 << 48;
+/// The identifiers a level row keeps for its last sumcheck's point.
+const TAIL_RANGE: u64 = 256;
+/// The exponent that sets a level row's return from the point sink apart from a child row's.
+const SINK_RET: u64 = 1 << 47;
 /// The log of the rows a query takes in the subspace table: a row a subspace value, more than a domain has bits.
 const GROUP_LOG: usize = 5;
 /// The rows a query takes in the subspace table.
@@ -102,8 +110,8 @@ pub struct Levels {
     act: Expr,
     cont: Expr,
     last: Expr,
-    entries: [Expr; 5],
-    counts: [Expr; 3],
+    entries: [Expr; 6],
+    counts: [Expr; 2],
     folds: Expr,
     claim_folded: Ext,
     /// The folds' challenges, `alpha` then `beta`, by how many folds follow.
@@ -128,6 +136,7 @@ pub struct Levels {
     weight_end: Ext,
     products: [Ext; 2],
     claim_next: Ext,
+    claim_end: Ext,
 }
 
 /// The bit rows' table: a row a challenge.
@@ -241,6 +250,8 @@ pub struct Subspace {
     ret: Expr,
     act: Expr,
     top: Expr,
+    /// The subspace's roots and their inverses, a pair a row of a group.
+    constants: Vec<(K, K)>,
 }
 
 /// The leaves' table: a row a Keccak-256 block of a leaf.
@@ -368,6 +379,8 @@ impl Whir {
     pub fn walk(
         &self,
         skip: &Skip,
+        plain: &Plain,
+        sink: &Sink,
         tr: &Tr,
         grind: &Grind,
         trace: &mut Trace,
@@ -384,7 +397,8 @@ impl Whir {
         for (level, (l, paths)) in script.iter().zip(openings).enumerate() {
             let level0 = level == 0;
             assert_eq!(l.rounds, FOLDS[usize::from(level0)], "six folds, then four a level");
-            let id = gpow(trace.len(lv.table) as u64).0;
+            let z = trace.len(lv.table) as u64;
+            let id = gpow(z).0;
             let mut row = trace.row(lv.table);
             row.set(&lv.sid, sponge.sid());
             row.set(&lv.cid, sponge.cid());
@@ -484,9 +498,15 @@ impl Whir {
                 lambda = tr.challenge(grind, trace, sponge);
                 row.set_ext(&lv.lambda, lambda);
             } else {
-                row.set(&lv.entries[4], gpow(trace.len(skip.table) as u64).0);
-                row.set(&lv.counts[2], gpow(l.tail.len() as u64).0);
-                skip.walk(tr, grind, trace, sponge, next, &l.tail, id, 3);
+                // The last sumcheck, from the folded claim; its point is taken off its channel until the last check
+                // reads it.
+                let point = TAIL_IDS + TAIL_RANGE * z;
+                let mut end = claim;
+                row.set(&lv.entries[4], gpow(trace.len(plain.table) as u64).0);
+                let tail = plain.walk(tr, grind, trace, sponge, next, &mut end, l.mu, false, point, id);
+                row.set_ext(&lv.claim_end, end);
+                row.set(&lv.entries[5], gpow(trace.len(sink.at.table) as u64).0);
+                sink.walk(trace, point, &tail, gpow(SINK_RET + z).0);
             }
             counters(&mut row, &lv.after_tail, sponge);
 
@@ -525,6 +545,7 @@ impl Whir {
         let b = &self.bits;
         let k = usize::from(level0);
         let per_word = WORD / l.depth;
+        let native = verifier::Subspace::new(l.mu);
         let mut left = l.count;
         let (mut acc, mut weight) = (E::ZERO, E::ONE);
         for (index, sample) in samples.iter().enumerate() {
@@ -587,6 +608,7 @@ impl Whir {
                     constants,
                     (acc, weight),
                     final_poly,
+                    &native,
                 );
             }
             row.set_ext(&b.acc_out, acc);
@@ -615,6 +637,7 @@ impl Whir {
         constants: &Constants,
         sum: (E, E),
         final_poly: Option<&[E]>,
+        native: &verifier::Subspace,
     ) -> (E, E) {
         let q = &self.queries[usize::from(level0)];
         let depth = l.depth;
@@ -685,11 +708,7 @@ impl Whir {
         // The point's subspace values.
         row.set(&q.entries[2], gpow(trace.len(self.subspace.table) as u64).0);
         let what = self.subspace.walk(trace, K(x), l.mu, id);
-        assert_eq!(
-            what[..=l.mu],
-            verifier::Subspace::new(l.mu).at(K(x)),
-            "the native subspace values"
-        );
+        assert_eq!(what[..=l.mu], native.at(K(x)), "the native subspace values");
 
         // The fold, the high part's correction, and the level's sum.
         let (value, sum) = q.fill(&mut row, &path.leaf, K(x), &what, l.mu, constants, sum);
@@ -955,8 +974,9 @@ impl Levels {
         let high: [Ext; FOLDS[1]] = std::array::from_fn(|j| Ext::committed(&mut t, &format!("high {j}")));
         let [ood, lambda, batched, weight_end] =
             ["ood", "lambda", "batched", "weight end"].map(|name| Ext::committed(&mut t, name));
-        let entries: [Expr; 5] = t.committed_array("entry");
-        let counts: [Expr; 3] = t.committed_array("count");
+        let entries: [Expr; 6] = t.committed_array("entry");
+        let counts: [Expr; 2] = t.committed_array("count");
+        let claim_end = Ext::committed(&mut t, "claim end");
         let pair =
             |t: &mut TableBuilder, name: &str| [t.committed(format!("sid {name}")), t.committed(format!("cid {name}"))];
         let after_folds = pair(&mut t, "folds");
@@ -984,8 +1004,12 @@ impl Levels {
             t.constrain(&(&cont * &(&after_poly[i] + &after_folds[i])));
             t.constrain(&(&last * &(&after_middle[i] + &after_poly[i])));
         }
-        for free in [&entries[1], &counts[0], &entries[4], &counts[2]] {
-            t.constrain(&(&cont * free));
+        for free in [&entries[1], &counts[0], &entries[4], &entries[5]]
+            .into_iter()
+            .cloned()
+            .chain(claim_end.coords())
+        {
+            t.constrain(&(&cont * &free));
         }
         for free in [&entries[2], &counts[1]] {
             t.constrain(&(&last * free));
@@ -1190,24 +1214,49 @@ impl Levels {
             .concat(),
             Some(&cont),
         );
+        // The last sumcheck, of as many rounds as variables are left, from the folded claim; its point goes to the
+        // point channel, and a sink takes it off until the last check reads it.
+        let tail_point = t.structure("tail point", row_ids(TAIL_IDS, TAIL_RANGE));
         t.flush(
             Direction::Push,
-            "whir level: tail".into(),
-            Skip::call(
+            "whir level: last sumcheck".into(),
+            Plain::call(
                 bus,
                 &entries[4],
+                &claim_folded,
                 after_queries[0].clone(),
                 after_queries[1].clone(),
-                counts[2].clone(),
+                tail_point.clone(),
+                mu.clone(),
+                Expr::zero(),
                 &id,
-                3,
             ),
             Some(&last),
         );
         t.flush(
             Direction::Pull,
-            "whir level: tail return".into(),
-            Skip::returned(bus, &id, 3, &after_tail[0], &after_tail[1]),
+            "whir level: last sumcheck return".into(),
+            Plain::returned(bus, &id, &claim_end, &after_tail[0], &after_tail[1]),
+            Some(&last),
+        );
+        let sink_ret = &id * gpow(SINK_RET);
+        t.flush(
+            Direction::Push,
+            "whir level: last point".into(),
+            vec![
+                c(bus.zs_wire),
+                entries[5].clone(),
+                tail_point,
+                mu.clone(),
+                sink_ret.clone(),
+                Expr::one(),
+            ],
+            Some(&last),
+        );
+        t.flush(
+            Direction::Pull,
+            "whir level: last point return".into(),
+            vec![c(bus.zs_ret), sink_ret],
             Some(&last),
         );
         t.flush(
@@ -1273,6 +1322,7 @@ impl Levels {
             weight_end,
             products,
             claim_next,
+            claim_end,
         }
     }
 }
@@ -1958,6 +2008,7 @@ impl Subspace {
             ret,
             act,
             top,
+            constants: roots.into_iter().zip(inverses).collect(),
         }
     }
 
@@ -1968,11 +2019,10 @@ impl Subspace {
             0,
             "a group starts at a multiple of its rows"
         );
-        let roots = verifier::subspace_roots(GROUP - 1);
         let mut basis = x;
         let mut values = Vec::with_capacity(GROUP);
-        for (i, &root) in roots.iter().enumerate() {
-            let what = basis * root.inv();
+        for (i, &(root, inverse)) in self.constants.iter().enumerate() {
+            let what = basis * inverse;
             let next = basis.square() + root * basis;
             let mut row = trace.row(self.table);
             row.set(&self.basis, basis.0);

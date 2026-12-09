@@ -14,6 +14,7 @@
 
 mod ext;
 mod gkr;
+mod rounds;
 mod skip;
 mod transcript;
 mod whir;
@@ -28,6 +29,7 @@ use verifier::{E, K};
 
 use self::ext::{Ext, Row, assert_eq};
 use self::gkr::{Layers, Rounds};
+use self::rounds::Plain;
 use self::skip::{Script, Skip};
 use self::transcript::{Grind, Sponge, Tr};
 use self::whir::Whir;
@@ -78,6 +80,9 @@ pub struct Bus {
     /// The events no table checks yet.
     sk_wire: K,
     sk_ret: K,
+    /// The rounds of a sumcheck with no `eq` factor.
+    pr_wire: K,
+    pr_ret: K,
     /// WHIR: the levels, the bit rows and their bits, the queries, the paths and the leaves.
     lv_wire: K,
     lv_ret: K,
@@ -253,7 +258,7 @@ fn statement_seed() -> [u64; 4] {
 pub struct Node {
     /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round, sink and skip
     /// tables, then of WHIR's levels, bits, queries of 32 words, paths, leaves, folds, subspace values and queries
-    /// of 64 words.
+    /// of 64 words, then of the plain sumcheck rounds.
     pub kind: CircuitKind,
     /// The rate a child's proof must announce.
     pub log_inv_rate: usize,
@@ -267,6 +272,7 @@ pub struct Node {
     sink: Sink,
     skip: Skip,
     whir: Whir,
+    plain: Plain,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -318,6 +324,8 @@ impl Node {
             zs_ret: fresh(),
             sk_wire: fresh(),
             sk_ret: fresh(),
+            pr_wire: fresh(),
+            pr_ret: fresh(),
             lv_wire: fresh(),
             lv_ret: fresh(),
             fd_wire: fresh(),
@@ -363,6 +371,7 @@ impl Node {
             &mut requests,
             [8, 9, 10, 11, 12, 13, 14, 15].map(rows),
         );
+        let plain = Plain::build(&mut tables, &bus, rows(16));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -370,7 +379,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 16,
+            params: 17,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -391,6 +400,7 @@ impl Node {
             sink,
             skip,
             whir,
+            plain,
         }
     }
 
@@ -424,6 +434,7 @@ impl Node {
             self.whir.folds.table,
             self.whir.subspace.table,
             self.whir.queries[1].table,
+            self.plain.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -554,6 +565,8 @@ impl Node {
         row.set_ext(&c.target, read.whir_target);
         self.whir.walk(
             &self.skip,
+            &self.plain,
+            &self.sink,
             tr,
             grind,
             trace,

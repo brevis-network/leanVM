@@ -46,8 +46,6 @@ pub struct LevelScript {
     pub count: usize,
     /// The words of a leaf.
     pub leaf_words: usize,
-    /// After the queries, on the last level: the final sumcheck.
-    pub tail: Vec<Event>,
 }
 
 /// The events of a circuit's proof after its bus's GKR, in order.
@@ -152,7 +150,6 @@ impl Script {
             l.leaf_words = if level == 0 { 1 << fold } else { 2 << fold };
             if level == last {
                 scalars(&mut l.poly, (1 << mu) + fold);
-                sumcheck(&mut l.tail, mu, 2);
             } else {
                 // The level's row reads the folded polynomial's high part, the out-of-domain value and `lambda`
                 // itself: the out-of-domain point alone passes through here.
