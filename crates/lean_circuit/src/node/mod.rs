@@ -91,6 +91,7 @@ pub struct Bus {
     qr_ret: K,
     mk_wire: K,
     mk_ret: K,
+    qg_wire: K,
     lf_wire: K,
     lf_ret: K,
     /// A child's IV and public input, from the statement.
@@ -241,7 +242,7 @@ fn statement_seed() -> [u64; 4] {
 #[derive(Clone, Debug)]
 pub struct Node {
     /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round, sink and skip
-    /// tables, then of WHIR's levels, bits, queries, paths, leaves and folds.
+    /// tables, then of WHIR's levels, bits, queries, paths, leaves, folds and subspace values.
     pub kind: CircuitKind,
     /// The rate a child's proof must announce.
     pub log_inv_rate: usize,
@@ -318,6 +319,7 @@ impl Node {
             qr_ret: fresh(),
             mk_wire: fresh(),
             mk_ret: fresh(),
+            qg_wire: fresh(),
             lf_wire: fresh(),
             lf_ret: fresh(),
             child: fresh(),
@@ -339,7 +341,7 @@ impl Node {
             &shared,
             &bus,
             &mut requests,
-            [8, 9, 10, 11, 12, 13].map(rows),
+            [8, 9, 10, 11, 12, 13, 14].map(rows),
         );
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
@@ -348,7 +350,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 14,
+            params: 15,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -400,6 +402,7 @@ impl Node {
             self.whir.paths.table,
             self.whir.leaves.table,
             self.whir.folds.table,
+            self.whir.subspace.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)

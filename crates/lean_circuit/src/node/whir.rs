@@ -9,6 +9,10 @@
 //! path starts from.
 //! A query's path ends in a digest the query row compares with the level's root.
 //!
+//! A path row also adds up its query's position from the bits, the point `x` the query is at, and the subspace
+//! rows turn `x` into the values the folds and the weights read: 32 rows a query, so that a row's index tells which
+//! value it holds and the constants of the recurrence are structure columns.
+//!
 //! What a query's leaf folds to is not checked yet, so the claim a level hands the next is a free value, as is the
 //! claim the first level starts from.
 //! Nor are a level's query count, word count and domain checked: they are free values of the level row until the
@@ -43,6 +47,12 @@ const BLOCKS: [u64; 2] = [2, 4];
 const FOLDS: [usize; 2] = [verifier::SUBSEQUENT_FOLDING_FACTOR, verifier::INITIAL_FOLDING_FACTOR];
 /// Scalars a fold reads.
 const FOLD_SCALARS: usize = 4;
+/// The log of the rows a query takes in the subspace table: a row a subspace value, more than a domain has bits.
+const GROUP_LOG: usize = 5;
+/// The rows a query takes in the subspace table.
+const GROUP: usize = 1 << GROUP_LOG;
+
+const _: () = assert!(verifier::MAX_STACKED_LOG < GROUP);
 
 /// The folds' table: a row a fold.
 #[derive(Clone, Debug)]
@@ -92,6 +102,7 @@ pub struct Levels {
     queries: Expr,
     per_word: Expr,
     depth: Expr,
+    mu: Expr,
     after_queries: [Expr; 2],
     after_tail: [Expr; 2],
     claim_next: Ext,
@@ -107,6 +118,7 @@ pub struct Bits {
     left: Expr,
     per_word: Expr,
     depth: Expr,
+    mu: Expr,
     root: [Expr; DIGEST],
     level0: Expr,
     first: Expr,
@@ -131,14 +143,16 @@ pub struct Queries {
     pub table: usize,
     key: Expr,
     depth: Expr,
+    mu: Expr,
     root: [Expr; DIGEST],
     level0: Expr,
     cnt: Expr,
     ret: Expr,
     act: Expr,
-    entries: [Expr; 2],
+    entries: [Expr; 3],
     leaf: Expr,
     top: Expr,
+    x: Expr,
     lanes: [Expr; READ],
     blocks: Expr,
     key_next: Expr,
@@ -157,11 +171,27 @@ pub struct Paths {
     cnt: Expr,
     ret: Expr,
     act: Expr,
+    x: Expr,
+    power: Expr,
+    x_next: Expr,
     node: [Expr; READ],
     sibling: [Expr; DIGEST],
     bit: Expr,
     cont: Expr,
     last: Expr,
+}
+
+/// The subspace table: a row a subspace value of a query's point, 32 rows a query.
+#[derive(Clone, Debug)]
+pub struct Subspace {
+    /// Its index among the circuit's tables.
+    pub table: usize,
+    basis: Expr,
+    what: Expr,
+    basis_next: Expr,
+    cnt: Expr,
+    ret: Expr,
+    act: Expr,
 }
 
 /// The leaves' table: a row a Keccak-256 block of a leaf.
@@ -197,6 +227,8 @@ pub struct Whir {
     pub queries: Queries,
     /// The Merkle paths.
     pub paths: Paths,
+    /// The subspace values of the queries' points.
+    pub subspace: Subspace,
     /// The leaves' hashes.
     pub leaves: Leaves,
 }
@@ -206,15 +238,15 @@ fn c(channel: K) -> Expr {
 }
 
 impl Whir {
-    /// The six tables, their rows `rows` in the order levels, bits, queries, paths, leaves, folds.
+    /// The seven tables, their rows `rows` in the order levels, bits, queries, paths, leaves, folds, subspace.
     pub fn build(
         tables: &mut Vec<TableKind>,
         shared: &SharedChannels,
         bus: &Bus,
         requests: &mut Requests,
-        rows: [Count; 6],
+        rows: [Count; 7],
     ) -> Self {
-        let [levels, bits, queries, paths, leaves, folds] = rows;
+        let [levels, bits, queries, paths, leaves, folds, subspace] = rows;
         Self {
             levels: Levels::build(tables, bus, levels),
             bits: Bits::build(tables, bus, bits),
@@ -222,6 +254,7 @@ impl Whir {
             paths: Paths::build(tables, shared, bus, requests, paths),
             leaves: Leaves::build(tables, shared, bus, requests, leaves),
             folds: Folds::build(tables, bus, folds),
+            subspace: Subspace::build(tables, bus, subspace),
         }
     }
 
@@ -313,6 +346,7 @@ impl Whir {
             row.set(&lv.queries, gpow(l.count as u64).0);
             row.set(&lv.per_word, gpow(per_word as u64).0);
             row.set(&lv.depth, gpow(l.depth as u64).0);
+            row.set(&lv.mu, gpow(l.mu as u64).0);
             row.set(&lv.entries[3], gpow(trace.len(self.bits.table) as u64).0);
             assert_eq!(paths.len(), l.count, "a path a query");
             self.walk_queries(tr, grind, trace, sponge, next, l, paths, root, level0, id);
@@ -380,6 +414,7 @@ impl Whir {
             row.set(&b.left, gpow(left as u64).0);
             row.set(&b.per_word, gpow(per_word as u64).0);
             row.set(&b.depth, gpow(l.depth as u64).0);
+            row.set(&b.mu, gpow(l.mu as u64).0);
             for (column, &lane) in b.root.iter().zip(&root) {
                 row.set(column, lane);
             }
@@ -414,7 +449,7 @@ impl Whir {
                 let path = &paths[first + chunk];
                 assert_eq!(path.leaf_index, position, "a query the native verifier opened");
                 let key = BIT_RANGE * z + (chunk * l.depth) as u64;
-                self.walk_query(trace, path, key, l.depth, root, level0, taken - chunk, id);
+                self.walk_query(trace, path, key, l, root, level0, taken - chunk, id);
             }
             trace.push(b.table, row);
             left -= taken;
@@ -422,25 +457,28 @@ impl Whir {
         assert_eq!(left, 0, "every query cut");
     }
 
-    /// One query: its row, its leaf's blocks and its path's levels. `key` is the exponent of the identifier of its
-    /// position's first bit, and `left` the queries its bit row still gives, this one among them.
+    /// One query: its row, its leaf's blocks, its path's levels and its point's subspace values. `key` is the exponent
+    /// of the identifier of its position's first bit, and `left` the queries its bit row still gives, this one among
+    /// them.
     #[allow(clippy::too_many_arguments)]
     fn walk_query(
         &self,
         trace: &mut Trace,
         path: &MerklePath,
         key: u64,
-        depth: usize,
+        l: &LevelScript,
         root: [u64; DIGEST],
         level0: bool,
         left: usize,
         ret: u64,
     ) {
         let q = &self.queries;
+        let depth = l.depth;
         let id = gpow(trace.len(q.table) as u64).0;
         let mut row = trace.row(q.table);
         row.set(&q.key, gpow(key).0);
         row.set(&q.depth, gpow(depth as u64).0);
+        row.set(&q.mu, gpow(l.mu as u64).0);
         for (column, &lane) in q.root.iter().zip(&root) {
             row.set(column, lane);
         }
@@ -458,11 +496,12 @@ impl Whir {
         let (leaf_req, mut node) = self.leaves.walk(trace, &path.leaf, level0, id);
         row.set(&q.leaf, leaf_req);
 
-        // The path: a level a row, the node hashed beside its sibling.
+        // The path: a level a row, the node hashed beside its sibling, the position added up bit by bit.
         row.set(&q.entries[1], gpow(trace.len(self.paths.table) as u64).0);
         assert_eq!(path.siblings.len(), depth, "a sibling a level");
         let p = &self.paths;
         let mut child = leaf_req;
+        let mut x = 0u64;
         for (level, sibling) in path.siblings.iter().enumerate() {
             let req = gpow(p.requests + trace.len(p.table) as u64).0;
             let mut step = trace.row(p.table);
@@ -482,6 +521,10 @@ impl Whir {
             }
             let bit = path.leaf_index >> level & 1;
             step.set(&p.bit, bit);
+            step.set(&p.x, x);
+            step.set(&p.power, 1 << level);
+            x |= bit << level;
+            step.set(&p.x_next, x);
             let own: [u64; DIGEST] = std::array::from_fn(|i| node[i]);
             let (left, right) = if bit == 0 { (own, sibling) } else { (sibling, own) };
             let message: Vec<u64> = left.into_iter().chain(right).collect();
@@ -490,10 +533,21 @@ impl Whir {
             child = req;
         }
         assert_eq!(node[..DIGEST], root, "a path to its level's root");
+        assert_eq!(x, path.leaf_index, "the position, bit by bit");
         row.set(&q.top, child);
+        row.set(&q.x, x);
         for (column, &lane) in q.lanes.iter().zip(&node[..READ]) {
             row.set(column, lane);
         }
+
+        // The point's subspace values.
+        row.set(&q.entries[2], gpow(trace.len(self.subspace.table) as u64).0);
+        let what = self.subspace.walk(trace, K(x), l.mu, id);
+        assert_eq!(
+            what[..=l.mu],
+            verifier::Subspace::new(l.mu).at(K(x)),
+            "the native subspace values"
+        );
         trace.push(q.table, row);
     }
 }
@@ -701,6 +755,7 @@ impl Levels {
     #[allow(clippy::too_many_lines)]
     fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
         let mut t = TableBuilder::new("node whir levels", rows);
+        let mu = t.committed("mu");
         let [sid, cid, left, ret, act, queries, per_word, depth, folds] = [
             "sid", "cid", "left", "ret", "act", "queries", "per word", "depth", "folds",
         ]
@@ -853,6 +908,7 @@ impl Levels {
                     queries.clone(),
                     per_word.clone(),
                     depth.clone(),
+                    mu.clone(),
                 ],
                 root.to_vec(),
                 vec![first.clone(), Expr::one(), id.clone(), Expr::one()],
@@ -935,6 +991,7 @@ impl Levels {
             queries,
             per_word,
             depth,
+            mu,
             after_queries,
             after_tail,
             claim_next,
@@ -945,6 +1002,7 @@ impl Levels {
 impl Bits {
     fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
         let mut t = TableBuilder::new("node whir bits", rows);
+        let mu = t.committed("mu");
         let [
             sid,
             cid,
@@ -987,7 +1045,16 @@ impl Bits {
         let base = t.structure("bit base", row_ids(0, BIT_RANGE));
         let state = |id: Expr, sid: Expr, cid: Expr, left: Expr, first: Expr| {
             [
-                vec![c(bus.bt_wire), id, sid, cid, left, per_word.clone(), depth.clone()],
+                vec![
+                    c(bus.bt_wire),
+                    id,
+                    sid,
+                    cid,
+                    left,
+                    per_word.clone(),
+                    depth.clone(),
+                    mu.clone(),
+                ],
                 root.to_vec(),
                 vec![level0.clone(), first, ret.clone(), act.clone()],
             ]
@@ -1018,7 +1085,7 @@ impl Bits {
         t.push(
             "whir bits: queries",
             [
-                vec![c(bus.qr_wire), entry.clone(), base.clone(), depth.clone()],
+                vec![c(bus.qr_wire), entry.clone(), base.clone(), depth.clone(), mu.clone()],
                 root.to_vec(),
                 vec![level0.clone(), taken.clone(), id.clone(), Expr::one()],
             ]
@@ -1052,6 +1119,7 @@ impl Bits {
             left,
             per_word,
             depth,
+            mu,
             root,
             level0,
             first,
@@ -1074,12 +1142,12 @@ impl Bits {
 impl Queries {
     fn build(tables: &mut Vec<TableKind>, shared: &SharedChannels, bus: &Bus, rows: Count) -> Self {
         let mut t = TableBuilder::new("node whir queries", rows);
-        let [key, depth, level0, cnt, ret, act, leaf, top, blocks, key_next] = [
-            "key", "depth", "level 0", "cnt", "ret", "act", "leaf", "top", "blocks", "key'",
+        let [key, depth, mu, level0, cnt, ret, act, leaf, top, x, blocks, key_next] = [
+            "key", "depth", "mu", "level 0", "cnt", "ret", "act", "leaf", "top", "x", "blocks", "key'",
         ]
         .map(|name| t.committed(name));
         let root: [Expr; DIGEST] = t.committed_array("root");
-        let entries: [Expr; 2] = t.committed_array("entry");
+        let entries: [Expr; 3] = t.committed_array("entry");
         let lanes: [Expr; READ] = t.committed_array("top lane");
         let [cont, last] = ["cont", "last"].map(|name| t.boolean(name));
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
@@ -1097,7 +1165,7 @@ impl Queries {
         let next_id = t.structure("next id", next_ids());
         let state = |id: Expr, key: Expr, cnt: Expr| {
             [
-                vec![c(bus.qr_wire), id, key, depth.clone()],
+                vec![c(bus.qr_wire), id, key, depth.clone(), mu.clone()],
                 root.to_vec(),
                 vec![level0.clone(), cnt, ret.clone(), act.clone()],
             ]
@@ -1117,6 +1185,7 @@ impl Queries {
             ],
         );
         t.pull("whir query: leaf return", vec![c(bus.lf_ret), id.clone(), leaf.clone()]);
+        // The path, from the leaf's digest; it adds the position up from zero, bit 0 first.
         t.push(
             "whir query: path",
             vec![
@@ -1127,11 +1196,28 @@ impl Queries {
                 depth.clone(),
                 id.clone(),
                 Expr::one(),
+                Expr::zero(),
+                Expr::one(),
             ],
         );
-        t.pull("whir query: path return", vec![c(bus.mk_ret), id, top.clone()]);
+        t.pull(
+            "whir query: path return",
+            vec![c(bus.mk_ret), id.clone(), top.clone(), x.clone()],
+        );
         keccak_output_part(&mut t, &shared.keccak, "whir query: top", &top, 0, &lanes[..2], None);
         keccak_output_part(&mut t, &shared.keccak, "whir query: top", &top, 1, &lanes[2..], None);
+        // The subspace values of the query's point.
+        t.push(
+            "whir query: subspace",
+            vec![
+                c(bus.qg_wire),
+                entries[2].clone(),
+                x.clone(),
+                mu.clone(),
+                id,
+                Expr::one(),
+            ],
+        );
         t.flush(
             Direction::Push,
             "whir query: next state".into(),
@@ -1150,6 +1236,7 @@ impl Queries {
             table,
             key,
             depth,
+            mu,
             root,
             level0,
             cnt,
@@ -1158,6 +1245,7 @@ impl Queries {
             entries,
             leaf,
             top,
+            x,
             lanes,
             blocks,
             key_next,
@@ -1177,11 +1265,14 @@ impl Paths {
     ) -> Self {
         let base = requests.take();
         let mut t = TableBuilder::new("node whir paths", rows);
-        let [child, key, cnt, ret, act] = ["child", "key", "cnt", "ret", "act"].map(|name| t.committed(name));
+        let [child, key, cnt, ret, act, x, power, x_next] =
+            ["child", "key", "cnt", "ret", "act", "x", "power", "x'"].map(|name| t.committed(name));
         let node: [Expr; READ] = t.committed_array("node");
         let sibling: [Expr; DIGEST] = t.committed_array("sibling");
         let [bit, cont, last] = ["bit", "cont", "last"].map(|name| t.boolean(name));
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
+        // The position, as an element of `K`: bit `l` weighs `x^l`, the word `1 << l`.
+        t.constrain(&(&(&x + &(&bit * &power)) + &x_next));
 
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
@@ -1196,6 +1287,8 @@ impl Paths {
                 cnt.clone(),
                 ret.clone(),
                 act.clone(),
+                x.clone(),
+                power.clone(),
             ],
         );
         // The node is the digest of the call below: the leaf's last block, or the level below's pair.
@@ -1227,13 +1320,15 @@ impl Paths {
                 &cnt * g_inv(),
                 ret.clone(),
                 act.clone(),
+                x_next.clone(),
+                &power * K(2),
             ],
             Some(&cont),
         );
         t.flush(
             Direction::Push,
             "whir path: return".into(),
-            vec![c(bus.mk_ret), ret.clone(), req],
+            vec![c(bus.mk_ret), ret.clone(), req, x_next.clone()],
             Some(&last),
         );
         let table = tables.len();
@@ -1246,12 +1341,100 @@ impl Paths {
             cnt,
             ret,
             act,
+            x,
+            power,
+            x_next,
             node,
             sibling,
             bit,
             cont,
             last,
         }
+    }
+}
+
+impl Subspace {
+    fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
+        // A row's place in its query's group is its index's low bits: the table is at least a group tall.
+        let mut t = TableBuilder::with_height("node whir subspace", rows, GROUP_LOG);
+        let [basis, what, basis_next, cnt, ret, act] =
+            ["basis", "what", "basis'", "cnt", "ret", "act"].map(|name| t.committed(name));
+        // The subspace's roots and their inverses, by the row's place: the native `Subspace::at`.
+        let roots = verifier::subspace_roots(GROUP - 1);
+        let inverses: Vec<K> = roots.iter().map(|root| root.inv()).collect();
+        let root = t.structure("root", verifier::circuit::Structure::by_low_bits(&roots));
+        let inverse = t.structure("inverse", verifier::circuit::Structure::by_low_bits(&inverses));
+        t.constrain(&(&(&basis * &inverse) + &what));
+        t.constrain(&(&(&(&basis * &basis) + &(&root * &basis)) + &basis_next));
+
+        let id = t.structure("id", row_ids(0, 1));
+        let next_id = t.structure("next id", next_ids());
+        // Every row but a group's last hands the recurrence on.
+        let not_end = t.structure(
+            "not end",
+            verifier::circuit::Recipe::constant(K(1)) + verifier::circuit::Recipe::pattern(GROUP as u64 - 1, GROUP_LOG),
+        );
+        t.pull(
+            "whir subspace: state",
+            vec![c(bus.qg_wire), id, basis.clone(), cnt.clone(), ret.clone(), act.clone()],
+        );
+        t.flush(
+            Direction::Push,
+            "whir subspace: next state".into(),
+            vec![
+                c(bus.qg_wire),
+                next_id,
+                basis_next.clone(),
+                &cnt * g_inv(),
+                ret.clone(),
+                act.clone(),
+            ],
+            Some(&not_end),
+        );
+        let table = tables.len();
+        tables.push(t.build());
+        Self {
+            table,
+            basis,
+            what,
+            basis_next,
+            cnt,
+            ret,
+            act,
+        }
+    }
+
+    /// The group of the query `ret` at the point `x`: its subspace values, a row each.
+    fn walk(&self, trace: &mut Trace, x: K, mu: usize, ret: u64) -> Vec<K> {
+        assert_eq!(
+            trace.len(self.table) % GROUP,
+            0,
+            "a group starts at a multiple of its rows"
+        );
+        let roots = verifier::subspace_roots(GROUP - 1);
+        let mut basis = x;
+        let mut values = Vec::with_capacity(GROUP);
+        for (i, &root) in roots.iter().enumerate() {
+            let what = basis * root.inv();
+            let next = basis.square() + root * basis;
+            let mut row = trace.row(self.table);
+            row.set(&self.basis, basis.0);
+            row.set(&self.what, what.0);
+            row.set(&self.basis_next, next.0);
+            // The counter is `g^(mu - i)`: one on the row of the value past the last coordinate, `what[mu]`.
+            let exponent = if i <= mu {
+                (mu - i) as u64
+            } else {
+                u64::MAX - (i - mu) as u64
+            };
+            row.set(&self.cnt, gpow(exponent).0);
+            row.set(&self.ret, ret);
+            row.set(&self.act, 1);
+            trace.push(self.table, row);
+            values.push(what);
+            basis = next;
+        }
+        values
     }
 }
 
