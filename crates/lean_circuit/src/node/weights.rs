@@ -51,7 +51,7 @@ const _: () = {
 };
 
 /// The shifts the bit kernels' inner products are needed at: each lane's rotation, and one more.
-pub(super) fn shifts() -> Vec<u32> {
+fn shifts() -> Vec<u32> {
     let mut all: Vec<u32> = KECCAK_RHO.iter().flat_map(|&rho| [rho % 64, (rho + 1) % 64]).collect();
     all.sort_unstable();
     all.dedup();
@@ -106,6 +106,8 @@ pub struct KeccakWeights {
     pairs: Vec<Ext>,
     /// The carry states of the shifts' prefixes of two bits and more, a level after another.
     tree: Vec<[Ext; 2]>,
+    lane_entries: Vec<Ext>,
+    columns: Vec<Ext>,
     by_lane: Vec<Ext>,
     at_later: Ext,
     /// The cells of the kernel of the bit point before.
@@ -221,6 +223,17 @@ impl KeccakWeights {
 
         // The lanes' kernel, and the weights the row leaves the next: `el + beta (el along 4 + beta el along 3)`.
         let (el, kernel_cells) = kernel(&mut t, "lane kernel", &act, &lane_point);
+        // A lane's entry of the kernel is a sum of the kernel's cells: a cell of its own keeps what multiplies it to
+        // a term. So do the entries' sums along a column of the state, which theta reads.
+        let el: Vec<Ext> = (0..LANES)
+            .map(|lane| define(&mut t, &format!("lane entry {lane}"), &el[lane]))
+            .collect();
+        let columns: Vec<Ext> = (0..5)
+            .map(|x| {
+                let sum = (0..5).fold(Ext::zero(), |sum, y| sum.plus(&el[x + 5 * y]));
+                define(&mut t, &format!("column {x}"), &sum)
+            })
+            .collect();
         let beta_squared = define(&mut t, "beta^2", &beta.times(&beta));
         let lanes: Vec<Ext> = (0..LANES)
             .map(|lane| {
@@ -231,7 +244,6 @@ impl KeccakWeights {
                 define(&mut t, &format!("lane {lane}"), &weight)
             })
             .collect();
-        let column = |x: usize| (0..5).fold(Ext::zero(), |sum, y| sum.plus(&el[x % 5 + 5 * y]));
 
         // The bit kernels' inner products a shift apart, by the carry: `table(b)[z][y]` weighs bit `b` of the new
         // point at `z` and of the old at `y`.
@@ -294,8 +306,8 @@ impl KeccakWeights {
         let by_lane: Vec<Ext> = (0..LANES)
             .map(|lane| {
                 let x = lane % 5;
-                let own = el[lane].plus(&column(x + 4)).times(&product(KECCAK_RHO[lane]));
-                let next = column(x + 1).times(&product(KECCAK_RHO[lane] + 1));
+                let own = el[lane].plus(&columns[(x + 4) % 5]).times(&product(KECCAK_RHO[lane]));
+                let next = columns[(x + 1) % 5].times(&product(KECCAK_RHO[lane] + 1));
                 define(&mut t, &format!("by lane {lane}"), &own.plus(&next))
             })
             .collect();
@@ -472,6 +484,8 @@ impl KeccakWeights {
             lanes,
             pairs,
             tree,
+            lane_entries: el,
+            columns,
             by_lane,
             at_later,
             prev_kernel,
@@ -579,7 +593,11 @@ impl KeccakWeights {
             })
             .collect();
         set(row, &self.lanes, &lanes);
-        let column = |x: usize| (0..5).fold(E::ZERO, |sum, y| sum + el[x % 5 + 5 * y]);
+        let columns: Vec<E> = (0..5)
+            .map(|x| (0..5).fold(E::ZERO, |sum, y| sum + el[x + 5 * y]))
+            .collect();
+        set(row, &self.lane_entries, &el[..LANES]);
+        set(row, &self.columns, &columns);
 
         let pairs: Vec<E> = (0..BIT_BITS).map(|b| bit_point[b] * prev_point[b]).collect();
         set(row, &self.pairs, &pairs);
@@ -634,7 +652,8 @@ impl KeccakWeights {
         let by_lane: Vec<E> = (0..LANES)
             .map(|lane| {
                 let x = lane % 5;
-                (el[lane] + column(x + 4)) * product(KECCAK_RHO[lane]) + column(x + 1) * product(KECCAK_RHO[lane] + 1)
+                (el[lane] + columns[(x + 4) % 5]) * product(KECCAK_RHO[lane])
+                    + columns[(x + 1) % 5] * product(KECCAK_RHO[lane] + 1)
             })
             .collect();
         set(row, &self.by_lane, &by_lane);

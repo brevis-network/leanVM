@@ -9,8 +9,8 @@
 //! The inputs' opening, of the last claim, runs a sumcheck over the instances of a pack first, reads the 64 slices of
 //! the committed word, and checks them under the claim's weights, with none of the 1600 expanded: the form the
 //! layers' weights take (`weights`), the lanes' weights and the slices in the place of the two kernels.
-//! The slices are no kernel, so their products with the last layer's bit kernel a shift apart are sums of 64 terms,
-//! a constraint each.
+//! The slices are no kernel, but the bit kernel's generating polynomial is a product of six binomials: the slices'
+//! products with it, every shift apart at once, are a convolution of six steps.
 //!
 //! The row holds the first claim's lane weights and segment, for the outputs' opening.
 //! So it also derives the claim's value: the scalar the claim adds, and under its segment the evaluations of the
@@ -24,7 +24,7 @@ use super::ext::{Ext, Row, assert_eq, define};
 use super::keccak::{BitWeights, KeccakEnd, mu_tuples};
 use super::rounds::Plain;
 use super::transcript::{Grind, Sponge, Tr};
-use super::weights::{LANES_SIDE, kernel, kernel_values, shifts};
+use super::weights::{LANES_SIDE, kernel, kernel_values};
 use super::{Bus, Trace, row_ids};
 
 /// Lanes of a state.
@@ -91,8 +91,8 @@ pub struct KeccakOpenings {
     by_slot: Vec<Ext>,
     lanes: Vec<Ext>,
     point: Vec<Ext>,
-    kernel_point: Vec<Ext>,
-    shifted: Vec<Ext>,
+    columns: Vec<Ext>,
+    convolution: Vec<Ext>,
     by_lane: Vec<Ext>,
     dot: Ext,
     outputs: Vec<Ext>,
@@ -149,24 +149,37 @@ impl KeccakOpenings {
                 define(&mut t, &format!("by slot {lane}"), &weight)
             })
             .collect();
-        let column = |x: usize| (0..5).fold(Ext::zero(), |sum, y| sum.plus(&by_slot[x % 5 + 5 * y]));
-        let (bits, kernel_point) = kernel(&mut t, "point kernel", &act, &point);
-        let all = shifts();
-        let shifted: Vec<Ext> = all
-            .iter()
-            .map(|&shift| {
-                let sum = (0..K_BITS).fold(Ext::zero(), |sum, z| {
-                    sum.plus(&slices[z].times(&bits[(z + shift as usize) % K_BITS]))
-                });
-                define(&mut t, &format!("shifted {shift}"), &sum)
+        // The lanes' weights summed along a column of the state, a cell each: theta reads two columns' sums.
+        let columns: Vec<Ext> = (0..5)
+            .map(|x| {
+                let sum = (0..5).fold(Ext::zero(), |sum, y| sum.plus(&by_slot[x + 5 * y]));
+                define(&mut t, &format!("column {x}"), &sum)
             })
             .collect();
-        let product = |shift: u32| &shifted[all.binary_search(&(shift % 64)).expect("a shift a lane asks for")];
+        // The slices' products with the bit kernel a shift apart, every shift at once.
+        // The kernel's generating polynomial is a product of a binomial a coordinate,
+        // `prod_b ((1 + r_b) + r_b X^(2^b))`, so the 64 products are the coefficients of the slices' polynomial,
+        // read backwards, times the six binomials modulo `X^64 - 1`: a multiplication a coefficient a binomial.
+        let mut shifted: Vec<Ext> = (0..K_BITS).map(|j| slices[(K_BITS - j) % K_BITS].clone()).collect();
+        let mut convolution = Vec::with_capacity(BIT_BITS * K_BITS);
+        for (b, coordinate) in point.iter().enumerate() {
+            shifted = (0..K_BITS)
+                .map(|j| {
+                    let from = &shifted[(j + K_BITS - (1 << b)) % K_BITS];
+                    let value = shifted[j].plus(&coordinate.times(&shifted[j].plus(from)));
+                    define(&mut t, &format!("shifted {b}.{j}"), &value)
+                })
+                .collect();
+            convolution.extend(shifted.iter().cloned());
+        }
+        let product = |shift: u32| &shifted[shift as usize % K_BITS];
         let by_lane: Vec<Ext> = (0..LANES)
             .map(|lane| {
                 let x = lane % 5;
-                let own = by_slot[lane].plus(&column(x + 4)).times(product(KECCAK_RHO[lane]));
-                let next = column(x + 1).times(product(KECCAK_RHO[lane] + 1));
+                let own = by_slot[lane]
+                    .plus(&columns[(x + 4) % 5])
+                    .times(product(KECCAK_RHO[lane]));
+                let next = columns[(x + 1) % 5].times(product(KECCAK_RHO[lane] + 1));
                 define(&mut t, &format!("by lane {lane}"), &own.plus(&next))
             })
             .collect();
@@ -347,8 +360,8 @@ impl KeccakOpenings {
             by_slot,
             lanes,
             point,
-            kernel_point,
-            shifted,
+            columns,
+            convolution,
             by_lane,
             dot,
             outputs,
@@ -482,19 +495,23 @@ impl KeccakOpenings {
         let by_slot: Vec<E> = (0..LANES)
             .map(|lane| (E::ONE + sigma) * slots[lane] + sigma * slots[LANES + lane])
             .collect();
-        let column = |x: usize| (0..5).fold(E::ZERO, |sum, y| sum + by_slot[x % 5 + 5 * y]);
-        let (bits, kernel_point) = kernel_values(E::ONE, point);
-        let all = shifts();
-        let shifted: Vec<E> = all
-            .iter()
-            .map(|&shift| (0..K_BITS).fold(E::ZERO, |sum, z| sum + slices[z] * bits[(z + shift as usize) % K_BITS]))
+        let columns: Vec<E> = (0..5)
+            .map(|x| (0..5).fold(E::ZERO, |sum, y| sum + by_slot[x + 5 * y]))
             .collect();
-        let product = |shift: u32| shifted[all.binary_search(&(shift % 64)).expect("a shift a lane asks for")];
+        let mut shifted: Vec<E> = (0..K_BITS).map(|j| slices[(K_BITS - j) % K_BITS]).collect();
+        let mut convolution = Vec::with_capacity(BIT_BITS * K_BITS);
+        for (b, &coordinate) in point.iter().enumerate() {
+            shifted = (0..K_BITS)
+                .map(|j| shifted[j] + coordinate * (shifted[j] + shifted[(j + K_BITS - (1 << b)) % K_BITS]))
+                .collect();
+            convolution.extend(shifted.iter().copied());
+        }
+        let product = |shift: u32| shifted[shift as usize % K_BITS];
         let by_lane: Vec<E> = (0..LANES)
             .map(|lane| {
                 let x = lane % 5;
-                (by_slot[lane] + column(x + 4)) * product(KECCAK_RHO[lane])
-                    + column(x + 1) * product(KECCAK_RHO[lane] + 1)
+                (by_slot[lane] + columns[(x + 4) % 5]) * product(KECCAK_RHO[lane])
+                    + columns[(x + 1) % 5] * product(KECCAK_RHO[lane] + 1)
             })
             .collect();
         let dot = (0..LANES).fold(E::ZERO, |sum, lane| sum + lanes[KECCAK_PI[lane]] * by_lane[lane]);
@@ -515,8 +532,8 @@ impl KeccakOpenings {
         set(&mut row, &self.by_slot, &by_slot);
         set(&mut row, &self.lanes, lanes);
         set(&mut row, &self.point, point);
-        set(&mut row, &self.kernel_point, &kernel_point);
-        set(&mut row, &self.shifted, &shifted);
+        set(&mut row, &self.columns, &columns);
+        set(&mut row, &self.convolution, &convolution);
         set(&mut row, &self.by_lane, &by_lane);
         row.set_ext(&self.dot, dot);
 
