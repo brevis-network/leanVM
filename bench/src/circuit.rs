@@ -427,9 +427,10 @@ pub fn run_node(
     println!("                                the final polynomial, the last sumcheck, the weights WHIR's own");
     println!("                                claims leave and its last check");
     println!("  computed, not yet bound     : what the table sumcheck starts from and its last check, from the");
-    println!("                                child's constraints, its flushes' leaves, the tables' weights and");
-    println!("                                the bus's blocks' selectors, by programs, tables' rows, padding");
-    println!("                                rows' sums and a count of constraints that are free values still");
+    println!("                                child's constraints, its flushes' leaves, the tables' weights, the");
+    println!("                                bus's blocks' selectors and the child's structure columns at the");
+    println!("                                point, by programs, tables' rows, padding rows' sums and a count of");
+    println!("                                constraints that are free values still");
     println!("  not checked yet             : the child's shape and IV, the point the Keccak reduction starts at,");
     println!("                                the claim WHIR starts from and the stacked claims' weight in its");
     println!("                                last check");

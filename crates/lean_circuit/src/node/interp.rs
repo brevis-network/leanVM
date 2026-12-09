@@ -15,10 +15,19 @@
 //! The values are on the relay channel: the child's evaluations by their columns' indices, and beside them the bus's
 //! weights and `beta`, `xi`, and the constant one, which a term of one evaluation or none multiplies by.
 //!
+//! The flushes' table runs a third kind of unit: a child's structure columns at the point. A structure column is a
+//! sum of terms, each a constant times a function of the row's low bits times a power of `g` in the bits above.
+//! At the point a term is the constant times two values: `eq` of the point's low coordinates and a pattern of bits,
+//! which a unit builds from the pattern one bit shorter and puts on the relay channel for every term that has it;
+//! and the product, up to the table's height, of the factors of the power of `g`, which the rows of another table
+//! put there by height. A column's unit sums its terms, adds the evaluation the proof gave, and must end in zero.
+//!
 //! Not sound yet: the program, which is the child's kind's, is free values here. It is to be the table's structure
 //! columns, whose claims a parent defers.
 
-use verifier::circuit::{Circuit, Count, Direction, Expr, Monomial, TableBuilder, TableKind, gpow};
+use std::collections::BTreeMap;
+
+use verifier::circuit::{Circuit, Column, Count, Direction, Expr, Monomial, TableBuilder, TableKind, gpow};
 use verifier::layout::BUS_BITS;
 use verifier::{E, K};
 
@@ -45,6 +54,12 @@ pub enum Value {
     Evaluation(usize),
     /// The value of that place beside them.
     Special(usize),
+    /// That coordinate of the table sumcheck's point.
+    Coordinate(usize),
+    /// The value a row of the program put on the channel, by its number among them.
+    Published(usize),
+    /// A family's product of powers of `g`, by the family and by its number among the family's.
+    Product(usize, usize),
 }
 
 /// What a row multiplies first.
@@ -66,6 +81,10 @@ pub enum Ends {
     Table,
     /// A flush's leaf.
     Flush,
+    /// Nothing: the leaf goes on the relay channel, the value of that number among those the program puts there.
+    Publish(usize),
+    /// Nothing: the leaf is zero.
+    Zero,
 }
 
 /// A row of a child's program: the two values it multiplies; the constants the product is added under, to the sum
@@ -201,6 +220,180 @@ pub fn constraints(circuit: &Circuit) -> Vec<Step> {
     steps
 }
 
+/// The patterns a term's bits below its family may sum, at most.
+const PATTERNS: usize = 1 << 10;
+
+/// A pattern of some of a row's bits: the first bit, the one past the last, and the bits from the first on.
+type Pattern = (usize, usize, u64);
+
+/// The program of `circuit`'s structure columns at the table sumcheck's point, and the families of products of powers
+/// of `g` it reads: each by the bit it starts at and the power at that bit.
+pub struct Structures {
+    pub steps: Vec<Step>,
+    pub families: Vec<(usize, K)>,
+    /// How many values the program puts on the relay channel.
+    pub published: usize,
+}
+
+/// The program of `circuit`'s structure columns: first the patterns' `eq`, the shortest first, then a unit a column.
+///
+/// A term of factors `(a_k, b_k)` at the point `r` is its constant times `prod_k (a_k + r_k (a_k + b_k))`.
+/// From some bit on its factors are `(1, c), (1, c^2), (1, c^4), ..` up to the table's height: the family of that
+/// bit and `c`. Below that bit, and from the first bit it reads, the term is a sum over the patterns of those bits
+/// of its value there times the pattern's `eq`: one pattern, for an indicator.
+///
+/// The patterns and the families are read off the columns as the child has them. Those of a column that depends on
+/// the child's parameters, an indicator of a row or of the rows below one, are then the child's and not its kind's.
+///
+/// # Panics
+///
+/// If a column is registered, or a term sums too many patterns.
+pub fn structures(circuit: &Circuit) -> Structures {
+    // A term: its constant under a pattern, the pattern, and the family and number of its product.
+    type Term = (K, Pattern, Option<(usize, usize)>);
+    let one = Value::Special(ONE);
+    let mut families: Vec<(usize, K)> = Vec::new();
+    let mut columns: Vec<(usize, Vec<Term>)> = Vec::new();
+    let mut offset = 0;
+    for table in &circuit.tables {
+        let height = table.log_height;
+        for (c, column) in table.columns.iter().enumerate() {
+            let Column::Structure(structure) = column else { continue };
+            assert!(structure.registered.is_none(), "a registered column has no formula");
+            let mut terms = Vec::new();
+            for term in &structure.terms {
+                let factor = |k: usize| term.factors.get(k).copied().unwrap_or((K(1), K(1)));
+                // The family: the factors from the top down, while each is one and the square root of the one above.
+                let mut start = height;
+                let mut above = None;
+                while start > 0 {
+                    let (a, b) = factor(start - 1);
+                    if a != K(1) || above.is_some_and(|above| b * b != above) {
+                        break;
+                    }
+                    above = Some(b);
+                    start -= 1;
+                }
+                let product = match above {
+                    Some(power) if power != K(1) => {
+                        let family = (families.iter().position(|&f| f == (start, power))).unwrap_or_else(|| {
+                            families.push((start, power));
+                            families.len() - 1
+                        });
+                        Some((family, height - start - 1))
+                    }
+                    _ => None,
+                };
+                // Below it: the patterns of the bits the term reads, each under the term's value there.
+                let is_one = |k: usize| factor(k) == (K(1), K(1));
+                let mut past = start;
+                while past > 0 && is_one(past - 1) {
+                    past -= 1;
+                }
+                let first = (0..past).find(|&k| !is_one(k)).unwrap_or(past);
+                let mut values = vec![(term.coeff, 0u64)];
+                for k in first..past {
+                    let (a, b) = factor(k);
+                    values = (values.iter())
+                        .flat_map(|&(value, bits)| [(value * a, bits), (value * b, bits | 1 << (k - first))])
+                        .filter(|&(value, _)| value != K(0))
+                        .collect();
+                    assert!(values.len() <= PATTERNS, "a term of too many patterns");
+                }
+                terms.extend(
+                    values
+                        .into_iter()
+                        .map(|(value, bits)| (value, (first, past, bits), product)),
+                );
+            }
+            columns.push((offset + c, terms));
+        }
+        offset += table.width();
+    }
+
+    // The patterns the terms have, and every shorter one they come from: a pattern comes from the one without its
+    // last bit.
+    let shorter = |(first, past, bits): Pattern| (first, past - 1, bits & ((1 << (past - 1 - first)) - 1));
+    let mut patterns: BTreeMap<Pattern, Value> = BTreeMap::new();
+    for (_, terms) in &columns {
+        for &(_, mut pattern, _) in terms {
+            while pattern.1 > pattern.0 && patterns.insert(pattern, one).is_none() {
+                pattern = shorter(pattern);
+            }
+        }
+    }
+    let mut steps = Vec::new();
+    let mut published = 0;
+    let mut publish = |steps: &mut Vec<Step>, unit: Vec<Step>| {
+        let start = steps.len();
+        steps.extend(unit);
+        steps[start].keep_leaf = false;
+        steps.last_mut().expect("a unit's steps").ends = Ends::Publish(published);
+        published += 1;
+        Value::Published(published - 1)
+    };
+    let onto_leaf = |first: Value, second: Value| Step {
+        to_leaf: K(1),
+        ..Step::new(First::Read(first), second)
+    };
+    // One more than each coordinate a pattern has a clear bit at: the bit multiplies by it.
+    let mut complements: BTreeMap<usize, Value> = BTreeMap::new();
+    for &(first, past, bits) in patterns.keys() {
+        let top = past - 1;
+        if bits >> (top - first) & 1 == 0 && !complements.contains_key(&top) {
+            let unit = vec![onto_leaf(one, one), onto_leaf(Value::Coordinate(top), one)];
+            complements.insert(top, publish(&mut steps, unit));
+        }
+    }
+    // The shortest first: a pattern is the one without its last bit, times the last bit's coordinate or one more.
+    let mut keys: Vec<Pattern> = patterns.keys().copied().collect();
+    keys.sort_by_key(|&(first, past, bits)| (past - first, first, bits));
+    for pattern in keys {
+        let (first, past, bits) = pattern;
+        let top = past - 1;
+        let set = bits >> (top - first) & 1 == 1;
+        let bit = if set { Value::Coordinate(top) } else { complements[&top] };
+        let value = if top == first {
+            bit
+        } else {
+            publish(&mut steps, vec![onto_leaf(patterns[&shorter(pattern)], bit)])
+        };
+        patterns.insert(pattern, value);
+    }
+    // A column: its terms, then the evaluation the proof gave, which the sum is.
+    for (evaluation, terms) in columns {
+        let start = steps.len();
+        for (constant, pattern, product) in terms {
+            let product = product.map_or(one, |(family, number)| Value::Product(family, number));
+            let pattern = if pattern.1 > pattern.0 { patterns[&pattern] } else { one };
+            steps.push(Step {
+                to_leaf: constant,
+                ..Step::new(First::Read(pattern), product)
+            });
+        }
+        steps.push(Step {
+            ends: Ends::Zero,
+            ..onto_leaf(Value::Evaluation(evaluation), one)
+        });
+        steps[start].keep_leaf = false;
+    }
+    Structures {
+        steps,
+        families,
+        published,
+    }
+}
+
+/// What a program reads past the child's evaluations and the values beside them: the table sumcheck's point on the
+/// relay channel and how many coordinates it has, the families' products there, and where the program's own values
+/// go there.
+pub struct Sources<'a> {
+    pub challenges: &'a mut Relay,
+    pub rounds: usize,
+    pub products: &'a mut [Relay],
+    pub published: Relay,
+}
+
 /// A table that runs a program: the constraints', or the flushes'.
 #[derive(Clone, Debug)]
 pub struct Program {
@@ -239,7 +432,8 @@ pub struct Program {
 }
 
 /// The cells of the second running value: its constant, whether the first value is it, whether it goes on from its
-/// value, and the value before and after the row.
+/// value, and the value before and after the row; then whether the row puts it on the relay channel, where, and how
+/// often it is read there; and whether it is zero.
 #[derive(Clone, Debug)]
 struct LeafCells {
     to_leaf: Expr,
@@ -247,6 +441,10 @@ struct LeafCells {
     keep: Expr,
     value: Ext,
     next: Ext,
+    publishes: Expr,
+    out_id: Expr,
+    out_reads: Expr,
+    zero: Expr,
 }
 
 impl Program {
@@ -307,12 +505,25 @@ impl Program {
                 "leaf'",
                 &value.times_base(&keep_leaf).plus(&product.times_base(&to_leaf)),
             );
+            let [publishes, zero] = ["publishes", "zero"].map(|name| t.boolean(name));
+            let [out_id, out_reads] = ["out id", "out reads"].map(|name| t.committed(name));
+            for limb in next.coords() {
+                t.constrain(&(&zero * &limb));
+            }
+            // Only a row that puts its leaf on the channel says where.
+            for unused in [&out_id, &out_reads] {
+                t.constrain(&(&(&act + &publishes) * unused));
+            }
             LeafCells {
                 to_leaf,
                 fold: fold_leaf,
                 keep: keep_leaf,
                 value,
                 next,
+                publishes,
+                out_id,
+                out_reads,
+                zero,
             }
         });
         let starts = (!leaves).then(|| t.boolean("starts"));
@@ -321,8 +532,12 @@ impl Program {
         for unread in [&first_reads, &first_id] {
             t.constrain(&(&folds * unread));
         }
-        // The next row is in the same table or flush, or the next.
-        t.constrain(&(&(&cont * &hands) + &reset));
+        // The next row is in the same table or flush, or the next: a unit ends where the row hands a value out, puts
+        // one on the relay channel, or holds a zero.
+        let ends = leaf
+            .as_ref()
+            .map_or(hands.clone(), |l| &(&hands + &l.publishes) + &l.zero);
+        t.constrain(&(&(&cont * &ends) + &reset));
         t.constrain(&(&(&keep + &cont) + &reset));
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
 
@@ -406,6 +621,20 @@ impl Program {
             Some(l) => Self::flush_leaf(bus, &ret, index.clone(), &l.next),
         };
         t.flush(Direction::Push, "program: a value out".into(), handed, Some(&hands));
+        if let Some(l) = &leaf {
+            t.flush(
+                Direction::Push,
+                "program: a value on the channel".into(),
+                Relay::at(bus, &l.out_id, Expr::one(), &l.next),
+                Some(&l.publishes),
+            );
+            t.flush(
+                Direction::Pull,
+                "program: that value back".into(),
+                Relay::at(bus, &l.out_id, l.out_reads.clone(), &l.next),
+                Some(&l.publishes),
+            );
+        }
         t.flush(
             Direction::Push,
             "program: return".into(),
@@ -495,12 +724,15 @@ impl Program {
     }
 
     /// Walk a child's program for the caller `ret`: `evaluations` are the child's on the relay channel, `specials`
-    /// the values beside them, and `seeds` each table's seed, for the constraints' program.
+    /// the values beside them, `seeds` each table's seed, for the constraints' program, and `sources` what the
+    /// structure columns' units read, for the flushes'.
     /// Returns what the rows hand out: each table's sum, or each flush's leaf.
     ///
     /// # Panics
     ///
-    /// If the program is not the table's: a step of the leaf on the constraints' table, or the other way.
+    /// If the program is not the table's: a step of the leaf on the constraints' table, or the other way. If a
+    /// structure column's unit does not end in zero.
+    #[allow(clippy::too_many_lines)]
     pub fn walk(
         &self,
         trace: &mut Trace,
@@ -509,22 +741,37 @@ impl Program {
         evaluations: &mut Relay,
         specials: &mut Relay,
         seeds: &[E],
+        mut sources: Option<Sources>,
     ) -> Vec<E> {
         let mut handed = Vec::new();
+        let mut units = 0u64;
+        let mut publishers = Vec::new();
         let (mut sum, mut leaf) = (E::ZERO, E::ZERO);
-        let mut read = |value: Value| match value {
-            Value::Evaluation(at) => evaluations.read(at),
-            Value::Special(at) => specials.read(at),
+        let mut read = |value: Value, sources: &mut Option<Sources>| {
+            let other = sources.as_mut();
+            let missing = "a step of the structure columns' program";
+            match value {
+                Value::Evaluation(at) => evaluations.read(at),
+                Value::Special(at) => specials.read(at),
+                Value::Coordinate(k) => {
+                    let sources = other.expect(missing);
+                    sources.challenges.read(sources.rounds - 1 - k)
+                }
+                Value::Published(number) => other.expect(missing).published.read(number),
+                Value::Product(family, number) => other.expect(missing).products[family].read(number),
+            }
         };
         let own = if self.leaf.is_some() { Ends::Flush } else { Ends::Table };
         for (i, step) in steps.iter().enumerate() {
             let left = (steps.len() - i) as u64;
             let more = left > 1;
+            let other = matches!(step.ends, Ends::Publish(_) | Ends::Zero);
             assert!(
-                step.ends == Ends::Nothing || step.ends == own,
+                step.ends == Ends::Nothing || step.ends == own || (other && self.leaf.is_some()),
                 "a step of the table's program"
             );
             let hands = step.ends == own;
+            let ends = hands || other;
             let mut row = trace.row(self.table);
             row.set(&self.ret, ret);
             row.set(&self.cnt, gpow(left).0);
@@ -534,14 +781,16 @@ impl Program {
             row.set(&self.to_sum, step.to_sum.0);
             row.set(&self.keep_sum, u64::from(step.keep_sum));
             row.set(&self.hands, u64::from(hands));
-            row.set(&self.index, gpow(handed.len() as u64).0);
-            row.set(&self.keep, u64::from(more && !hands));
-            row.set(&self.reset, u64::from(more && hands));
+            row.set(&self.index, gpow(units).0);
+            row.set(&self.keep, u64::from(more && !ends));
+            row.set(&self.reset, u64::from(more && ends));
+            units += u64::from(ends);
             if let Some(starts) = &self.starts {
                 row.set(starts, u64::from(step.starts));
                 if step.starts {
                     sum = seeds[handed.len()];
                 }
+                assert_eq!(units as usize, handed.len() + usize::from(hands), "a unit a table");
             } else {
                 assert!(!step.starts, "a step of the flushes' program");
             }
@@ -562,14 +811,14 @@ impl Program {
                 First::Sum => sum,
                 First::Leaf => leaf,
                 First::Read(value) => {
-                    let (id, reads, value) = read(value);
+                    let (id, reads, value) = read(value, &mut sources);
                     row.set(&self.fetch, 1);
                     row.set(&self.first_id, id);
                     row.set(&self.first_reads, reads);
                     value
                 }
             };
-            let (id, reads, second) = read(step.second);
+            let (id, reads, second) = read(step.second, &mut sources);
             row.set(&self.second_id, id);
             row.set(&self.second_reads, reads);
             let product = first * second;
@@ -585,7 +834,28 @@ impl Program {
             if hands {
                 handed.push(if self.leaf.is_some() { leaf } else { sum });
             }
+            match (step.ends, &self.leaf, &mut sources) {
+                (Ends::Publish(number), Some(l), Some(sources)) => {
+                    row.set(&l.publishes, 1);
+                    row.set(&l.out_id, sources.published.id(number));
+                    sources.published.values[number] = leaf;
+                    publishers.push((trace.len(self.table), number));
+                }
+                (Ends::Zero, Some(l), _) => {
+                    row.set(&l.zero, 1);
+                    assert_eq!(leaf, E::ZERO, "step {i}: a structure column at the point");
+                }
+                _ => {}
+            }
             trace.push(self.table, row);
+        }
+        // A value's row takes it back under the count its readers left.
+        if let (Some(l), Some(sources)) = (&self.leaf, &sources) {
+            for (at, number) in publishers {
+                trace
+                    .row_mut(self.table, at)
+                    .set(&l.out_reads, sources.published.left(number));
+            }
         }
         handed
     }

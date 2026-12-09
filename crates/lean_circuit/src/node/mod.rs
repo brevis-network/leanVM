@@ -29,6 +29,7 @@ mod script;
 mod selectors;
 mod shape;
 mod table_weights;
+mod tails;
 mod transcript;
 mod weights;
 mod whir;
@@ -59,6 +60,7 @@ use self::script::Script;
 use self::selectors::Selectors;
 use self::shape::{Shape, TableShape};
 use self::table_weights::TableWeights;
+use self::tails::Tails;
 use self::transcript::{Grind, Sponge, Tr};
 use self::weights::KeccakWeights;
 use self::whir::Whir;
@@ -88,6 +90,10 @@ const WEIGHTS: u64 = 1 << 24;
 /// The exponent, past a child's base, its evaluations' identifiers on the relay channel start from: clear of the
 /// coordinates of the point WHIR ends on.
 const EVALS: u64 = 1 << 20;
+/// Where a child's structure columns' program finds, past the child's base: the products of powers of `g`, 64 a
+/// family, and the values the program puts on the channel itself.
+const PRODUCTS: u64 = 1 << 25;
+const PUBLISHED: u64 = 1 << 26;
 /// Bits of the number of a child's constraints.
 const POWER_BITS: usize = 20;
 /// Challenges the bus draws after its grind's: the rest of its weights, then `beta`.
@@ -253,6 +259,9 @@ pub struct Bus {
     /// The powers' rows' state and return.
     pw_wire: K,
     pw_ret: K,
+    /// The rows that multiply the powers of `g` at the table sumcheck's point: their state and return.
+    tl_wire: K,
+    tl_ret: K,
     /// The order of a child's blocks: its rows' state and return, a table's nodes, and the public tuple's.
     od_wire: K,
     od_ret: K,
@@ -421,7 +430,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 23],
+    entries: [Expr; 24],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -463,9 +472,11 @@ struct Child {
     weight_reads: Expr,
     xi_reads: Expr,
     one_reads: Expr,
-    /// How many flushes the child has, and how many steps the program of their leaves.
+    /// How many flushes the child has, and how many steps the program of their leaves and of its structure columns.
     flushes: Expr,
     leaf_program: Expr,
+    /// How many rows multiply the structure columns' powers of `g` at the point.
+    products: Expr,
     /// The public tuple's block in the push side's tree: its node, as a power of `g`, and its selector.
     public_node: Expr,
     public_selector: Ext,
@@ -550,6 +561,7 @@ pub struct Node {
     order: Order,
     selectors: Selectors,
     power: Power,
+    tails: Tails,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -652,6 +664,8 @@ impl Node {
             fl_owed: fresh(),
             pw_wire: fresh(),
             pw_ret: fresh(),
+            tl_wire: fresh(),
+            tl_ret: fresh(),
             od_wire: fresh(),
             od_ret: fresh(),
             od_table: fresh(),
@@ -720,6 +734,7 @@ impl Node {
         let order = Order::build(&mut tables, &bus, rows(30));
         let selectors = Selectors::build(&mut tables, &bus, rows(31));
         let power = Power::build(&mut tables, &bus, rows(32));
+        let tails = Tails::build(&mut tables, &bus, rows(33));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -727,7 +742,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 33,
+            params: 34,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -765,6 +780,7 @@ impl Node {
             order,
             selectors,
             power,
+            tails,
         }
     }
 
@@ -815,6 +831,7 @@ impl Node {
             self.order.table,
             self.selectors.table,
             self.power.table,
+            self.tails.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -1141,16 +1158,44 @@ impl Node {
         row.set(&c.entries[17], gpow(trace.len(self.constraints.table) as u64).0);
         let sums = self
             .constraints
-            .walk(trace, id, &steps, &mut evaluations, &mut specials, &seeds);
+            .walk(trace, id, &steps, &mut evaluations, &mut specials, &seeds, None);
         for (t, (&sum, link)) in sums.iter().zip(&chain).enumerate() {
             assert_eq!(sum, link.2, "table {t}: its constraints at the point, from its seed");
         }
-        let steps = interp::flushes(child.circuit);
+        // The flushes' leaves, then the child's structure columns at the point, which read the products of powers of
+        // `g` up to their tables' heights and must be the evaluations the proof gave.
+        let structures = interp::structures(child.circuit);
+        row.set(&c.entries[23], gpow(trace.len(self.tails.table) as u64).0);
+        let (mut products, first_products) = self.tails.walk(
+            trace,
+            id,
+            &mut challenges,
+            script.table_rounds,
+            &structures.families,
+            base + PRODUCTS,
+        );
+        row.set(
+            &c.products,
+            gpow(products.iter().map(|family| family.values.len() as u64).sum()).0,
+        );
+        let steps = [interp::flushes(child.circuit), structures.steps].concat();
         row.set(&c.leaf_program, gpow(steps.len() as u64).0);
         row.set(&c.entries[19], gpow(trace.len(self.leaves.table) as u64).0);
-        let handed = self
-            .leaves
-            .walk(trace, id, &steps, &mut evaluations, &mut specials, &[]);
+        let handed = self.leaves.walk(
+            trace,
+            id,
+            &steps,
+            &mut evaluations,
+            &mut specials,
+            &[],
+            Some(interp::Sources {
+                challenges: &mut challenges,
+                rounds: script.table_rounds,
+                products: &mut products,
+                published: Relay::new(base + PUBLISHED, vec![E::ZERO; structures.published]),
+            }),
+        );
+        self.tails.close(trace, &products, &first_products);
         // The program hands out a leaf less its last term, the one of a gated leaf or `beta`. A flush's row weighs its
         // leaf by its block's selector, and a table's last hands the table's two sums to its row of the shape.
         assert_eq!(handed.len(), native_leaves.len(), "a leaf a flush");
@@ -1736,7 +1781,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 23] = t.committed_array("entry");
+        let entries: [Expr; 24] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -1800,6 +1845,7 @@ impl Child {
         ]
         .map(|name| t.committed(name));
         let beta = Ext::committed(&mut t, "beta");
+        let products_count = t.committed("id products");
         let public_node = t.committed("public node");
         let public_selector = Ext::committed(&mut t, "public selector");
         let public_weights: [Ext; 4] =
@@ -2115,6 +2161,14 @@ impl Child {
             Program::call(bus, true, &entries[19], &id, leaf_steps.clone()),
         );
         t.pull("child: flushes' leaves return", Program::returned(bus, true, &id));
+        // The child's structure columns at the point are units of that program too: each must be the evaluation the
+        // proof gave. The products of powers of `g` they read, up to each height, are other rows': how many is the
+        // kind's and the shape's, a free value for now.
+        t.push(
+            "child: id products",
+            Tails::call(bus, &entries[23], &id, products_count.clone()),
+        );
+        t.pull("child: id products return", vec![c(bus.tl_ret), id.clone()]);
         // The child's flushes, a row each, take the leaves the program hands out: how many is the kind's.
         t.push(
             "child: flushes",
@@ -2469,6 +2523,7 @@ impl Child {
             one_reads,
             flushes: flushes_count,
             leaf_program: leaf_steps,
+            products: products_count,
             public_node,
             public_selector,
             public_weights,
