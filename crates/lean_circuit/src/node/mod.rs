@@ -97,6 +97,9 @@ const EVALS: u64 = 1 << 20;
 const PRODUCTS: u64 = 1 << 25;
 const PUBLISHED: u64 = 1 << 26;
 /// And where the rows that sum over the child's padding rows find each table's rows and height, and put their sums.
+/// The variables of a slot of the Keccak states' block in a child's stack: the block is that many variables higher
+/// than the Keccak table.
+const SLOT_BITS: usize = 6;
 const SHAPES: u64 = 1 << 27;
 const SUFFIXES: u64 = 1 << 28;
 /// Bits of the number of a child's constraints.
@@ -445,7 +448,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 25],
+    entries: [Expr; 26],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -501,6 +504,8 @@ struct Child {
     /// The public tuple's block in the push side's tree: its node, as a power of `g`, and its selector.
     public_node: Expr,
     public_selector: Ext,
+    /// The Keccak states' block in the child's stack: its node, as a power of `g`.
+    states_node: Expr,
     /// What the table sumcheck starts from: the bus's weights of the public tuple's words, which the row reads, and
     /// how often each was read before; the tuple's fingerprint; what the child's blocks owe the two trees; `xi`
     /// squared and to the number of the child's constraints; and what the tables owe the three trees, under `xi`'s
@@ -1274,7 +1279,39 @@ impl Node {
         }
         let blocks: Vec<(usize, [u64; 2])> = heights.iter().copied().zip(per_table).collect();
         row.set(&c.entries[21], gpow(trace.len(self.order.table) as u64).0);
-        let (table_nodes, public_node) = self.order.walk(trace, id, depth, &blocks);
+        let (table_nodes, public_node) = self.order.walk(trace, id, 0, depth, &blocks, 0);
+        // The stack's blocks, by the same order: each table's columns that take a block of their own, and the Keccak
+        // states' block. Their nodes are the layout's.
+        let (states, _) = layout.keccak;
+        assert_eq!(
+            states.variables,
+            heights[child.circuit.keccak.table] + SLOT_BITS,
+            "the Keccak states' block is as many slots of the Keccak table's height"
+        );
+        let own_columns: Vec<Vec<u64>> = (layout.placements.iter().enumerate())
+            .map(|(t, columns)| {
+                let inside = |index: u64| index >> states.variables == states.index >> states.variables;
+                (columns.iter().flatten())
+                    .filter(|p| !(t == child.circuit.keccak.table && inside(p.index)))
+                    .map(|p| (1 << (stack_log - p.variables)) + (p.index >> p.variables))
+                    .collect()
+            })
+            .collect();
+        let stacked: Vec<(usize, [u64; 2])> = (heights.iter().zip(&own_columns))
+            .map(|(&height, columns)| (height, [columns.len() as u64, 0]))
+            .collect();
+        row.set(&c.entries[25], gpow(trace.len(self.order.table) as u64).0);
+        let (stack_nodes, states_node) = self.order.walk(trace, id, 1, stack_log, &stacked, states.variables);
+        assert_eq!(
+            states_node,
+            (1 << (stack_log - states.variables)) + (states.index >> states.variables),
+            "the Keccak states' node"
+        );
+        for (t, columns) in own_columns.iter().enumerate() {
+            let walked: Vec<u64> = (stack_nodes[t][0][0]..stack_nodes[t][1][0]).collect();
+            assert_eq!(&walked, columns, "table {t}: its columns' nodes in the stack");
+        }
+        row.set(&c.states_node, gpow(states_node).0);
         assert_eq!(public_node, public_block.0, "the public tuple's node");
         let mut sides = [vec![public_node], Vec::new()];
         for (f, &(_, pull, _, _)) in native_leaves.iter().enumerate() {
@@ -1348,6 +1385,7 @@ impl Node {
             &chain,
             &table_forms,
             &table_nodes,
+            &stack_nodes,
             &on_channel,
             &mut by_height,
             &mut || specials.read(interp::XI),
@@ -1873,7 +1911,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 25] = t.committed_array("entry");
+        let entries: [Expr; 26] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -1941,6 +1979,7 @@ impl Child {
         let products_count = t.committed("id products");
         let scans_count = t.committed("padding sums");
         let public_node = t.committed("public node");
+        let states_node = t.committed("states node");
         let public_selector = Ext::committed(&mut t, "public selector");
         let public_weights: [Ext; 4] =
             std::array::from_fn(|j| Ext::committed(&mut t, &format!("public weight {}", j + 1)));
@@ -2330,10 +2369,41 @@ impl Child {
         // leaf of the push side's.
         t.push(
             "child: blocks' order",
-            Order::call(bus, &entries[21], &id, &depth * &tables_count, depth.clone()),
+            Order::call(
+                bus,
+                &entries[21],
+                &id,
+                Expr::zero(),
+                &depth * &tables_count,
+                depth.clone(),
+                c(gpow(1)),
+            ),
         );
-        t.pull("child: blocks' order return", vec![c(bus.od_ret), id.clone()]);
-        t.pull("child: public tuple's node", Order::public(bus, &id, &public_node));
+        t.pull("child: blocks' order return", Order::returned(bus, &id, &Expr::zero()));
+        t.pull(
+            "child: public tuple's node",
+            Order::public(bus, &id, &Expr::zero(), &public_node),
+        );
+        // The child's stack lays its blocks the same way, from its own depth, which is one more than the row holds:
+        // each table's committed columns, and the Keccak states' block, which is six variables higher than the Keccak
+        // table.
+        t.push(
+            "child: stack's order",
+            Order::call(
+                bus,
+                &entries[25],
+                &id,
+                Expr::one(),
+                &(&stack * &tables_count) * gpow(1),
+                &stack * gpow(1),
+                &keccak_height * gpow(SLOT_BITS as u64 + 1),
+            ),
+        );
+        t.pull("child: stack's order return", Order::returned(bus, &id, &Expr::one()));
+        t.pull(
+            "child: keccak states' node",
+            Order::public(bus, &id, &Expr::one(), &states_node),
+        );
         let top = &(&base * &depth) * gpow(ZETA - 1);
         for side in [Expr::zero(), Expr::one()] {
             t.push(
@@ -2641,6 +2711,7 @@ impl Child {
             scans: scans_count,
             public_node,
             public_selector,
+            states_node,
             public_weights,
             public_reads,
             public_fingerprint,

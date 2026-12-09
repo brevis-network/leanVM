@@ -5,10 +5,15 @@
 //! the push side. A block's place is its node in the tree's heap: the root is node 1, and node `i` has the children
 //! `2i` and `2i + 1`. A block of `2^h` leaves at offset `o` of a tree `D` deep is the node `(2^D + o) >> h`.
 //!
-//! The rows walk the heights from the bus's depth down to zero, and at a height the tables that high, by index.
+//! The rows walk the heights from the tree's depth down to zero, and at a height the tables that high, by index.
 //! They carry each side's next free node as a power of `g`: a step down squares it, the node's first child, and a
 //! block takes it one further. A table's row gives the table's row of the shape the two, and takes back the two past
-//! the table's flushes.
+//! the table's blocks.
+//!
+//! The child's stack lays its blocks the same way: a table's committed columns are as many blocks of the table's
+//! height, and the Keccak states' block is the first of its size. So a child takes two walks, told apart by a mode:
+//! the bus's, and the stack's on the first of the two sides. Each has one block that is no table's, which takes its
+//! node on the step down to the block's height.
 //!
 //! A table's index is the one before it at its height, plus one and a number of six bits: so the order is the native
 //! verifier's, and a child has at most 64 tables.
@@ -34,8 +39,12 @@ pub struct Order {
     act: Expr,
     cont: Expr,
     last: Expr,
+    /// The walk's mode, zero the bus's and one the stack's, and `g` to one more than the height of the block that is
+    /// no table's.
+    mode: Expr,
+    target: Expr,
     /// Whether the row steps a height down or is a table's, each alone and where another row follows, and whether
-    /// the step is the one to height zero, where the public tuple takes its node.
+    /// the step is the one to the height of the block that is no table's, which takes its node there.
     down: Expr,
     tab: Expr,
     down_cont: Expr,
@@ -60,8 +69,10 @@ impl Order {
     #[allow(clippy::too_many_lines)]
     pub fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
         let mut t = TableBuilder::new("node blocks' order", rows);
-        let [ret, cnt, act, height, previous, index, quad, jump] =
-            ["ret", "cnt", "act", "height", "previous", "index", "quad", "jump"].map(|name| t.committed(name));
+        let [ret, cnt, act, height, previous, index, quad, jump, mode, target] = [
+            "ret", "cnt", "act", "height", "previous", "index", "quad", "jump", "mode", "target",
+        ]
+        .map(|name| t.committed(name));
         let [cont, last, down, tab, down_cont, tab_cont, public] =
             ["cont", "last", "down", "tab", "down cont", "tab cont", "public"].map(|name| t.boolean(name));
         let gap: Vec<Expr> = (0..GAP_BITS).map(|j| t.boolean(format!("gap {j}"))).collect();
@@ -74,9 +85,9 @@ impl Order {
         t.constrain(&(&(&act + &down) + &tab));
         t.constrain(&(&down_cont + &(&down * &cont)));
         t.constrain(&(&(&tab_cont + &cont) + &down_cont));
-        // The public tuple takes its node on the step from height one to height zero.
+        // The block that is no table's takes its node on the step down to its height.
         t.constrain(&(&public * &(&act + &down)));
-        t.constrain(&(&public * &(height.clone() + gpow(1))));
+        t.constrain(&(&public * &(&height + &target)));
         // `g` to the gap, by its bits; the row's index is the one before, one and the gap further.
         let bit = |j: usize| &gap[j] * (gpow(1 << j) + K(1));
         for (j, pair) in pairs.iter().enumerate() {
@@ -86,8 +97,8 @@ impl Order {
         t.constrain(&(&quad + &(&pairs[0] * &pairs[1])));
         t.constrain(&(&jump + &(&quad * &pairs[2])));
         t.constrain(&(&index + &(&(&previous * &jump) * gpow(1))));
-        // A step down squares the two nodes; the one to height zero takes the push side's one further, past the
-        // public tuple's.
+        // A step down squares the two nodes; the one to the other block's height takes the first side's one further,
+        // past that block's.
         for side in 0..2 {
             t.constrain(&(&squares[side] + &(&free[side] * &free[side])));
         }
@@ -105,6 +116,8 @@ impl Order {
                 ret.clone(),
                 cnt,
                 act.clone(),
+                mode.clone(),
+                target.clone(),
                 height,
                 previous,
                 free[0].clone(),
@@ -131,19 +144,19 @@ impl Order {
         t.flush(
             Direction::Push,
             "order: table's nodes".into(),
-            Self::nodes(bus, &ret, index.clone(), height.clone(), &free, &next),
+            Self::nodes(bus, &ret, &mode, index.clone(), height.clone(), &free, &next),
             Some(&tab),
         );
         t.flush(
             Direction::Push,
             "order: public tuple's node".into(),
-            Self::public(bus, &ret, &squares[0]),
+            Self::public(bus, &ret, &mode, &squares[0]),
             Some(&public),
         );
         t.flush(
             Direction::Push,
             "order: return".into(),
-            vec![c(bus.od_ret), ret.clone()],
+            Self::returned(bus, &ret, &mode),
             Some(&last),
         );
         let table = tables.len();
@@ -157,6 +170,8 @@ impl Order {
             last,
             down,
             tab,
+            mode,
+            target,
             down_cont,
             tab_cont,
             public,
@@ -173,15 +188,18 @@ impl Order {
         }
     }
 
-    /// The tuple that calls the table at row `entry` for the caller `ret`, over `count` rows, from the bus's depth
-    /// `depth`, as a power of `g`: both sides' first free node is the root.
-    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr, depth: Expr) -> Vec<Expr> {
+    /// The tuple that calls the table at row `entry` for the caller `ret`, in the mode `mode`, over `count` rows,
+    /// from the tree's depth `depth`, as a power of `g`: both sides' first free node is the root. `target` is `g` to
+    /// one more than the height of the block that is no table's.
+    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, mode: Expr, count: Expr, depth: Expr, target: Expr) -> Vec<Expr> {
         vec![
             Expr::constant(bus.od_wire),
             entry.clone(),
             ret.clone(),
             count,
             Expr::one(),
+            mode,
+            target,
             depth,
             Expr::constant(g_inv()),
             Expr::constant(gpow(1)),
@@ -189,12 +207,21 @@ impl Order {
         ]
     }
 
-    /// The tuple that gives the caller `ret`'s table `index`, of the height `height`, its blocks' nodes: each side's
-    /// first, and the one past its last.
-    pub fn nodes(bus: &Bus, ret: &Expr, index: Expr, height: Expr, first: &[Expr; 2], past: &[Expr; 2]) -> Vec<Expr> {
+    /// The tuple that gives the caller `ret`'s table `index`, of the height `height`, its blocks' nodes in the walk
+    /// of the mode `mode`: each side's first, and the one past its last.
+    pub fn nodes(
+        bus: &Bus,
+        ret: &Expr,
+        mode: &Expr,
+        index: Expr,
+        height: Expr,
+        first: &[Expr; 2],
+        past: &[Expr; 2],
+    ) -> Vec<Expr> {
         vec![
             Expr::constant(bus.od_table),
             ret.clone(),
+            mode.clone(),
             index,
             height,
             first[0].clone(),
@@ -204,18 +231,34 @@ impl Order {
         ]
     }
 
-    /// The tuple that hands the caller `ret` the public tuple's node.
-    pub fn public(bus: &Bus, ret: &Expr, node: &Expr) -> Vec<Expr> {
-        vec![Expr::constant(bus.od_public), ret.clone(), node.clone()]
+    /// The tuple that hands the caller `ret` the node of the block that is no table's, in the walk of the mode
+    /// `mode`: the public tuple's on the bus, the Keccak states' in the stack.
+    pub fn public(bus: &Bus, ret: &Expr, mode: &Expr, node: &Expr) -> Vec<Expr> {
+        vec![Expr::constant(bus.od_public), ret.clone(), mode.clone(), node.clone()]
     }
 
-    /// Walk a child's blocks for the caller `ret`: the bus is `depth` deep, and `tables` holds each table's height
-    /// and how many flushes it has a side. Returns each table's nodes, and the public tuple's.
+    /// The tuple the walk of the mode `mode` returns to the caller `ret`.
+    pub fn returned(bus: &Bus, ret: &Expr, mode: &Expr) -> Vec<Expr> {
+        vec![Expr::constant(bus.od_ret), ret.clone(), mode.clone()]
+    }
+
+    /// Walk a child's blocks for the caller `ret`, in the mode `mode`: the tree is `depth` deep, `tables` holds each
+    /// table's height and how many blocks it has a side, and the block that is no table's is `other` high.
+    /// Returns each table's nodes, and that block's.
     ///
     /// # Panics
     ///
-    /// If a table is higher than the bus is deep, or the tables' indices are too far apart.
-    pub fn walk(&self, trace: &mut Trace, ret: u64, depth: usize, tables: &[(usize, [u64; 2])]) -> (Vec<Nodes>, u64) {
+    /// If a table is higher than the tree is deep, the tables' indices are too far apart, or the other block is as
+    /// high as the tree.
+    pub fn walk(
+        &self,
+        trace: &mut Trace,
+        ret: u64,
+        mode: u64,
+        depth: usize,
+        tables: &[(usize, [u64; 2])],
+        other: usize,
+    ) -> (Vec<Nodes>, u64) {
         // The steps: at each height from the depth down, the tables that high by index, then the step down.
         enum Step {
             Down,
@@ -231,8 +274,9 @@ impl Order {
         assert_eq!(
             steps.len(),
             depth + tables.len(),
-            "a table is higher than the bus is deep"
+            "a table is higher than the tree is deep"
         );
+        assert!(other < depth, "a block that is no table's, as high as the tree");
         let mut nodes = vec![[[0; 2]; 2]; tables.len()];
         let mut public = 0;
         let (mut height, mut previous, mut free) = (depth, None::<usize>, [1u64; 2]);
@@ -243,6 +287,8 @@ impl Order {
             row.set(&self.ret, ret);
             row.set(&self.cnt, gpow(left).0);
             row.set(&self.act, 1);
+            row.set(&self.mode, mode);
+            row.set(&self.target, gpow(other as u64 + 1).0);
             row.set(&self.cont, u64::from(more));
             row.set(&self.last, u64::from(!more));
             row.set(&self.height, gpow(height as u64).0);
@@ -274,12 +320,12 @@ impl Order {
             row.set(&self.index, (before * gpow(gap as u64 + 1)).0);
             match *step {
                 Step::Down => {
-                    let to_zero = height == 1;
+                    let to_other = height == other + 1;
                     row.set(&self.down, 1);
                     row.set(&self.down_cont, u64::from(more));
-                    row.set(&self.public, u64::from(to_zero));
+                    row.set(&self.public, u64::from(to_other));
                     free = free.map(|node| 2 * node);
-                    if to_zero {
+                    if to_other {
                         public = free[0];
                         free[0] += 1;
                     }
@@ -302,7 +348,6 @@ impl Order {
             }
             trace.push(self.table, row);
         }
-        assert!(depth > 0, "a bus of one leaf has no step down for its public tuple");
         (nodes, public)
     }
 }

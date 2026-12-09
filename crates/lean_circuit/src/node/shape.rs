@@ -85,6 +85,11 @@ pub struct Shape {
     /// last, as powers of `g`.
     nodes: [Expr; 2],
     nodes_past: [Expr; 2],
+    /// The table's columns in the child's stack: `g` to how many they are, the node the first takes and the one past
+    /// the last, and the other side's node, which the stack's walk does not use.
+    columns: Expr,
+    stack_nodes: [Expr; 2],
+    stack_other: Expr,
     /// The table's rows less one and `g` to its height go on the relay channel, for the rows that sum over its
     /// padding rows: where the tables' start there, and how often this one's is read.
     shapes_id: Expr,
@@ -130,6 +135,9 @@ impl Shape {
         let [pushed, pulled, xi, total] =
             ["pushed", "pulled", "xi", "forms before"].map(|name| Ext::committed(&mut t, name));
         let [shapes_id, shape_reads] = ["shapes id", "shape reads"].map(|name| t.committed(name));
+        let [columns, stack_other] = ["columns", "stack's other node"].map(|name| t.committed(name));
+        let stack_nodes = ["first column's node", "column node past"].map(|name| t.committed(name));
+        t.constrain(&(&stack_nodes[1] + &(&stack_nodes[0] * &columns)));
         let nodes = ["first push node", "first pull node"].map(|name| t.committed(name));
         let nodes_past = ["push node past", "pull node past"].map(|name| t.committed(name));
         // A table of no flush has no sums and takes no node.
@@ -253,7 +261,28 @@ impl Shape {
         // The table's blocks' nodes, by the tables' order: its flushes' rows take them one after another.
         t.pull(
             "shape: table's nodes",
-            Order::nodes(bus, &ret, index.clone(), power(&act, &height), &nodes, &nodes_past),
+            Order::nodes(
+                bus,
+                &ret,
+                &Expr::zero(),
+                index.clone(),
+                power(&act, &height),
+                &nodes,
+                &nodes_past,
+            ),
+        );
+        // And its columns' nodes in the child's stack, by the same order.
+        t.pull(
+            "shape: table's columns' nodes",
+            Order::nodes(
+                bus,
+                &ret,
+                &Expr::one(),
+                index.clone(),
+                power(&act, &height),
+                &[stack_nodes[0].clone(), stack_other.clone()],
+                &[stack_nodes[1].clone(), stack_other.clone()],
+            ),
         );
         t.flush(
             Direction::Push,
@@ -352,6 +381,9 @@ impl Shape {
             total,
             nodes,
             nodes_past,
+            columns,
+            stack_nodes,
+            stack_other,
             shapes_id,
             shape_reads,
             weights_id,
@@ -410,7 +442,7 @@ impl Shape {
 
     /// Walk a child's tables for the caller `ret`: `chain` holds, a table, what the tables after it leave the last
     /// check, its seed, and what its constraints' rows hand back; `forms` a table's flushes' two sums, where it has
-    /// flushes; `nodes` its blocks' nodes; `on_channel` the tables' rows less one and heights on the relay channel,
+    /// flushes; `nodes` its blocks' nodes on the bus and `stack` its columns' in the stack; `on_channel` the tables' rows less one and heights on the relay channel,
     /// read already; `weights` the tables' weights by height there; `xi` the relay's read of it.
     /// Returns the greatest height, each table's weight, and the last check's value.
     ///
@@ -425,6 +457,7 @@ impl Shape {
         chain: &[(E, E, E)],
         forms: &[Option<[E; 2]>],
         nodes: &[Nodes],
+        stack: &[Nodes],
         on_channel: &Relay,
         weights: &mut Relay,
         xi: &mut dyn FnMut() -> (u64, u64, E),
@@ -489,7 +522,11 @@ impl Shape {
             for side in 0..2 {
                 row.set(&self.nodes[side], gpow(nodes[i][0][side]).0);
                 row.set(&self.nodes_past[side], gpow(nodes[i][1][side]).0);
+                row.set(&self.stack_nodes[side], gpow(stack[i][side][0]).0);
             }
+            assert_eq!(stack[i][0][1], stack[i][1][1], "the stack's walk moves one side");
+            row.set(&self.columns, gpow(stack[i][1][0] - stack[i][0][0]).0);
+            row.set(&self.stack_other, gpow(stack[i][0][1]).0);
             row.set_ext(&self.forms[0], pushed);
             row.set_ext(&self.forms[1], pulled);
             row.set(&self.xi_id, xi_id);
