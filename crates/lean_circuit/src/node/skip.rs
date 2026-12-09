@@ -28,8 +28,12 @@ pub enum Event {
 /// What a WHIR level reads, in the segments the node's level row walks.
 #[derive(Clone, Debug, Default)]
 pub struct LevelScript {
-    /// The folds, and on the last level the final polynomial.
-    pub folds: Vec<Event>,
+    /// The folds: each four scalars, then a challenge under the fold grind, then a challenge.
+    pub rounds: usize,
+    /// The variables the folds leave.
+    pub mu: usize,
+    /// On the last level, the final polynomial.
+    pub poly: Vec<Event>,
     /// Whether the next level's root follows: on every level but the last.
     pub root: bool,
     /// After the root: the folded polynomial's high part and the out-of-domain sample. None on the last level.
@@ -134,21 +138,20 @@ impl Script {
         let mut folded = 0;
         let mut levels = Vec::with_capacity(last + 1);
         for (level, (&fold, &rate)) in config.folds.iter().zip(&config.log_inv_rates).enumerate() {
-            let mut l = LevelScript::default();
-            for _ in 0..fold {
-                scalars(&mut l.folds, 4);
-                challenges(&mut l.folds, verifier::FOLD_GRINDING_BITS, 1);
-                challenges(&mut l.folds, 0, 1);
-            }
+            let mut l = LevelScript {
+                rounds: fold,
+                ..LevelScript::default()
+            };
             folded += fold;
             let mu = layout.stack_log - folded;
+            l.mu = mu;
             l.depth = mu + rate;
             l.count = config.queries[level];
             l.samples = l.count.div_ceil(128 / l.depth);
             // Level 0 commits the witness in `K`, a word a lane; a deeper level a folded one in `E`, two words.
             l.leaf_words = if level == 0 { 1 << fold } else { 2 << fold };
             if level == last {
-                scalars(&mut l.folds, (1 << mu) + fold);
+                scalars(&mut l.poly, (1 << mu) + fold);
                 sumcheck(&mut l.tail, mu, 2);
             } else {
                 l.root = true;
@@ -312,7 +315,7 @@ impl Skip {
     }
 
     /// Walk `events` for the caller `ret`, its call tagged `tag`, over the scalars `next` gives.
-    /// Returns the challenges, in order.
+    /// Returns each event's value, in order: the scalar read or the challenge drawn.
     #[allow(clippy::too_many_arguments)]
     pub fn walk(
         &self,
@@ -325,7 +328,7 @@ impl Skip {
         ret: u64,
         tag: u64,
     ) -> Vec<E> {
-        let mut challenges = Vec::new();
+        let mut values = Vec::with_capacity(events.len());
         for (i, &event) in events.iter().enumerate() {
             let left = (events.len() - i) as u64;
             let mut row = trace.row(self.table);
@@ -357,14 +360,12 @@ impl Skip {
                     tr.grind(grind, trace, sponge, nonce, bits)
                 }
             };
-            if event != Event::Scalar {
-                challenges.push(value);
-            }
+            values.push(value);
             row.set_ext(&self.value, value);
             row.set(&self.sid_next, sponge.sid());
             row.set(&self.cid_next, sponge.cid());
             trace.push(self.table, row);
         }
-        challenges
+        values
     }
 }

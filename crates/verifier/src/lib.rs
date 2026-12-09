@@ -172,6 +172,20 @@ fn verify_stacked_opening(
     grind: ring_switch::BatchGrind,
     claims: &[StackClaim],
 ) -> Result<(), VerifierError> {
+    stacked_opening(transcript, root, stack_log, lanes, log_inv_rate, grind, claims).map(drop)
+}
+
+/// `verify_stacked_opening`, returning the batched claim WHIR starts from: a prover that proves this verification in
+/// turn starts its own walk of WHIR there.
+fn stacked_opening(
+    transcript: &mut Transcript,
+    root: Digest,
+    stack_log: usize,
+    lanes: usize,
+    log_inv_rate: usize,
+    grind: ring_switch::BatchGrind,
+    claims: &[StackClaim],
+) -> Result<E, VerifierError> {
     let batch_bits = grind.bits();
     let values: Vec<E> = claims.iter().map(|(_, value)| *value).collect();
     // The batching challenge was drawn under `batch_bits` of grind, which must cover this many claims.
@@ -193,7 +207,8 @@ fn verify_stacked_opening(
         target,
         root,
         &evaluate_basis,
-    )
+    )?;
+    Ok(target)
 }
 
 /// An OOD sample, read right after its commitment: a grind of `bits`, a point `z` of the committed variables, then the

@@ -18,12 +18,7 @@ fn run<P: isa::Prover>(cli: Cli) {
     P::set_low_memory(cli.low_memory);
     P::init();
     let plan = bench_harness::Plan::new(cli.repeat, cli.cooldown);
-    if cli.tracing
-        && !matches!(
-            &cli.command,
-            Command::Recursion { .. } | Command::CircuitRecursion { .. }
-        )
-    {
+    if cli.tracing && !matches!(&cli.command, Command::Recursion { .. }) {
         bench_harness::init_tracing();
     }
     match cli.command {

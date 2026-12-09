@@ -81,6 +81,9 @@ pub struct Bus {
     /// WHIR: the levels, the bit rows and their bits, the queries, the paths and the leaves.
     lv_wire: K,
     lv_ret: K,
+    fd_wire: K,
+    fd_ret: K,
+    fd_chal: K,
     bt_wire: K,
     bt_ret: K,
     bit: K,
@@ -212,6 +215,7 @@ struct Child {
     sid_head: Expr,
     cid_head: Expr,
     levels: Expr,
+    target: Ext,
     sid_end: Expr,
     cid_end: Expr,
     values: [Ext; 3],
@@ -237,7 +241,7 @@ fn statement_seed() -> [u64; 4] {
 #[derive(Clone, Debug)]
 pub struct Node {
     /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round, sink and skip
-    /// tables, then of WHIR's levels, bits, queries, paths and leaves.
+    /// tables, then of WHIR's levels, bits, queries, paths, leaves and folds.
     pub kind: CircuitKind,
     /// The rate a child's proof must announce.
     pub log_inv_rate: usize,
@@ -304,6 +308,9 @@ impl Node {
             sk_ret: fresh(),
             lv_wire: fresh(),
             lv_ret: fresh(),
+            fd_wire: fresh(),
+            fd_ret: fresh(),
+            fd_chal: fresh(),
             bt_wire: fresh(),
             bt_ret: fresh(),
             bit: fresh(),
@@ -327,7 +334,13 @@ impl Node {
         let rounds = Rounds::build(&mut tables, &bus, rows(5));
         let sink = Sink::build(&mut tables, &bus, rows(6));
         let skip = Skip::build(&mut tables, &bus, rows(7));
-        let whir = Whir::build(&mut tables, &shared, &bus, &mut requests, [8, 9, 10, 11, 12].map(rows));
+        let whir = Whir::build(
+            &mut tables,
+            &shared,
+            &bus,
+            &mut requests,
+            [8, 9, 10, 11, 12, 13].map(rows),
+        );
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -335,7 +348,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 13,
+            params: 14,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -386,6 +399,7 @@ impl Node {
             self.whir.queries.table,
             self.whir.paths.table,
             self.whir.leaves.table,
+            self.whir.folds.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -513,6 +527,7 @@ impl Node {
             .collect();
         row.set(&c.entries[6], gpow(trace.len(self.whir.levels.table) as u64).0);
         row.set(&c.levels, gpow(script.levels.len() as u64).0);
+        row.set_ext(&c.target, read.whir_target);
         self.whir.walk(
             &self.skip,
             tr,
@@ -523,6 +538,7 @@ impl Node {
             &script.levels,
             &read.openings,
             root.try_into().expect("a root of four lanes"),
+            read.whir_target,
             id,
         );
         row.set(&c.sid_end, sponge.sid());
@@ -710,6 +726,8 @@ impl Child {
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
         let entries: [Expr; 7] = t.committed_array("entry");
+        // The batched claim WHIR starts from: free until the stacked claims have their tables.
+        let target = Ext::committed(&mut t, "whir target");
         let rate = Ext::committed(&mut t, "rate");
         let root: [Ext; 2] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("root {i}")));
         let ood_first = Ext::committed(&mut t, "ood first");
@@ -887,7 +905,9 @@ impl Child {
                     levels.clone(),
                 ],
                 root.iter().flat_map(Ext::coords).collect(),
-                vec![Expr::one(), id.clone(), Expr::one()],
+                vec![Expr::one()],
+                target.coords().to_vec(),
+                vec![id.clone(), Expr::one()],
             ]
             .concat(),
         );
@@ -940,6 +960,7 @@ impl Child {
             sid_head,
             cid_head,
             levels,
+            target,
             sid_end,
             cid_end,
             values,

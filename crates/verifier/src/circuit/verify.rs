@@ -14,8 +14,8 @@ use crate::multilinear::{Placement, dot, eq_eval, eq_kernel, stack_offsets};
 use crate::ring_switch::ring_switch;
 use crate::transcript::{Transcript, grinding_bits, sumcheck};
 use crate::{
-    MAX_LOG_INV_RATE, MIN_LOG_INV_RATE, OOD_GRINDING_BITS, StackClaim, VerifierError, read_ood, require,
-    verify_stacked_opening,
+    MAX_LOG_INV_RATE, MIN_LOG_INV_RATE, MerklePath, OOD_GRINDING_BITS, StackClaim, VerifierError, read_ood, require,
+    stacked_opening,
 };
 
 /// One flush of one table, as a block of a bus tree.
@@ -158,9 +158,18 @@ pub fn verify_circuit_with_iv(
     read_circuit_with_iv(circuit, iv, public_input, proof).map(drop)
 }
 
-/// Verify as `verify_circuit_with_iv` does, and return what the walk read: the proof's scalars in transcript order,
-/// and every Merkle opening as one whole path per query.
-/// It is what a prover needs to prove this verification in turn.
+/// What a verification of a circuit's proof read and derived: what a prover needs to prove that verification in turn.
+#[derive(Clone, Debug)]
+pub struct CircuitRead {
+    /// The proof's scalars, in transcript order.
+    pub scalars: Vec<E>,
+    /// Every Merkle opening as one whole path per query, a level of WHIR each.
+    pub openings: Vec<Vec<MerklePath>>,
+    /// The batched claim WHIR starts from.
+    pub whir_target: E,
+}
+
+/// Verify as `verify_circuit_with_iv` does, and return what the walk read and derived.
 ///
 /// # Errors
 ///
@@ -170,7 +179,7 @@ pub fn read_circuit_with_iv(
     iv: Digest,
     public_input: &[u8; 32],
     proof: &[u8],
-) -> Result<crate::Read, VerifierError> {
+) -> Result<CircuitRead, VerifierError> {
     require(circuit.validate().is_ok(), VerifierError::CircuitShape)?;
     let layout = CircuitLayout::new(circuit)?;
     let mut transcript = Transcript::new(proof, iv, Digest(*public_input), true);
@@ -318,7 +327,7 @@ pub fn read_circuit_with_iv(
     stack_claims.push(ood);
     let rate = usize::try_from(rate.c0).map_err(|_| VerifierError::PcsInverseRate)?;
     let lanes = crate::layout::committed_lanes(layout.placed_words, layout.stack_log);
-    verify_stacked_opening(
+    let whir_target = stacked_opening(
         &mut transcript,
         root,
         layout.stack_log,
@@ -327,7 +336,12 @@ pub fn read_circuit_with_iv(
         grind,
         &stack_claims,
     )?;
-    transcript.finish()
+    let read = transcript.finish()?;
+    Ok(CircuitRead {
+        scalars: read.scalars,
+        openings: read.openings,
+        whir_target,
+    })
 }
 
 #[cfg(test)]

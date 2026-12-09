@@ -1,15 +1,18 @@
 //! WHIR's levels in the node: what a level reads, the queries it cuts from its challenges, and each query's leaf and
 //! Merkle path to the level's root.
 //!
-//! A level row walks its folds and its out-of-domain sample (through `skip`, until they have tables), reads the
-//! next level's root, and hands its queries to the bit rows.
+//! A fold row is one fold: the four scalars it reads, its two challenges, and the claim it leaves.
+//! A level row calls its folds, walks its out-of-domain sample (through `skip`, until it has tables), reads the next
+//! level's root, and hands its queries to the bit rows.
 //! A bit row is one challenge the queries are cut from: its 128 bits, pushed one by one to whoever reads them.
 //! A query row takes its position's bits from them, a path row a bit a level, and the leaf rows hash the leaf the
 //! path starts from.
 //! A query's path ends in a digest the query row compares with the level's root.
 //!
-//! What a query's leaf folds to is not checked yet, nor are a level's query count, word count and domain: they are
-//! free values of the level row until the shape table and the fold tables bind them.
+//! What a query's leaf folds to is not checked yet, so the claim a level hands the next is a free value, as is the
+//! claim the first level starts from.
+//! Nor are a level's query count, word count and domain checked: they are free values of the level row until the
+//! shape table binds them.
 
 use keccak256::STATE_LANES;
 use verifier::circuit::{
@@ -18,7 +21,7 @@ use verifier::circuit::{
 };
 use verifier::{E, K, MerklePath};
 
-use super::ext::Ext;
+use super::ext::{Ext, define};
 use super::skip::{LevelScript, Skip};
 use super::transcript::{Grind, Sponge, Tr};
 use super::{Bus, Trace, g_inv, next_ids, row_ids};
@@ -36,6 +39,30 @@ const READ: usize = 16;
 const DIGEST: usize = 4;
 /// Blocks of a leaf of 64 words, and of one of 32.
 const BLOCKS: [u64; 2] = [2, 4];
+/// Folds of a level after the first, and of the first.
+const FOLDS: [usize; 2] = [verifier::SUBSEQUENT_FOLDING_FACTOR, verifier::INITIAL_FOLDING_FACTOR];
+/// Scalars a fold reads.
+const FOLD_SCALARS: usize = 4;
+
+/// The folds' table: a row a fold.
+#[derive(Clone, Debug)]
+pub struct Folds {
+    /// Its index among the circuit's tables.
+    pub table: usize,
+    claim: Ext,
+    sid: Expr,
+    cid: Expr,
+    cnt: Expr,
+    ret: Expr,
+    act: Expr,
+    cont: Expr,
+    last: Expr,
+    scalars: [Ext; FOLD_SCALARS],
+    alpha: Ext,
+    beta: Ext,
+    products: [Ext; 3],
+    claim_next: Ext,
+}
 
 /// The levels' table.
 #[derive(Clone, Debug)]
@@ -47,13 +74,19 @@ pub struct Levels {
     left: Expr,
     root: [Expr; DIGEST],
     first: Expr,
+    claim: Ext,
     ret: Expr,
     act: Expr,
     cont: Expr,
     last: Expr,
-    entries: [Expr; 4],
+    entries: [Expr; 5],
     counts: [Expr; 3],
+    folds: Expr,
+    claim_folded: Ext,
+    /// The folds' challenges, `alpha` then `beta`, by how many folds follow.
+    challenges: [[Ext; 2]; FOLDS[1]],
     after_folds: [Expr; 2],
+    after_poly: [Expr; 2],
     next_root: [Ext; 2],
     after_middle: [Expr; 2],
     queries: Expr,
@@ -61,6 +94,7 @@ pub struct Levels {
     depth: Expr,
     after_queries: [Expr; 2],
     after_tail: [Expr; 2],
+    claim_next: Ext,
 }
 
 /// The bit rows' table: a row a challenge.
@@ -155,6 +189,8 @@ pub struct Leaves {
 pub struct Whir {
     /// The levels.
     pub levels: Levels,
+    /// The folds.
+    pub folds: Folds,
     /// The challenges the queries are cut from.
     pub bits: Bits,
     /// The queries.
@@ -170,30 +206,33 @@ fn c(channel: K) -> Expr {
 }
 
 impl Whir {
-    /// The five tables, their rows `rows` in the order levels, bits, queries, paths, leaves.
+    /// The six tables, their rows `rows` in the order levels, bits, queries, paths, leaves, folds.
     pub fn build(
         tables: &mut Vec<TableKind>,
         shared: &SharedChannels,
         bus: &Bus,
         requests: &mut Requests,
-        rows: [Count; 5],
+        rows: [Count; 6],
     ) -> Self {
-        let [levels, bits, queries, paths, leaves] = rows;
+        let [levels, bits, queries, paths, leaves, folds] = rows;
         Self {
             levels: Levels::build(tables, bus, levels),
             bits: Bits::build(tables, bus, bits),
             queries: Queries::build(tables, shared, bus, queries),
             paths: Paths::build(tables, shared, bus, requests, paths),
             leaves: Leaves::build(tables, shared, bus, requests, leaves),
+            folds: Folds::build(tables, bus, folds),
         }
     }
 
-    /// Walk WHIR's levels for the caller `ret`, from the commitment's root `root`: `script` says what each level
-    /// reads, and `openings` holds each level's queries' paths, as the native verifier read them.
+    /// Walk WHIR's levels for the caller `ret`, from the commitment's root `root` and the batched claim `claim`:
+    /// `script` says what each level reads, and `openings` holds each level's queries' paths, as the native verifier
+    /// read them.
     ///
     /// # Panics
     ///
-    /// If a query is not the position the native verifier opened, or a path does not reach its level's root.
+    /// If a query is not the position the native verifier opened, a path does not reach its level's root, or a query
+    /// of the last level does not fold to the final polynomial's value.
     #[allow(clippy::too_many_arguments)]
     pub fn walk(
         &self,
@@ -206,11 +245,14 @@ impl Whir {
         script: &[LevelScript],
         openings: &[Vec<MerklePath>],
         mut root: [u64; DIGEST],
+        mut claim: E,
         ret: u64,
     ) {
         assert_eq!(script.len(), openings.len(), "an opening a level");
         let lv = &self.levels;
         for (level, (l, paths)) in script.iter().zip(openings).enumerate() {
+            let level0 = level == 0;
+            assert_eq!(l.rounds, FOLDS[usize::from(level0)], "six folds, then four a level");
             let id = gpow(trace.len(lv.table) as u64).0;
             let mut row = trace.row(lv.table);
             row.set(&lv.sid, sponge.sid());
@@ -219,7 +261,8 @@ impl Whir {
             for (column, &lane) in lv.root.iter().zip(&root) {
                 row.set(column, lane);
             }
-            row.set(&lv.first, u64::from(level == 0));
+            row.set(&lv.first, u64::from(level0));
+            row.set_ext(&lv.claim, claim);
             row.set(&lv.ret, ret);
             row.set(&lv.act, 1);
             row.set(&lv.cont, u64::from(l.root));
@@ -229,12 +272,29 @@ impl Whir {
                 row.set(&columns[1], sponge.cid());
             };
 
-            // The folds, the next root, the out-of-domain sample.
-            row.set(&lv.entries[0], gpow(trace.len(skip.table) as u64).0);
-            row.set(&lv.counts[0], gpow(l.folds.len() as u64).0);
-            skip.walk(tr, grind, trace, sponge, next, &l.folds, id, 1);
+            // The folds: each leaves a claim and its two challenges.
+            row.set(&lv.entries[0], gpow(trace.len(self.folds.table) as u64).0);
+            row.set(&lv.folds, gpow(l.rounds as u64).0);
+            let rounds = self
+                .folds
+                .walk(tr, grind, trace, sponge, next, &mut claim, l.rounds, id);
+            row.set_ext(&lv.claim_folded, claim);
+            for (follow, &(alpha, beta)) in rounds.iter().rev().enumerate() {
+                row.set_ext(&lv.challenges[follow][0], alpha);
+                row.set_ext(&lv.challenges[follow][1], beta);
+            }
             counters(&mut row, &lv.after_folds, sponge);
+
+            // The final polynomial on the last level; elsewhere the next root and the out-of-domain sample.
+            let mut poly = Vec::new();
+            if !l.root {
+                row.set(&lv.entries[1], gpow(trace.len(skip.table) as u64).0);
+                row.set(&lv.counts[0], gpow(l.poly.len() as u64).0);
+                poly = skip.walk(tr, grind, trace, sponge, next, &l.poly, id, 4);
+            }
+            counters(&mut row, &lv.after_poly, sponge);
             let mut next_root = root;
+            let mut middle = Vec::new();
             if l.root {
                 for (half, column) in lv.next_root.iter().enumerate() {
                     let value = next();
@@ -242,9 +302,9 @@ impl Whir {
                     row.set_ext(column, value);
                     next_root[2 * half..2 * half + 2].copy_from_slice(&[value.c0, value.c1]);
                 }
-                row.set(&lv.entries[1], gpow(trace.len(skip.table) as u64).0);
+                row.set(&lv.entries[2], gpow(trace.len(skip.table) as u64).0);
                 row.set(&lv.counts[1], gpow(l.middle.len() as u64).0);
-                skip.walk(tr, grind, trace, sponge, next, &l.middle, id, 2);
+                middle = skip.walk(tr, grind, trace, sponge, next, &l.middle, id, 2);
             }
             counters(&mut row, &lv.after_middle, sponge);
 
@@ -253,16 +313,41 @@ impl Whir {
             row.set(&lv.queries, gpow(l.count as u64).0);
             row.set(&lv.per_word, gpow(per_word as u64).0);
             row.set(&lv.depth, gpow(l.depth as u64).0);
-            row.set(&lv.entries[2], gpow(trace.len(self.bits.table) as u64).0);
+            row.set(&lv.entries[3], gpow(trace.len(self.bits.table) as u64).0);
             assert_eq!(paths.len(), l.count, "a path a query");
-            self.walk_queries(tr, grind, trace, sponge, next, l, paths, root, level == 0, id);
+            self.walk_queries(tr, grind, trace, sponge, next, l, paths, root, level0, id);
             counters(&mut row, &lv.after_queries, sponge);
 
             // `lambda`, or the last level's sumcheck.
-            row.set(&lv.entries[3], gpow(trace.len(skip.table) as u64).0);
+            row.set(&lv.entries[4], gpow(trace.len(skip.table) as u64).0);
             row.set(&lv.counts[2], gpow(l.tail.len() as u64).0);
-            skip.walk(tr, grind, trace, sponge, next, &l.tail, id, 3);
+            let tail = skip.walk(tr, grind, trace, sponge, next, &l.tail, id, 3);
             counters(&mut row, &lv.after_tail, sponge);
+
+            // What the queries fold to, on the values: the claim the next level starts from, or on the last level
+            // the final polynomial's value at each query.
+            let subspace = verifier::Subspace::new(l.mu);
+            let folded = |path: &MerklePath| {
+                let x = K(path.leaf_index);
+                (fold_row(lanes_of(&path.leaf, level0), x, &rounds), subspace.at(x))
+            };
+            if l.root {
+                let (high, ood_value, lambda) = (&middle[..l.rounds], middle[middle.len() - 1], tail[0]);
+                let mut batched = E::ZERO;
+                let mut weight = E::ONE;
+                for path in paths {
+                    let (value, what) = folded(path);
+                    batched += weight * (value + novel_eval(high, &what) * what[l.mu]);
+                    weight *= lambda;
+                }
+                claim += lambda * ood_value + lambda * lambda * batched;
+                row.set_ext(&lv.claim_next, claim);
+            } else {
+                for path in paths {
+                    let (value, what) = folded(path);
+                    assert_eq!(value, novel_eval(&poly, &what), "a query of the final polynomial");
+                }
+            }
             trace.push(lv.table, row);
             root = next_root;
         }
@@ -413,28 +498,255 @@ impl Whir {
     }
 }
 
+/// The lanes a leaf's words are: a level-0 leaf's words reversed, a deeper leaf's two words a lane.
+fn lanes_of(leaf: &[K], level0: bool) -> Vec<E> {
+    if level0 {
+        leaf.iter().rev().map(|&word| E::from(word)).collect()
+    } else {
+        (leaf.as_chunks::<2>().0.iter())
+            .map(|&[c0, c1]| E::new(c0.0, c1.0))
+            .collect()
+    }
+}
+
+/// A row of lanes folded by a level's rounds at the query `x`: the native verifier's `fold_row`.
+fn fold_row(mut values: Vec<E>, x: K, rounds: &[(E, E)]) -> E {
+    for &(alpha, beta) in rounds {
+        let (affine, half) = (alpha + beta * x, values.len() / 2);
+        for i in 0..half {
+            values[i] = values[2 * i + 1] + affine * values[2 * i];
+        }
+        values.truncate(half);
+    }
+    assert_eq!(values.len(), 1, "a round a lane variable");
+    values[0]
+}
+
+/// A polynomial in the novel basis at the point whose subspace values are `what`: the native `novel_eval`.
+fn novel_eval(coefficients: &[E], what: &[K]) -> E {
+    let mut basis = vec![K(1)];
+    for &value in what {
+        if basis.len() >= coefficients.len() {
+            break;
+        }
+        let doubled: Vec<K> = basis.iter().map(|&b| b * value).collect();
+        basis.extend(doubled);
+    }
+    assert!(
+        basis.len() >= coefficients.len(),
+        "a subspace value a bit of the indices"
+    );
+    (coefficients.iter().zip(basis)).fold(E::ZERO, |acc, (&c, b)| acc + c * b)
+}
+
+impl Folds {
+    fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
+        let mut t = TableBuilder::new("node whir folds", rows);
+        let claim = Ext::committed(&mut t, "claim");
+        let [sid, cid, cnt, ret, act] = ["sid", "cid", "cnt", "ret", "act"].map(|name| t.committed(name));
+        let [cont, last] = ["cont", "last"].map(|name| t.boolean(name));
+        let scalars: [Ext; FOLD_SCALARS] = ["u0", "w", "c0", "c1"].map(|name| Ext::committed(&mut t, name));
+        let alpha = Ext::committed(&mut t, "alpha");
+        let beta = Ext::committed(&mut t, "beta");
+        let [u0, w, c0, c1] = &scalars;
+        // `u0 + beta c0 + alpha (u0 + claim + alpha w + beta (c0 + c1))`.
+        let products = [
+            define(&mut t, "beta c0", &beta.times(c0)),
+            define(&mut t, "alpha w", &alpha.times(w)),
+            define(&mut t, "beta (c0 + c1)", &beta.times(&c0.plus(c1))),
+        ];
+        let inner = u0.plus(&claim).plus(&products[1]).plus(&products[2]);
+        let claim_next = define(&mut t, "claim'", &u0.plus(&products[0]).plus(&alpha.times(&inner)));
+        t.constrain(&(&last * &(cnt.clone() + gpow(1))));
+
+        let id = t.structure("id", row_ids(0, 1));
+        let next_id = t.structure("next id", next_ids());
+        t.pull(
+            "whir fold: state",
+            [
+                vec![c(bus.fd_wire), id],
+                claim.coords().to_vec(),
+                vec![sid.clone(), cid.clone(), cnt.clone(), ret.clone(), act.clone()],
+            ]
+            .concat(),
+        );
+        for (i, scalar) in scalars.iter().enumerate() {
+            t.pull(
+                format!("whir fold: scalar {i}"),
+                [vec![c(bus.scalar), &sid * gpow(i as u64)], scalar.coords().to_vec()].concat(),
+            );
+        }
+        // The fold grind's nonce follows the scalars; `alpha` is the challenge its permutation gives.
+        let sid_next = &sid * gpow(FOLD_SCALARS as u64 + 1);
+        t.pull(
+            "whir fold: alpha",
+            [
+                vec![c(bus.challenge), cid.clone(), sid_next.clone()],
+                alpha.coords().to_vec(),
+                vec![c(gpow(u64::from(verifier::FOLD_GRINDING_BITS)))],
+            ]
+            .concat(),
+        );
+        t.pull(
+            "whir fold: beta",
+            [
+                vec![c(bus.challenge), &cid * gpow(1), sid_next.clone()],
+                beta.coords().to_vec(),
+                vec![Expr::one()],
+            ]
+            .concat(),
+        );
+        // The level reads the challenges, each named by the folds that follow it.
+        t.push(
+            "whir fold: challenges",
+            [
+                vec![c(bus.fd_chal), ret.clone(), cnt.clone()],
+                alpha.coords().to_vec(),
+                beta.coords().to_vec(),
+            ]
+            .concat(),
+        );
+        let after = vec![sid_next, &cid * gpow(2)];
+        t.flush(
+            Direction::Push,
+            "whir fold: next state".into(),
+            [
+                vec![c(bus.fd_wire), next_id],
+                claim_next.coords().to_vec(),
+                after.clone(),
+                vec![&cnt * g_inv(), ret.clone(), act.clone()],
+            ]
+            .concat(),
+            Some(&cont),
+        );
+        t.flush(
+            Direction::Push,
+            "whir fold: return".into(),
+            [vec![c(bus.fd_ret), ret.clone()], claim_next.coords().to_vec(), after].concat(),
+            Some(&last),
+        );
+        let table = tables.len();
+        tables.push(t.build());
+        Self {
+            table,
+            claim,
+            sid,
+            cid,
+            cnt,
+            ret,
+            act,
+            cont,
+            last,
+            scalars,
+            alpha,
+            beta,
+            products,
+            claim_next,
+        }
+    }
+
+    /// Walk `rounds` folds from `claim` for the level `ret`: the claim past them, and each fold's `alpha` and `beta`.
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        &self,
+        tr: &Tr,
+        grind: &Grind,
+        trace: &mut Trace,
+        sponge: &mut Sponge,
+        next: &mut dyn FnMut() -> E,
+        claim: &mut E,
+        rounds: usize,
+        ret: u64,
+    ) -> Vec<(E, E)> {
+        let mut challenges = Vec::with_capacity(rounds);
+        for round in 0..rounds {
+            let left = rounds - round;
+            let mut row = trace.row(self.table);
+            row.set_ext(&self.claim, *claim);
+            row.set(&self.sid, sponge.sid());
+            row.set(&self.cid, sponge.cid());
+            row.set(&self.cnt, gpow(left as u64).0);
+            row.set(&self.ret, ret);
+            row.set(&self.act, 1);
+            row.set(&self.cont, u64::from(left > 1));
+            row.set(&self.last, u64::from(left == 1));
+            let scalars: [E; FOLD_SCALARS] = std::array::from_fn(|_| {
+                let value = next();
+                tr.absorb(grind, trace, sponge, value, false);
+                value
+            });
+            let [u0, w, c0, c1] = scalars;
+            let nonce = next();
+            let alpha = tr.grind(grind, trace, sponge, nonce, verifier::FOLD_GRINDING_BITS);
+            let beta = tr.challenge(grind, trace, sponge);
+            let products = [beta * c0, alpha * w, beta * (c0 + c1)];
+            *claim = u0 + products[0] + alpha * (u0 + *claim + products[1] + products[2]);
+            for (column, &value) in self.scalars.iter().zip(&scalars) {
+                row.set_ext(column, value);
+            }
+            row.set_ext(&self.alpha, alpha);
+            row.set_ext(&self.beta, beta);
+            for (column, &value) in self.products.iter().zip(&products) {
+                row.set_ext(column, value);
+            }
+            row.set_ext(&self.claim_next, *claim);
+            trace.push(self.table, row);
+            challenges.push((alpha, beta));
+        }
+        challenges
+    }
+}
+
 impl Levels {
+    #[allow(clippy::too_many_lines)]
     fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
         let mut t = TableBuilder::new("node whir levels", rows);
-        let [sid, cid, left, first, ret, act, queries, per_word, depth] = [
-            "sid", "cid", "left", "first", "ret", "act", "queries", "per word", "depth",
+        let [sid, cid, left, ret, act, queries, per_word, depth, folds] = [
+            "sid", "cid", "left", "ret", "act", "queries", "per word", "depth", "folds",
         ]
         .map(|name| t.committed(name));
         let root: [Expr; DIGEST] = t.committed_array("root");
-        let [cont, last] = ["cont", "last"].map(|name| t.boolean(name));
-        let entries: [Expr; 4] = t.committed_array("entry");
+        let [first, cont, last] = ["first", "cont", "last"].map(|name| t.boolean(name));
+        let claim = Ext::committed(&mut t, "claim");
+        let claim_folded = Ext::committed(&mut t, "claim folded");
+        let claim_next = Ext::committed(&mut t, "claim next");
+        let challenges: [[Ext; 2]; FOLDS[1]] = std::array::from_fn(|follow| {
+            ["alpha", "beta"].map(|name| Ext::committed(&mut t, &format!("{name} {follow}")))
+        });
+        let entries: [Expr; 5] = t.committed_array("entry");
         let counts: [Expr; 3] = t.committed_array("count");
         let pair =
             |t: &mut TableBuilder, name: &str| [t.committed(format!("sid {name}")), t.committed(format!("cid {name}"))];
         let after_folds = pair(&mut t, "folds");
+        let after_poly = pair(&mut t, "poly");
         let next_root: [Ext; 2] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("next root {i}")));
         let after_middle = pair(&mut t, "middle");
         let after_queries = pair(&mut t, "queries");
         let after_tail = pair(&mut t, "tail");
-        // The last level is the row its counter ends on; it reads no next root and no out-of-domain sample.
+        let idle = |e: &Expr| &act + e;
+
+        // The first level folds six times, the others four.
+        let [narrow, wide] = FOLDS.map(|folds| gpow(folds as u64));
+        t.constrain(&(&(&(&act * narrow) + &(&first * (narrow + wide))) + &folds));
+        for pair in &challenges[FOLDS[0]..] {
+            for value in pair.iter().flat_map(Ext::coords) {
+                t.constrain(&(&idle(&first) * &value));
+            }
+        }
+        // The last level is the row its counter ends on. It reads the final polynomial where the others read the
+        // next root and the out-of-domain sample, and hands no claim on.
         t.constrain(&(&last * &(left.clone() + gpow(1))));
-        t.constrain(&(&last * &(&after_middle[0] + &after_folds[0])));
-        t.constrain(&(&last * &(&after_middle[1] + &after_folds[1])));
+        for i in 0..2 {
+            t.constrain(&(&cont * &(&after_poly[i] + &after_folds[i])));
+            t.constrain(&(&last * &(&after_middle[i] + &after_poly[i])));
+        }
+        t.constrain(&(&cont * &entries[1]));
+        t.constrain(&(&cont * &counts[0]));
+        t.constrain(&(&last * &entries[2]));
+        t.constrain(&(&last * &counts[1]));
+        for value in next_root.iter().chain([&claim_next]).flat_map(Ext::coords) {
+            t.constrain(&(&last * &value));
+        }
 
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
@@ -443,17 +755,59 @@ impl Levels {
             [
                 vec![c(bus.lv_wire), id.clone(), sid.clone(), cid.clone(), left.clone()],
                 root.to_vec(),
-                vec![first.clone(), ret.clone(), act.clone()],
+                vec![first.clone()],
+                claim.coords().to_vec(),
+                vec![ret.clone(), act.clone()],
             ]
             .concat(),
         );
+        // The folds, from the level's claim.
         t.push(
             "whir level: folds",
-            Skip::call(bus, &entries[0], sid.clone(), cid.clone(), counts[0].clone(), &id, 1),
+            [
+                vec![c(bus.fd_wire), entries[0].clone()],
+                claim.coords().to_vec(),
+                vec![sid.clone(), cid.clone(), folds.clone(), id.clone(), Expr::one()],
+            ]
+            .concat(),
         );
         t.pull(
             "whir level: folds return",
-            Skip::returned(bus, &id, 1, &after_folds[0], &after_folds[1]),
+            [
+                vec![c(bus.fd_ret), id.clone()],
+                claim_folded.coords().to_vec(),
+                after_folds.to_vec(),
+            ]
+            .concat(),
+        );
+        for (follow, pair) in challenges.iter().enumerate() {
+            let tuple = [
+                vec![c(bus.fd_chal), id.clone(), c(gpow(follow as u64 + 1))],
+                pair.iter().flat_map(Ext::coords).collect(),
+            ]
+            .concat();
+            let gate = (follow >= FOLDS[0]).then_some(&first);
+            t.flush(Direction::Pull, format!("whir level: challenges {follow}"), tuple, gate);
+        }
+        t.flush(
+            Direction::Push,
+            "whir level: final polynomial".into(),
+            Skip::call(
+                bus,
+                &entries[1],
+                after_folds[0].clone(),
+                after_folds[1].clone(),
+                counts[0].clone(),
+                &id,
+                4,
+            ),
+            Some(&last),
+        );
+        t.flush(
+            Direction::Pull,
+            "whir level: final polynomial return".into(),
+            Skip::returned(bus, &id, 4, &after_poly[0], &after_poly[1]),
+            Some(&last),
         );
         for (half, value) in next_root.iter().enumerate() {
             t.flush(
@@ -472,7 +826,7 @@ impl Levels {
             "whir level: middle".into(),
             Skip::call(
                 bus,
-                &entries[1],
+                &entries[2],
                 &after_folds[0] * gpow(2),
                 after_folds[1].clone(),
                 counts[1].clone(),
@@ -493,7 +847,7 @@ impl Levels {
             [
                 vec![
                     c(bus.bt_wire),
-                    entries[2].clone(),
+                    entries[3].clone(),
                     after_middle[0].clone(),
                     after_middle[1].clone(),
                     queries.clone(),
@@ -518,7 +872,7 @@ impl Levels {
             "whir level: tail",
             Skip::call(
                 bus,
-                &entries[3],
+                &entries[4],
                 after_queries[0].clone(),
                 after_queries[1].clone(),
                 counts[2].clone(),
@@ -542,7 +896,9 @@ impl Levels {
                     &left * g_inv(),
                 ],
                 next_root.iter().flat_map(Ext::coords).collect(),
-                vec![Expr::zero(), ret.clone(), act.clone()],
+                vec![Expr::zero()],
+                claim_next.coords().to_vec(),
+                vec![ret.clone(), act.clone()],
             ]
             .concat(),
             Some(&cont),
@@ -562,13 +918,18 @@ impl Levels {
             left,
             root,
             first,
+            claim,
             ret,
             act,
             cont,
             last,
             entries,
             counts,
+            folds,
+            claim_folded,
+            challenges,
             after_folds,
+            after_poly,
             next_root,
             after_middle,
             queries,
@@ -576,6 +937,7 @@ impl Levels {
             depth,
             after_queries,
             after_tail,
+            claim_next,
         }
     }
 }
