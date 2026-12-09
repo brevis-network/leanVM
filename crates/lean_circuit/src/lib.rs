@@ -8,6 +8,7 @@
 //! The programs are circuits of their own, each with the witness it takes: leanXMSS, leanSPHINCS and leanDA.
 
 mod check;
+pub mod node;
 pub mod programs;
 mod prove;
 // Not built on this branch yet: written against the proof format and the leanXMSS of an older main.

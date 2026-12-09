@@ -1,0 +1,890 @@
+//! The recursion node as loop tables: the verifier of a child's proof, each table one kind of step of it, the
+//! child's shape a matter of how many rows each loop takes.
+//!
+//! This is the first chain of it (`DESIGN-NOTES.md`, section 9): a child's transcript, its commitment and
+//! out-of-domain sample, and the bus's GKR.
+//! The rest of the verifier comes after, phase by phase.
+//!
+//! **It is not a sound verifier yet.** The child's shape (its stack's variables, its bus's depth) and its
+//! Fiat-Shamir IV are free values of the child's row until the shape table binds them, and nothing after the GKR is
+//! checked.
+//! It is here to test the mechanism, counts that are data, and to measure what a row of each loop costs.
+//!
+//! The node is one kind of circuit: its parameters are its tables' rows, and one key takes children of every size.
+
+mod ext;
+mod gkr;
+mod transcript;
+
+use keccak256::STATE_LANES;
+use verifier::circuit::{
+    CallOutput, Channels, Circuit, CircuitKind, Count, Direction, Expr, KeccakSpec, Recipe, TableBuilder, TableKind,
+    gpow, keccak_call, keccak_component_kind, keccak_inputs, keccak_output_part,
+};
+use verifier::{E, K};
+
+use self::ext::{Ext, Row, assert_eq};
+use self::gkr::{Layers, Rounds};
+use self::transcript::{Grind, Sponge, Tr};
+use crate::programs::common::{Requests, SharedChannels, bytes_of, lanes, one_block_expr, one_block_lanes, row_ids};
+use crate::witness::{CircuitWitness, KeccakCall};
+
+/// The log of the identifiers a child keeps to itself on a channel: its scalars, its challenges, its points'
+/// coordinates.
+const CHILD_RANGE_LOG: u32 = 32;
+/// Challenges the bus draws after its grind's: the rest of its weights, then `beta`.
+const BUS_SAMPLES: u64 = 1 << verifier::layout::BUS_BITS;
+
+/// `g^-1`: a counter's step down.
+fn g_inv() -> K {
+    gpow(u64::MAX - 1)
+}
+
+/// The identifier of the row after: `g^(z + 1)`.
+fn next_ids() -> Recipe {
+    row_ids(1, 1)
+}
+
+/// The channels the node's tables talk on.
+#[derive(Clone, Copy, Debug)]
+pub struct Bus {
+    /// A transcript's scalars, by index.
+    scalar: K,
+    /// A transcript's challenges, by index and by the scalars absorbed before.
+    challenge: K,
+    /// The transcript rows' state, and the end of a transcript.
+    tr_wire: K,
+    tr_end: K,
+    /// A grind's ticket: the call whose third lane is a proof of work.
+    grind: K,
+    /// The sampling loop's state and return.
+    sm_wire: K,
+    sm_ret: K,
+    /// The GKR's layers and rounds.
+    gl_wire: K,
+    gl_ret: K,
+    gr_wire: K,
+    gr_ret: K,
+    /// The coordinates of the GKR's points, by index.
+    point: K,
+    /// The loop that takes the last point, until the phases after the GKR do.
+    zs_wire: K,
+    zs_ret: K,
+    /// A child's IV and public input, from the statement.
+    child: K,
+}
+
+/// The rows a witness walk fills, table by table, and the calls it makes.
+#[derive(Clone, Debug)]
+pub struct Trace {
+    widths: Vec<usize>,
+    rows: Vec<Vec<Row>>,
+    keccak: Vec<KeccakCall>,
+}
+
+impl Trace {
+    fn new(widths: Vec<usize>) -> Self {
+        Self {
+            rows: vec![Vec::new(); widths.len()],
+            widths,
+            keccak: Vec::new(),
+        }
+    }
+
+    /// A row of `table`, zero everywhere, not yet in it.
+    fn row(&self, table: usize) -> Row {
+        Row::new(self.widths[table])
+    }
+
+    /// Append a row to `table`; its index.
+    fn push(&mut self, table: usize, row: Row) -> usize {
+        self.rows[table].push(row);
+        self.rows[table].len() - 1
+    }
+
+    /// The rows `table` holds so far: the index of its next row.
+    fn len(&self, table: usize) -> usize {
+        self.rows[table].len()
+    }
+
+    fn row_mut(&mut self, table: usize, row: usize) -> &mut Row {
+        &mut self.rows[table][row]
+    }
+
+    /// Record a call of the Keccak component and return its output.
+    fn call(&mut self, req: u64, input: [u64; STATE_LANES], wide: bool, full: bool) -> [u64; STATE_LANES] {
+        let mut output = input;
+        keccak256::keccak_f(&mut output);
+        self.keccak.push(KeccakCall {
+            req,
+            input,
+            wide,
+            full,
+            output,
+        });
+        output
+    }
+
+    fn calls(&self) -> usize {
+        self.keccak.len()
+    }
+
+    fn call_mut(&mut self, call: usize) -> &mut KeccakCall {
+        &mut self.keccak[call]
+    }
+}
+
+/// A loop of one counter: its state columns.
+#[derive(Clone, Debug)]
+struct Loop {
+    table: usize,
+    cnt: Expr,
+    ret: Expr,
+    act: Expr,
+    cont: Expr,
+    last: Expr,
+}
+
+/// The sampling loop: a row draws one challenge. Its values are not read yet.
+#[derive(Clone, Debug)]
+struct Samples {
+    at: Loop,
+    sid: Expr,
+    cid: Expr,
+    tag: Expr,
+    value: Ext,
+}
+
+/// The loop that takes a point's coordinates off the point channel.
+#[derive(Clone, Debug)]
+struct Sink {
+    at: Loop,
+    rd: Expr,
+    value: Ext,
+}
+
+/// A child's row: its first permutation, what it reads before the GKR, and the calls of the loops.
+#[derive(Clone, Debug)]
+struct Child {
+    table: usize,
+    requests: u64,
+    iv: [Expr; 4],
+    public: [Expr; 4],
+    init_out: Ext,
+    act: Expr,
+    stack: Expr,
+    depth: Expr,
+    bus_bits: Expr,
+    rate: Ext,
+    root: [Ext; 2],
+    ood_first: Ext,
+    ood_value: Ext,
+    weight_first: Ext,
+    shared: Ext,
+    count: Ext,
+    count_inv: Ext,
+    entries: [Expr; 5],
+    cid_ood: Expr,
+    cid_bus: Expr,
+    sid_end: Expr,
+    cid_end: Expr,
+    values: [Ext; 3],
+    point: Expr,
+}
+
+/// The node's statement: one row that hashes the child's IV and public input into the node's public input.
+#[derive(Clone, Debug)]
+struct Statement {
+    table: usize,
+    request: u64,
+    iv: [Expr; 4],
+    public: [Expr; 4],
+    output: [Expr; 16],
+}
+
+/// The seed of the node's statement.
+fn statement_seed() -> [u64; 4] {
+    lanes(&keccak256::hash(b"leanCircuit node v0"))
+}
+
+/// The node: its kind, which reads no child's size, and its tables' columns.
+#[derive(Clone, Debug)]
+pub struct Node {
+    /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round and sink tables.
+    pub kind: CircuitKind,
+    /// The rate a child's proof must announce.
+    pub log_inv_rate: usize,
+    statement: Statement,
+    child: Child,
+    tr: Tr,
+    grind: Grind,
+    samples: Samples,
+    layers: Layers,
+    rounds: Rounds,
+    sink: Sink,
+}
+
+/// A child of the node: its proof, and what the proof names.
+#[derive(Clone, Copy, Debug)]
+pub struct ChildProof<'a> {
+    /// The IV the child's transcript starts from.
+    pub iv: verifier::Digest,
+    /// The child's public input.
+    pub public_input: [u8; 32],
+    /// The child's proof, from its first scalar.
+    pub proof: &'a [u8],
+    /// The variables of the child's stack.
+    pub stack_log: usize,
+    /// The depth of the child's bus.
+    pub bus_depth: usize,
+}
+
+/// A node's instance on its children: the circuit, its witness, its public input and its parameters.
+#[derive(Clone, Debug)]
+pub struct NodeInstance {
+    /// The parameters: the tables' rows.
+    pub params: Vec<u64>,
+    /// The circuit, the kind's instance at the parameters.
+    pub circuit: Circuit,
+    /// The witness.
+    pub witness: CircuitWitness,
+    /// The node's public input.
+    pub public: [u8; 32],
+}
+
+impl Node {
+    /// The node that takes children at rate `2^-log_inv_rate`.
+    pub fn new(log_inv_rate: usize) -> Self {
+        let mut channels = Channels::default();
+        let shared = SharedChannels::new(&mut channels);
+        let mut fresh = || channels.fresh();
+        let bus = Bus {
+            scalar: fresh(),
+            challenge: fresh(),
+            tr_wire: fresh(),
+            tr_end: fresh(),
+            grind: fresh(),
+            sm_wire: fresh(),
+            sm_ret: fresh(),
+            gl_wire: fresh(),
+            gl_ret: fresh(),
+            gr_wire: fresh(),
+            gr_ret: fresh(),
+            point: fresh(),
+            zs_wire: fresh(),
+            zs_ret: fresh(),
+            child: fresh(),
+        };
+        let mut requests = Requests::default();
+        let mut tables = Vec::new();
+        let rows = |param: usize| Count::Param(param);
+        let statement = Statement::build(&mut tables, &shared, &bus, &mut requests);
+        let child = Child::build(&mut tables, &shared, &bus, &mut requests, rows(0), log_inv_rate);
+        let tr = Tr::build(&mut tables, &shared, &bus, &mut requests, rows(1));
+        let grind = Grind::build(&mut tables, &shared, &bus, rows(2));
+        let samples = Samples::build(&mut tables, &bus, rows(3));
+        let layers = Layers::build(&mut tables, &bus, rows(4));
+        let rounds = Rounds::build(&mut tables, &bus, rows(5));
+        let sink = Sink::build(&mut tables, &bus, rows(6));
+        // The calls: the statement's, each child's first permutation, each transcript row's.
+        let keccak = tables.len();
+        tables.push(keccak_component_kind(&shared.keccak, rows(0) + rows(1) + 1));
+        let kind = CircuitKind {
+            name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
+            params: 7,
+            tables,
+            keccak: KeccakSpec {
+                table: keccak,
+                channels: shared.keccak,
+            },
+            public_channel: shared.public,
+        };
+        Self {
+            kind,
+            log_inv_rate,
+            statement,
+            child,
+            tr,
+            grind,
+            samples,
+            layers,
+            rounds,
+            sink,
+        }
+    }
+
+    /// The node's instance on one child: the walk of the child's proof up to the end of its GKR.
+    ///
+    /// # Panics
+    ///
+    /// If the child's proof fails a check the walk makes, or is cut short.
+    pub fn instance(&self, child: &ChildProof) -> NodeInstance {
+        let widths = self.kind.tables.iter().map(TableKind::width).collect();
+        let mut trace = Trace::new(widths);
+        let iv = child.iv.words();
+        let public = verifier::Digest(child.public_input).words();
+        self.walk(&mut trace, child, 0, iv, public);
+        let statement = self.statement.fill(&mut trace, iv, public);
+
+        let params: Vec<u64> = [
+            self.child.table,
+            self.tr.table,
+            self.grind.table,
+            self.samples.at.table,
+            self.layers.table,
+            self.rounds.table,
+            self.sink.at.table,
+        ]
+        .iter()
+        .map(|&t| trace.len(t) as u64)
+        .collect();
+        let circuit = self.kind.instantiate(&params).expect("a node its tables hold");
+        let mut witness = CircuitWitness::zeros(&circuit);
+        for (t, rows) in trace.rows.iter().enumerate() {
+            for (z, row) in rows.iter().enumerate() {
+                for (c, column) in witness.tables[t].columns.iter_mut().enumerate() {
+                    if !column.is_empty() {
+                        column[z] = row.0[c];
+                    }
+                }
+            }
+        }
+        witness.keccak = trace.keccak;
+        witness.finish_keccak(&circuit);
+        NodeInstance {
+            params,
+            circuit,
+            witness,
+            public: statement,
+        }
+    }
+
+    /// One child's rows: its row `z` of the child table, and the rows of every loop it calls.
+    fn walk(&self, trace: &mut Trace, child: &ChildProof, z: usize, iv: [u64; 4], public: [u64; 4]) {
+        let (tr, grind) = (&self.tr, &self.grind);
+        let c = &self.child;
+        let mut scalars = child.proof.as_chunks::<16>().0.iter().map(|bytes| {
+            let (c0, c1) = bytes.split_at(8);
+            E::new(
+                u64::from_le_bytes(c0.try_into().expect("eight bytes")),
+                u64::from_le_bytes(c1.try_into().expect("eight bytes")),
+            )
+        });
+        let mut next = move || scalars.next().expect("the child's proof is not cut short");
+        let id = gpow(z as u64).0;
+        let base = (z as u64) << CHILD_RANGE_LOG;
+        let mut row = trace.row(c.table);
+        row.set(&c.act, 1);
+        for (column, value) in c.iv.iter().zip(iv).chain(c.public.iter().zip(public)) {
+            row.set(column, value);
+        }
+        // The permutation of the IV and the public input, from the zero state.
+        let mut input = [0u64; STATE_LANES];
+        input[..4].copy_from_slice(&iv);
+        input[4..8].copy_from_slice(&public);
+        let init_req = gpow(c.requests + z as u64).0;
+        let state = trace.call(init_req, input, false, true);
+        row.set_ext(&c.init_out, E::new(state[0], state[1]));
+        let mut sponge = Sponge::new(tr, trace, base, state, init_req, id);
+        row.set(&c.entries[0], gpow(sponge.first_row as u64).0);
+
+        // The rate, the root, the out-of-domain point under its grind, and the value there.
+        let read = |trace: &mut Trace, sponge: &mut Sponge, next: &mut dyn FnMut() -> E| {
+            let value = next();
+            tr.absorb(grind, trace, sponge, value, false);
+            value
+        };
+        let rate = read(trace, &mut sponge, &mut next);
+        assert_eq!(rate, E::new(self.log_inv_rate as u64, 0), "the child's rate");
+        row.set_ext(&c.rate, rate);
+        for column in &c.root {
+            row.set_ext(column, read(trace, &mut sponge, &mut next));
+        }
+        assert!(
+            child.stack_log >= 2 && child.bus_depth > 3,
+            "a child of a circuit's size"
+        );
+        row.set(&c.stack, gpow(child.stack_log as u64 - 1).0);
+        row.set(&c.depth, gpow(child.bus_depth as u64).0);
+        let nonce = next();
+        let ood_first = tr.grind(grind, trace, &mut sponge, nonce, verifier::OOD_GRINDING_BITS);
+        row.set_ext(&c.ood_first, ood_first);
+        row.set(&c.entries[1], gpow(trace.len(self.samples.at.table) as u64).0);
+        self.samples
+            .walk(tr, grind, trace, &mut sponge, child.stack_log as u64 - 1, id, 1);
+        row.set(&c.cid_ood, sponge.cid());
+        row.set_ext(&c.ood_value, read(trace, &mut sponge, &mut next));
+
+        // The bus: its grind, its weights and `beta`, then the GKR from the trees' roots.
+        let bus_bits = child.bus_depth as u32 - 3;
+        row.set(&c.bus_bits, gpow(u64::from(bus_bits)).0);
+        let nonce = next();
+        let weight_first = tr.grind(grind, trace, &mut sponge, nonce, bus_bits);
+        row.set_ext(&c.weight_first, weight_first);
+        row.set(&c.entries[2], gpow(trace.len(self.samples.at.table) as u64).0);
+        self.samples.walk(tr, grind, trace, &mut sponge, BUS_SAMPLES, id, 2);
+        row.set(&c.cid_bus, sponge.cid());
+        let shared = read(trace, &mut sponge, &mut next);
+        let count = read(trace, &mut sponge, &mut next);
+        row.set_ext(&c.shared, shared);
+        row.set_ext(&c.count, count);
+        assert_ne!(count, E::ZERO, "the child's bus count");
+        row.set_ext(&c.count_inv, count.inv());
+        let end = self.layers.walk(
+            &self.rounds,
+            tr,
+            grind,
+            trace,
+            &mut sponge,
+            &mut next,
+            child.bus_depth,
+            [shared, shared, count],
+            base,
+            id,
+        );
+        row.set(&c.entries[3], end.entry);
+        row.set(&c.sid_end, sponge.sid());
+        row.set(&c.cid_end, sponge.cid());
+        for (column, &value) in c.values.iter().zip(&end.values) {
+            row.set_ext(column, value);
+        }
+        row.set(&c.point, gpow(end.point_exponent).0);
+        tr.finish(trace, &sponge);
+
+        // The last point, taken off its channel.
+        row.set(&c.entries[4], gpow(trace.len(self.sink.at.table) as u64).0);
+        self.sink.walk(trace, end.point_exponent, &end.point, id);
+        trace.push(c.table, row);
+    }
+}
+
+impl Loop {
+    /// The loop's own columns, in a table of `rows` rows.
+    fn columns(t: &mut TableBuilder) -> (Expr, Expr, Expr, Expr, Expr) {
+        let [cnt, ret, act] = ["cnt", "ret", "act"].map(|name| t.committed(name));
+        let [cont, last] = ["cont", "last"].map(|name| t.boolean(name));
+        // The loop ends on the row its counter reaches one, and nowhere else.
+        t.constrain(&(&last * &(cnt.clone() + gpow(1))));
+        (cnt, ret, act, cont, last)
+    }
+
+    /// Fill a row's loop columns: `left` rows are left, this one among them.
+    fn fill(&self, row: &mut Row, left: u64, ret: u64) {
+        row.set(&self.cnt, gpow(left).0);
+        row.set(&self.ret, ret);
+        row.set(&self.act, 1);
+        row.set(&self.cont, u64::from(left > 1));
+        row.set(&self.last, u64::from(left == 1));
+    }
+}
+
+impl Samples {
+    fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
+        let mut t = TableBuilder::new("node samples", rows);
+        let (cnt, ret, act, cont, last) = Loop::columns(&mut t);
+        let [sid, cid, tag] = ["sid", "cid", "tag"].map(|name| t.committed(name));
+        let value = Ext::committed(&mut t, "value");
+        let c = |channel: K| Expr::constant(channel);
+        let id = t.structure("id", row_ids(0, 1));
+        let next_id = t.structure("next id", next_ids());
+        let state = |id: Expr, cid: Expr, cnt: Expr| {
+            vec![
+                c(bus.sm_wire),
+                id,
+                sid.clone(),
+                cid,
+                cnt,
+                ret.clone(),
+                tag.clone(),
+                act.clone(),
+            ]
+        };
+        t.pull("samples: state", state(id, cid.clone(), cnt.clone()));
+        t.pull(
+            "samples: challenge",
+            [
+                vec![c(bus.challenge), cid.clone(), sid.clone()],
+                value.coords().to_vec(),
+                vec![act.clone()],
+            ]
+            .concat(),
+        );
+        t.flush(
+            Direction::Push,
+            "samples: next state".into(),
+            state(next_id, &cid * gpow(1), &cnt * g_inv()),
+            Some(&cont),
+        );
+        t.flush(
+            Direction::Push,
+            "samples: return".into(),
+            vec![c(bus.sm_ret), ret.clone(), tag.clone(), &cid * gpow(1)],
+            Some(&last),
+        );
+        let table = tables.len();
+        tables.push(t.build());
+        Self {
+            at: Loop {
+                table,
+                cnt,
+                ret,
+                act,
+                cont,
+                last,
+            },
+            sid,
+            cid,
+            tag,
+            value,
+        }
+    }
+
+    /// Draw `count` challenges for the caller `ret`, its call tagged `tag`.
+    #[allow(clippy::too_many_arguments)]
+    fn walk(&self, tr: &Tr, grind: &Grind, trace: &mut Trace, sponge: &mut Sponge, count: u64, ret: u64, tag: u64) {
+        for left in (1..=count).rev() {
+            let mut row = trace.row(self.at.table);
+            self.at.fill(&mut row, left, ret);
+            row.set(&self.sid, sponge.sid());
+            row.set(&self.cid, sponge.cid());
+            row.set(&self.tag, tag);
+            row.set_ext(&self.value, tr.challenge(grind, trace, sponge));
+            trace.push(self.at.table, row);
+        }
+    }
+}
+
+impl Sink {
+    fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
+        let mut t = TableBuilder::new("node point sink", rows);
+        let (cnt, ret, act, cont, last) = Loop::columns(&mut t);
+        let rd = t.committed("rd");
+        let value = Ext::committed(&mut t, "value");
+        let c = |channel: K| Expr::constant(channel);
+        let id = t.structure("id", row_ids(0, 1));
+        let next_id = t.structure("next id", next_ids());
+        let state = |id: Expr, rd: Expr, cnt: Expr| vec![c(bus.zs_wire), id, rd, cnt, ret.clone(), act.clone()];
+        t.pull("sink: state", state(id, rd.clone(), cnt.clone()));
+        t.pull(
+            "sink: coordinate",
+            [vec![c(bus.point), rd.clone()], value.coords().to_vec()].concat(),
+        );
+        t.flush(
+            Direction::Push,
+            "sink: next state".into(),
+            state(next_id, &rd * gpow(1), &cnt * g_inv()),
+            Some(&cont),
+        );
+        t.flush(
+            Direction::Push,
+            "sink: return".into(),
+            vec![c(bus.zs_ret), ret.clone()],
+            Some(&last),
+        );
+        let table = tables.len();
+        tables.push(t.build());
+        Self {
+            at: Loop {
+                table,
+                cnt,
+                ret,
+                act,
+                cont,
+                last,
+            },
+            rd,
+            value,
+        }
+    }
+
+    /// Take the coordinates of `point`, whose identifiers start at exponent `from`.
+    fn walk(&self, trace: &mut Trace, from: u64, point: &[E], ret: u64) {
+        for (k, &value) in point.iter().enumerate() {
+            let mut row = trace.row(self.at.table);
+            self.at.fill(&mut row, (point.len() - k) as u64, ret);
+            row.set(&self.rd, gpow(from + k as u64).0);
+            row.set_ext(&self.value, value);
+            trace.push(self.at.table, row);
+        }
+    }
+}
+
+impl Child {
+    #[allow(clippy::too_many_lines)]
+    fn build(
+        tables: &mut Vec<TableKind>,
+        shared: &SharedChannels,
+        bus: &Bus,
+        requests: &mut Requests,
+        rows: Count,
+        log_inv_rate: usize,
+    ) -> Self {
+        let base_req = requests.take();
+        let mut t = TableBuilder::new("node child", rows);
+        let iv: [Expr; 4] = t.committed_array("iv");
+        let public: [Expr; 4] = t.committed_array("public");
+        let init_out = Ext::committed(&mut t, "init out");
+        let [act, stack, depth, bus_bits, cid_ood, cid_bus, sid_end, cid_end, point] = [
+            "act", "stack", "depth", "bus bits", "cid ood", "cid bus", "sid end", "cid end", "point",
+        ]
+        .map(|name| t.committed(name));
+        let entries: [Expr; 5] = t.committed_array("entry");
+        let rate = Ext::committed(&mut t, "rate");
+        let root: [Ext; 2] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("root {i}")));
+        let ood_first = Ext::committed(&mut t, "ood first");
+        let ood_value = Ext::committed(&mut t, "ood value");
+        let weight_first = Ext::committed(&mut t, "weight first");
+        let shared_root = Ext::committed(&mut t, "shared");
+        let count = Ext::committed(&mut t, "count");
+        let count_inv = Ext::committed(&mut t, "count inverse");
+        let values: [Ext; 3] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("value {i}")));
+
+        // The rate is the node's; the bus's count is not zero; the bus's grind is of its depth less three bits.
+        assert_eq(&mut t, &rate, &Ext::base(&(&act * K(log_inv_rate as u64))));
+        assert_eq(&mut t, &count.times(&count_inv), &Ext::base(&act));
+        t.constrain(&(&(&bus_bits * gpow(3)) + &depth));
+
+        let c = |channel: K| Expr::constant(channel);
+        let id = t.structure("id", row_ids(0, 1));
+        // The child's identifiers: scalars, challenges and points' coordinates, each from `g^(z 2^32)`.
+        let base = t.structure("base", row_ids(0, 1 << CHILD_RANGE_LOG));
+        let at = |k: u64| &base * gpow(k);
+        t.pull(
+            "child: statement",
+            [
+                vec![c(bus.child), id.clone()],
+                iv.to_vec(),
+                public.to_vec(),
+                vec![act.clone()],
+            ]
+            .concat(),
+        );
+        // The first permutation: the IV and the public input over the zero state.
+        let req = t.structure("req", row_ids(base_req, 1));
+        let input: [Expr; STATE_LANES] = std::array::from_fn(|l| match l {
+            0..4 => iv[l].clone(),
+            4..8 => public[l - 4].clone(),
+            _ => Expr::zero(),
+        });
+        keccak_inputs(&mut t, &shared.keccak, "child: first permutation", &req, &input, None);
+        keccak_output_part(
+            &mut t,
+            &shared.keccak,
+            "child: first permutation",
+            &req,
+            0,
+            &init_out.coords(),
+            None,
+        );
+        t.push(
+            "child: transcript",
+            vec![
+                c(bus.tr_wire),
+                entries[0].clone(),
+                base.clone(),
+                base.clone(),
+                Expr::one(),
+                req,
+                id.clone(),
+                Expr::one(),
+            ],
+        );
+        // What the row reads itself. Scalars 3 and 5 are the two grinds' nonces, which nobody reads.
+        let scalars: [(u64, &Ext); 6] = [
+            (0, &rate),
+            (1, &root[0]),
+            (2, &root[1]),
+            (4, &ood_value),
+            (6, &shared_root),
+            (7, &count),
+        ];
+        for (k, value) in scalars {
+            t.pull(
+                format!("child: scalar {k}"),
+                [vec![c(bus.scalar), at(k)], value.coords().to_vec()].concat(),
+            );
+        }
+        // The out-of-domain point: its first coordinate under the grind, the others by the sampling loop.
+        let challenge = |cid: Expr, scalars: u64, value: &Ext, bits: Expr| {
+            [
+                vec![c(bus.challenge), cid, at(scalars)],
+                value.coords().to_vec(),
+                vec![bits],
+            ]
+            .concat()
+        };
+        t.pull(
+            "child: ood first",
+            challenge(
+                base.clone(),
+                4,
+                &ood_first,
+                c(gpow(u64::from(verifier::OOD_GRINDING_BITS))),
+            ),
+        );
+        let call = |entry: &Expr, scalars: u64, cid: Expr, count: Expr, tag: u64| {
+            vec![
+                c(bus.sm_wire),
+                entry.clone(),
+                at(scalars),
+                cid,
+                count,
+                id.clone(),
+                c(K(tag)),
+                Expr::one(),
+            ]
+        };
+        t.push("child: ood samples", call(&entries[1], 4, at(1), stack.clone(), 1));
+        t.pull(
+            "child: ood samples return",
+            vec![c(bus.sm_ret), id.clone(), c(K(1)), cid_ood.clone()],
+        );
+        // The bus: the first weight under its grind, the other weights and `beta` by the sampling loop.
+        t.pull(
+            "child: weight first",
+            challenge(cid_ood.clone(), 6, &weight_first, bus_bits.clone()),
+        );
+        t.push(
+            "child: bus samples",
+            call(&entries[2], 6, &cid_ood * gpow(1), c(gpow(BUS_SAMPLES)), 2),
+        );
+        t.pull(
+            "child: bus samples return",
+            vec![c(bus.sm_ret), id.clone(), c(K(2)), cid_bus.clone()],
+        );
+        // The GKR, from the trees' roots: the push and pull trees share theirs.
+        t.push(
+            "child: gkr",
+            [
+                vec![
+                    c(bus.gl_wire),
+                    entries[3].clone(),
+                    depth.clone(),
+                    Expr::one(),
+                    at(8),
+                    cid_bus.clone(),
+                ],
+                shared_root.coords().to_vec(),
+                shared_root.coords().to_vec(),
+                count.coords().to_vec(),
+                vec![base.clone(), base.clone(), Expr::one(), id.clone()],
+            ]
+            .concat(),
+        );
+        t.pull(
+            "child: gkr return",
+            [
+                vec![c(bus.gl_ret), id.clone(), sid_end.clone(), cid_end.clone()],
+                values.iter().flat_map(Ext::coords).collect(),
+                vec![point.clone()],
+            ]
+            .concat(),
+        );
+        t.pull(
+            "child: transcript end",
+            vec![c(bus.tr_end), id.clone(), sid_end.clone(), cid_end.clone()],
+        );
+        t.push(
+            "child: point sink",
+            vec![
+                c(bus.zs_wire),
+                entries[4].clone(),
+                point.clone(),
+                depth.clone(),
+                id.clone(),
+                Expr::one(),
+            ],
+        );
+        t.pull("child: point sink return", vec![c(bus.zs_ret), id]);
+        let table = tables.len();
+        tables.push(t.build());
+        Self {
+            table,
+            requests: base_req,
+            iv,
+            public,
+            init_out,
+            act,
+            stack,
+            depth,
+            bus_bits,
+            rate,
+            root,
+            ood_first,
+            ood_value,
+            weight_first,
+            shared: shared_root,
+            count,
+            count_inv,
+            entries,
+            cid_ood,
+            cid_bus,
+            sid_end,
+            cid_end,
+            values,
+            point,
+        }
+    }
+}
+
+impl Statement {
+    fn build(tables: &mut Vec<TableKind>, shared: &SharedChannels, bus: &Bus, requests: &mut Requests) -> Self {
+        let request = requests.take();
+        let mut t = TableBuilder::new("node statement", 1);
+        let iv: [Expr; 4] = t.committed_array("iv");
+        let public: [Expr; 4] = t.committed_array("public");
+        let output: [Expr; 16] = t.committed_array("statement");
+        t.pull(
+            "node statement: public",
+            [vec![Expr::constant(shared.public)], output[..4].to_vec()].concat(),
+        );
+        let message: Vec<Expr> = (statement_seed().iter().map(|&l| Expr::constant(K(l))))
+            .chain(iv.iter().cloned())
+            .chain(public.iter().cloned())
+            .collect();
+        keccak_call(
+            &mut t,
+            &shared.keccak,
+            "node statement",
+            &Expr::constant(gpow(request)),
+            &one_block_expr(&message),
+            &CallOutput::Wide(Box::new(output.clone())),
+            None,
+        );
+        // The one child, row 0 of the child table.
+        t.push(
+            "node statement: child",
+            [
+                vec![Expr::constant(bus.child), Expr::constant(gpow(0))],
+                iv.to_vec(),
+                public.to_vec(),
+                vec![Expr::one()],
+            ]
+            .concat(),
+        );
+        let table = tables.len();
+        tables.push(t.build());
+        Self {
+            table,
+            request,
+            iv,
+            public,
+            output,
+        }
+    }
+
+    /// Fill the row and record its call: the node's public input.
+    fn fill(&self, trace: &mut Trace, iv: [u64; 4], public: [u64; 4]) -> [u8; 32] {
+        let mut row = trace.row(self.table);
+        for (column, value) in self.iv.iter().zip(iv).chain(self.public.iter().zip(public)) {
+            row.set(column, value);
+        }
+        let message: Vec<u64> = statement_seed().into_iter().chain(iv).chain(public).collect();
+        let out = trace.call(gpow(self.request).0, one_block_lanes(&message), true, false);
+        for (column, &value) in self.output.iter().zip(&out[..16]) {
+            row.set(column, value);
+        }
+        trace.push(self.table, row);
+        bytes_of([out[0], out[1], out[2], out[3]])
+    }
+}

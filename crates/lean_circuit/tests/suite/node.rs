@@ -1,0 +1,175 @@
+//! The node's first chain on real leaf proofs: a child's transcript, its out-of-domain sample and its bus's GKR,
+//! walked by loop tables whose counts are data.
+
+use lean_circuit::node::{ChildProof, Node};
+use lean_circuit::programs::xmss::XmssCircuit;
+use lean_circuit::{check, prove_kind};
+use lean_vm_core::StableProver;
+use verifier::circuit::{CircuitLayout, bus_depth, instance_iv, verify_kind};
+
+/// A leanXMSS leaf of `n` signatures at rate 1/4: its proof under the kind's key, and what a node needs of it.
+struct Leaf {
+    iv: verifier::Digest,
+    public: [u8; 32],
+    proof: Vec<u8>,
+    stack_log: usize,
+    bus_depth: usize,
+}
+
+fn leaf(n: usize) -> Leaf {
+    let signers = aggregation::signers_cache::get_signers::<StableProver>(n)[..n].to_vec();
+    let xmss = XmssCircuit::new(n);
+    let (witness, public) = xmss.witness(&signers);
+    let kind_iv = xmss.kind.iv();
+    let params = [n as u64];
+    let (proof, _) = prove_kind(kind_iv, &params, &xmss.circuit, &witness, &public, 2).expect("the leaf proves");
+    verify_kind(&xmss.kind, kind_iv, &public, &proof).expect("the leaf verifies");
+    Leaf {
+        iv: instance_iv(kind_iv, &params),
+        public,
+        // The node walks the instance's proof: past the parameters the proof leads with.
+        proof: proof[8..].to_vec(),
+        stack_log: CircuitLayout::new(&xmss.circuit).expect("a leaf's layout").stack_log,
+        bus_depth: bus_depth(&xmss.circuit),
+    }
+}
+
+impl Leaf {
+    fn child(&self) -> ChildProof<'_> {
+        ChildProof {
+            iv: self.iv,
+            public_input: self.public,
+            proof: &self.proof,
+            stack_log: self.stack_log,
+            bus_depth: self.bus_depth,
+        }
+    }
+}
+
+fn report(errors: &[lean_circuit::CheckError]) -> String {
+    errors.iter().take(8).map(|e| format!("\n  {e}")).collect()
+}
+
+/// One node, one key: leaves of different sizes, so of different depths and stacks, each a witness the node's
+/// circuit takes, and the node's proof verifies under the node's key.
+#[test]
+fn one_node_walks_leaves_of_every_size() {
+    let node = Node::new(2);
+    let iv = node.kind.iv();
+    let mut shapes = Vec::new();
+    for n in [1, 2, 16, 100] {
+        let leaf = leaf(n);
+        let instance = node.instance(&leaf.child());
+        if let Err(errors) = check(&instance.circuit, &instance.witness, &instance.public) {
+            panic!("{n} signatures: {}", report(&errors));
+        }
+        let (proof, _) = prove_kind(
+            iv,
+            &instance.params,
+            &instance.circuit,
+            &instance.witness,
+            &instance.public,
+            1,
+        )
+        .expect("the node proves");
+        assert_eq!(
+            verify_kind(&node.kind, iv, &instance.public, &proof).expect("the node verifies"),
+            instance.params
+        );
+        shapes.push((leaf.stack_log, leaf.bus_depth, instance.params));
+    }
+    // The sizes are not one shape: the loops' counts are data.
+    assert!(
+        shapes.iter().any(|s| s.1 != shapes[0].1),
+        "bus depths differ: {shapes:?}"
+    );
+}
+
+/// What the tables check: a changed value in a row of each fails the circuit.
+#[test]
+fn a_changed_row_fails() {
+    let node = Node::new(2);
+    let leaf = leaf(3);
+    let instance = node.instance(&leaf.child());
+    check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
+    for (t, table) in instance.circuit.tables.iter().enumerate() {
+        if t == instance.circuit.keccak.table {
+            continue;
+        }
+        let columns = &instance.witness.tables[t].columns;
+        let rows = columns.iter().map(Vec::len).max().unwrap_or(0);
+        // Every committed column, at a row in the middle of the table.
+        for (c, column) in columns.iter().enumerate() {
+            if column.is_empty() {
+                continue;
+            }
+            let mut bad = instance.witness.clone();
+            bad.tables[t].columns[c][rows / 2] ^= 1 << 5;
+            assert!(
+                check(&instance.circuit, &bad, &instance.public).is_err(),
+                "table {} column {} ({}) is free",
+                table.name,
+                c,
+                table.names[c]
+            );
+        }
+    }
+}
+
+/// The cost of the chain on a leaf of the benchmark's size: rows, committed cells and calls, printed.
+/// `cargo test --release -p lean_circuit node_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, not a check"]
+fn node_cost() {
+    let node = Node::new(2);
+    let iv = node.kind.iv();
+    for n in [100, 1300] {
+        let leaf = leaf(n);
+        let instance = node.instance(&leaf.child());
+        check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
+        println!(
+            "leaf of {n} signatures: stack 2^{}, bus depth {}",
+            leaf.stack_log, leaf.bus_depth
+        );
+        let mut total = 0;
+        for (t, table) in instance.circuit.tables.iter().enumerate() {
+            let committed = instance.witness.tables[t]
+                .columns
+                .iter()
+                .filter(|c| !c.is_empty())
+                .count();
+            let flushes = table.flushes.len();
+            println!(
+                "  {:<18} rows {:>6}  committed {:>4}  cells {:>8}  flushes {:>3}  constraints {:>4}",
+                table.name,
+                table.rows,
+                committed,
+                table.rows as usize * committed,
+                flushes,
+                table.constraints.len()
+            );
+            total += table.rows as usize * committed;
+        }
+        println!(
+            "  committed cells {total}, Keccak calls {}",
+            instance.witness.keccak.len()
+        );
+        let started = std::time::Instant::now();
+        let (proof, stats) = prove_kind(
+            iv,
+            &instance.params,
+            &instance.circuit,
+            &instance.witness,
+            &instance.public,
+            1,
+        )
+        .expect("the node proves");
+        println!(
+            "  proof {} bytes in {:.3} s, stack 2^{}, bus leaves {}",
+            proof.len(),
+            started.elapsed().as_secs_f64(),
+            stats.stack_log,
+            stats.bus_leaves
+        );
+    }
+}
