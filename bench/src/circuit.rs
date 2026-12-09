@@ -316,9 +316,17 @@ pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate
     }
 }
 
-/// The recursion node over one leanXMSS leaf, as far as it is built: a pass is the node's witness, from the leaf's
+/// The recursion node over one leanXMSS leaf, as far as it is built: a pass is the node's witness, from the child's
 /// proof, then the node's proof.
-pub fn run_node(n: usize, xmss_per_leaf: usize, leaf_log_inv_rate: usize, log_inv_rate: usize, plan: Plan) {
+/// With `over_node` the child is the node's own proof over the leaf, in place of the leaf's.
+pub fn run_node(
+    n: usize,
+    xmss_per_leaf: usize,
+    leaf_log_inv_rate: usize,
+    log_inv_rate: usize,
+    over_node: bool,
+    plan: Plan,
+) {
     use lean_circuit::node::{ChildProof, Node};
     assert_eq!(n, 1, "the node takes one child so far");
     let signers = signers_cache::get_signers::<StableProver>(xmss_per_leaf)[..xmss_per_leaf].to_vec();
@@ -342,7 +350,29 @@ pub fn run_node(n: usize, xmss_per_leaf: usize, leaf_log_inv_rate: usize, log_in
         // The node walks the instance's proof: past the parameters the proof leads with.
         proof: &leaf_proof[8 * leaf_params.len()..],
     };
-    let node = Node::new(leaf_log_inv_rate);
+    // The node over the leaf, once: its proof is the child of the node above it, which walks the node's rate.
+    let below = Node::new(leaf_log_inv_rate);
+    let first = below.instance(&child);
+    let (first_proof, _) = lean_circuit::prove_kind(
+        below.kind.iv(),
+        &first.params,
+        &first.circuit,
+        &first.witness,
+        &first.public,
+        log_inv_rate,
+    )
+    .expect("the node proves");
+    let (child, node) = if over_node {
+        let child = ChildProof {
+            circuit: &first.circuit,
+            iv: instance_iv(below.kind.iv(), &first.params),
+            public_input: first.public,
+            proof: &first_proof[8 * first.params.len()..],
+        };
+        (child, Node::new(log_inv_rate))
+    } else {
+        (child, Node::new(leaf_log_inv_rate))
+    };
     let node_iv = node.kind.iv();
     let trace_span = tracing::info_span!("node", log_inv_rate).entered();
     let ((proof, stats, instance, witness_time), time) = plan.warm_then_measure(|last| {
@@ -368,7 +398,12 @@ pub fn run_node(n: usize, xmss_per_leaf: usize, leaf_log_inv_rate: usize, log_in
     drop(trace_span);
     report(
         &format!(
-            "\nnode over one leaf of {} leanXMSS signatures, leaf rate = 1/{}, node rate = 1/{}",
+            "\nnode over {} of {} leanXMSS signatures, leaf rate = 1/{}, node rate = 1/{}",
+            if over_node {
+                "a node's proof over one leaf"
+            } else {
+                "one leaf"
+            },
             pretty_integer(xmss_per_leaf),
             1 << leaf_log_inv_rate,
             1 << log_inv_rate
@@ -378,7 +413,7 @@ pub fn run_node(n: usize, xmss_per_leaf: usize, leaf_log_inv_rate: usize, log_in
         &time,
     );
     println!(
-        "  of which the witness        : {} s (the leaf verified natively, then the rows)",
+        "  of which the witness        : {} s (the child verified natively, then the rows)",
         pretty_f64(witness_time.as_secs_f64())
     );
     println!(
@@ -391,7 +426,10 @@ pub fn run_node(n: usize, xmss_per_leaf: usize, leaf_log_inv_rate: usize, log_in
     println!("                                leaves, Merkle paths and folds, the claim each level hands the next,");
     println!("                                the final polynomial, the last sumcheck, the weights WHIR's own");
     println!("                                claims leave and its last check");
-    println!("  not checked yet             : the leaf's shape and IV, what the table sumcheck starts from and");
+    println!("  computed, not yet bound     : the child's constraints and its flushes' leaves at the table");
+    println!("                                sumcheck's point, by a program that is free values still; the");
+    println!("                                tables' heights, from rows that are free values still");
+    println!("  not checked yet             : the child's shape and IV, what the table sumcheck starts from and");
     println!("                                ends in, the point the Keccak reduction starts at, the claim WHIR");
     println!("                                starts from and the stacked claims' weight in its last check");
 }

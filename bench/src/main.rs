@@ -49,13 +49,14 @@ fn run<P: isa::Prover>(cli: Cli) {
             n,
             xmss_per_leaf,
             leaf_log_inv_rate,
+            over_node,
         } => {
             assert_eq!(
                 P::NAME,
                 "stable",
                 "the circuit proves on the stable prover's pool: pass --prover stable"
             );
-            circuit::run_node(n, xmss_per_leaf, leaf_log_inv_rate, cli.log_inv_rate, plan);
+            circuit::run_node(n, xmss_per_leaf, leaf_log_inv_rate, cli.log_inv_rate, over_node, plan);
         }
         Command::Circuit {
             xmss,
@@ -206,6 +207,9 @@ enum Command {
             value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=4)
         )]
         leaf_log_inv_rate: usize,
+        /// Take as the child the node's own proof over the leaf, in place of the leaf's.
+        #[arg(long)]
+        over_node: bool,
     },
     /// Prove and verify Fibonacci in the exponent (demo).
     Fibonacci {
