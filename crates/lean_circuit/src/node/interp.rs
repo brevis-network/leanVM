@@ -220,11 +220,8 @@ pub fn constraints(circuit: &Circuit) -> Vec<Step> {
     steps
 }
 
-/// The patterns a term's bits below its family may sum, at most.
-const PATTERNS: usize = 1 << 10;
-
-/// A pattern of some of a row's bits: the first bit, the one past the last, and the bits from the first on.
-type Pattern = (usize, usize, u64);
+/// A run of a term's factors: the bit of the first, and the factors `(f_k(0), f_k(1))` from it on, as their words.
+type Run = (usize, Vec<(u64, u64)>);
 
 /// The program of `circuit`'s structure columns at the table sumcheck's point, and the families of products of powers
 /// of `g` it reads: each by the bit it starts at and the power at that bit.
@@ -235,23 +232,27 @@ pub struct Structures {
     pub published: usize,
 }
 
-/// The program of `circuit`'s structure columns: first the patterns' `eq`, the shortest first, then a unit a column.
+/// The program of `circuit`'s structure columns: first the runs of factors the terms share, the shortest first, then
+/// a unit a column.
 ///
 /// A term of factors `(a_k, b_k)` at the point `r` is its constant times `prod_k (a_k + r_k (a_k + b_k))`.
 /// From some bit on its factors are `(1, c), (1, c^2), (1, c^4), ..` up to the table's height: the family of that
-/// bit and `c`. Below that bit, and from the first bit it reads, the term is a sum over the patterns of those bits
-/// of its value there times the pattern's `eq`: one pattern, for an indicator.
+/// bit and `c`. Below that bit, and from the first bit it reads, its factors are a run, whose product is a value on
+/// the relay channel: the run one factor shorter times the factor. A run from the first bit drops its last factor,
+/// so that the patterns of the low bits share their starts; another drops its first, so that the indicators of the
+/// rows below a number share that number's high bits.
 ///
-/// The patterns and the families are read off the columns as the child has them. Those of a column that depends on
-/// the child's parameters, an indicator of a row or of the rows below one, are then the child's and not its kind's.
+/// The runs and the families are read off the columns as the child has them. Those of a column that depends on the
+/// child's parameters, an indicator of a row or of the rows below one, are then the child's and not its kind's.
 ///
 /// # Panics
 ///
-/// If a column is registered, or a term sums too many patterns.
+/// If a column is registered.
 pub fn structures(circuit: &Circuit) -> Structures {
-    // A term: its constant under a pattern, the pattern, and the family and number of its product.
-    type Term = (K, Pattern, Option<(usize, usize)>);
+    // A term: its constant, its run, and the family and number of its product.
+    type Term = (K, Option<Run>, Option<(usize, usize)>);
     let one = Value::Special(ONE);
+    let unit = (1u64, 1u64);
     let mut families: Vec<(usize, K)> = Vec::new();
     let mut columns: Vec<(usize, Vec<Term>)> = Vec::new();
     let mut offset = 0;
@@ -262,16 +263,16 @@ pub fn structures(circuit: &Circuit) -> Structures {
             assert!(structure.registered.is_none(), "a registered column has no formula");
             let mut terms = Vec::new();
             for term in &structure.terms {
-                let factor = |k: usize| term.factors.get(k).copied().unwrap_or((K(1), K(1)));
+                let factor = |k: usize| term.factors.get(k).map_or(unit, |&(a, b)| (a.0, b.0));
                 // The family: the factors from the top down, while each is one and the square root of the one above.
                 let mut start = height;
                 let mut above = None;
                 while start > 0 {
                     let (a, b) = factor(start - 1);
-                    if a != K(1) || above.is_some_and(|above| b * b != above) {
+                    if a != 1 || above.is_some_and(|above| K(b) * K(b) != above) {
                         break;
                     }
-                    above = Some(b);
+                    above = Some(K(b));
                     start -= 1;
                 }
                 let product = match above {
@@ -284,41 +285,38 @@ pub fn structures(circuit: &Circuit) -> Structures {
                     }
                     _ => None,
                 };
-                // Below it: the patterns of the bits the term reads, each under the term's value there.
-                let is_one = |k: usize| factor(k) == (K(1), K(1));
+                // Below it: the run from the first factor that is not one to the last.
                 let mut past = start;
-                while past > 0 && is_one(past - 1) {
+                while past > 0 && factor(past - 1) == unit {
                     past -= 1;
                 }
-                let first = (0..past).find(|&k| !is_one(k)).unwrap_or(past);
-                let mut values = vec![(term.coeff, 0u64)];
-                for k in first..past {
-                    let (a, b) = factor(k);
-                    values = (values.iter())
-                        .flat_map(|&(value, bits)| [(value * a, bits), (value * b, bits | 1 << (k - first))])
-                        .filter(|&(value, _)| value != K(0))
-                        .collect();
-                    assert!(values.len() <= PATTERNS, "a term of too many patterns");
+                let first = (0..past).find(|&k| factor(k) != unit).unwrap_or(past);
+                let run: Vec<(u64, u64)> = (first..past).map(factor).collect();
+                // A factor that is zero either way makes the term zero.
+                if term.coeff != K(0) && !run.contains(&(0, 0)) {
+                    terms.push((term.coeff, (!run.is_empty()).then_some((first, run)), product));
                 }
-                terms.extend(
-                    values
-                        .into_iter()
-                        .map(|(value, bits)| (value, (first, past, bits), product)),
-                );
             }
             columns.push((offset + c, terms));
         }
         offset += table.width();
     }
 
-    // The patterns the terms have, and every shorter one they come from: a pattern comes from the one without its
-    // last bit.
-    let shorter = |(first, past, bits): Pattern| (first, past - 1, bits & ((1 << (past - 1 - first)) - 1));
-    let mut patterns: BTreeMap<Pattern, Value> = BTreeMap::new();
+    // The runs the terms have, and every shorter one they come from.
+    let shorter = |(first, factors): &Run| -> Run {
+        if *first == 0 {
+            (0, factors[..factors.len() - 1].to_vec())
+        } else {
+            (first + 1, factors[1..].to_vec())
+        }
+    };
+    let mut runs: BTreeMap<Run, Value> = BTreeMap::new();
     for (_, terms) in &columns {
-        for &(_, mut pattern, _) in terms {
-            while pattern.1 > pattern.0 && patterns.insert(pattern, one).is_none() {
-                pattern = shorter(pattern);
+        for (_, run, _) in terms {
+            let mut run = run.clone();
+            while let Some(own) = run.filter(|own| !own.1.is_empty() && !runs.contains_key(own)) {
+                run = Some(shorter(&own));
+                runs.insert(own, one);
             }
         }
     }
@@ -332,48 +330,82 @@ pub fn structures(circuit: &Circuit) -> Structures {
         published += 1;
         Value::Published(published - 1)
     };
-    let onto_leaf = |first: Value, second: Value| Step {
-        to_leaf: K(1),
+    let onto_leaf = |first: Value, second: Value, constant: K| Step {
+        to_leaf: constant,
         ..Step::new(First::Read(first), second)
     };
-    // One more than each coordinate a pattern has a clear bit at: the bit multiplies by it.
+    // A factor at the point, `a (1 + r_k) + b r_k`: the coordinate, one more than it, or a value of its own.
     let mut complements: BTreeMap<usize, Value> = BTreeMap::new();
-    for &(first, past, bits) in patterns.keys() {
-        let top = past - 1;
-        if bits >> (top - first) & 1 == 0 && !complements.contains_key(&top) {
-            let unit = vec![onto_leaf(one, one), onto_leaf(Value::Coordinate(top), one)];
-            complements.insert(top, publish(&mut steps, unit));
+    let mut factors: BTreeMap<(usize, (u64, u64)), Value> = BTreeMap::new();
+    let mut at_point = |steps: &mut Vec<Step>,
+                        publish: &mut dyn FnMut(&mut Vec<Step>, Vec<Step>) -> Value,
+                        k: usize,
+                        f: (u64, u64)| {
+        if f == (0, 1) {
+            return Value::Coordinate(k);
         }
-    }
-    // The shortest first: a pattern is the one without its last bit, times the last bit's coordinate or one more.
-    let mut keys: Vec<Pattern> = patterns.keys().copied().collect();
-    keys.sort_by_key(|&(first, past, bits)| (past - first, first, bits));
-    for pattern in keys {
-        let (first, past, bits) = pattern;
-        let top = past - 1;
-        let set = bits >> (top - first) & 1 == 1;
-        let bit = if set { Value::Coordinate(top) } else { complements[&top] };
-        let value = if top == first {
-            bit
-        } else {
-            publish(&mut steps, vec![onto_leaf(patterns[&shorter(pattern)], bit)])
+        if let Some(&value) = factors.get(&(k, f)) {
+            return value;
+        }
+        let complement = match complements.get(&k) {
+            Some(&value) => value,
+            None => {
+                let unit = vec![onto_leaf(one, one, K(1)), onto_leaf(Value::Coordinate(k), one, K(1))];
+                let value = publish(steps, unit);
+                complements.insert(k, value);
+                value
+            }
         };
-        patterns.insert(pattern, value);
+        let value = if f == (1, 0) {
+            complement
+        } else {
+            let mut unit = Vec::new();
+            if f.0 != 0 {
+                unit.push(onto_leaf(complement, one, K(f.0)));
+            }
+            if f.1 != 0 {
+                unit.push(onto_leaf(Value::Coordinate(k), one, K(f.1)));
+            }
+            publish(steps, unit)
+        };
+        factors.insert((k, f), value);
+        value
+    };
+    // The shortest first: a run is the one a factor shorter times the factor, where the factor is not one.
+    let mut keys: Vec<Run> = runs.keys().cloned().collect();
+    keys.sort_by_key(|(first, factors)| (factors.len(), *first));
+    for run in keys {
+        let (first, own) = &run;
+        let (k, factor) = if *first == 0 {
+            (own.len() - 1, own[own.len() - 1])
+        } else {
+            (*first, own[0])
+        };
+        let before = (own.len() > 1).then(|| runs[&shorter(&run)]);
+        let value = match (before, factor == unit) {
+            (Some(before), true) => before,
+            (None, true) => one,
+            (before, false) => {
+                let factor = at_point(&mut steps, &mut publish, k, factor);
+                match before {
+                    Some(before) if before != one => publish(&mut steps, vec![onto_leaf(before, factor, K(1))]),
+                    _ => factor,
+                }
+            }
+        };
+        runs.insert(run, value);
     }
     // A column: its terms, then the evaluation the proof gave, which the sum is.
     for (evaluation, terms) in columns {
         let start = steps.len();
-        for (constant, pattern, product) in terms {
+        for (constant, run, product) in terms {
             let product = product.map_or(one, |(family, number)| Value::Product(family, number));
-            let pattern = if pattern.1 > pattern.0 { patterns[&pattern] } else { one };
-            steps.push(Step {
-                to_leaf: constant,
-                ..Step::new(First::Read(pattern), product)
-            });
+            let run = run.map_or(one, |run| runs[&run]);
+            steps.push(onto_leaf(run, product, constant));
         }
         steps.push(Step {
             ends: Ends::Zero,
-            ..onto_leaf(Value::Evaluation(evaluation), one)
+            ..onto_leaf(Value::Evaluation(evaluation), one, K(1))
         });
         steps[start].keep_leaf = false;
     }
