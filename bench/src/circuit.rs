@@ -133,8 +133,8 @@ fn monomials(e: &verifier::circuit::Expr) -> String {
 }
 
 /// A circuit's structure as JSON, for `bench/cost_model`: per table its rows, height, columns (`c` committed, `s`
-/// structure, `i` and `o` the Keccak component's input and output lanes), and the monomials of its constraints and
-/// of its flushes' coordinates.
+/// structure, `i` and `o` the Keccak component's input and output lanes), the separable terms its structure columns
+/// sum, and the monomials of its constraints and of its flushes' coordinates.
 fn description(circuit: &verifier::circuit::Circuit) -> String {
     use verifier::circuit::{Column, Direction};
     let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
@@ -152,6 +152,14 @@ fn description(circuit: &verifier::circuit::Circuit) -> String {
                     Column::KeccakOut(_) => 'o',
                 })
                 .collect();
+            let structure_terms: usize = t
+                .columns
+                .iter()
+                .map(|c| match c {
+                    Column::Structure(s) => s.terms.len(),
+                    _ => 0,
+                })
+                .sum();
             let constraints: Vec<String> = t.constraints.iter().map(monomials).collect();
             let flushes: Vec<String> = t
                 .flushes
@@ -167,7 +175,7 @@ fn description(circuit: &verifier::circuit::Circuit) -> String {
                 })
                 .collect();
             format!(
-                "{{\"name\":{},\"rows\":{},\"log_height\":{},\"columns\":\"{columns}\",\"constraints\":[{}],\"flushes\":[{}]}}",
+                "{{\"name\":{},\"rows\":{},\"log_height\":{},\"columns\":\"{columns}\",\"structure_terms\":{structure_terms},\"constraints\":[{}],\"flushes\":[{}]}}",
                 quote(&t.name),
                 t.rows,
                 t.log_height,
