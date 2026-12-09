@@ -96,6 +96,7 @@ pub struct KeccakOpenings {
     by_lane: Vec<Ext>,
     dot: Ext,
     outputs: Vec<Ext>,
+    output_reads: Vec<Expr>,
     dot_outputs: Ext,
     first_value: Ext,
 }
@@ -226,14 +227,19 @@ impl KeccakOpenings {
                 super::copy::Copy::coordinate(bus, &ret, &slot_index * gpow(i as u64), coordinate),
             );
         }
-        for (lane, output) in outputs.iter().enumerate() {
+        // The output lanes' evaluations, read where the child's evaluations are, as often as rows ask for them.
+        let output_reads: Vec<Expr> = (0..LANES)
+            .map(|lane| t.committed(format!("output reads {lane}")))
+            .collect();
+        for (lane, (output, reads)) in outputs.iter().zip(&output_reads).enumerate() {
+            let at = &out_id * gpow(lane as u64);
             t.pull(
                 format!("keccak openings: output {lane}"),
-                [
-                    vec![c(bus.scalar), &out_id * gpow(lane as u64)],
-                    output.coords().to_vec(),
-                ]
-                .concat(),
+                super::Relay::at(bus, &at, reads.clone(), output),
+            );
+            t.push(
+                format!("keccak openings: output {lane} back"),
+                super::Relay::at(bus, &at, reads * gpow(1), output),
             );
         }
         // The three sumchecks, of degree two: the outputs' slots from the scalar the first claim added, then the
@@ -365,6 +371,7 @@ impl KeccakOpenings {
             by_lane,
             dot,
             outputs,
+            output_reads,
             dot_outputs,
             first_value,
         }
@@ -406,8 +413,8 @@ impl KeccakOpenings {
 
     /// Walk a child's two openings for the caller `ret`, over the scalars `next` gives: `committed` is the scalar
     /// the first claim added, `first` its bit weights and `sigma_first` its segment's coordinate, `end` what the
-    /// layers left, `last_id` the identifier of the last coordinate of the last claim's point, and `outputs` the
-    /// output lanes' evaluations, read from the scalar `out_id` on.
+    /// layers left, `last_id` the identifier of the last coordinate of the last claim's point, and `evaluations` the
+    /// child's evaluations on the relay channel, the output lanes' from index `outputs_at` on.
     /// Returns what the openings leave.
     ///
     /// # Panics
@@ -428,8 +435,8 @@ impl KeccakOpenings {
         sigma_first: E,
         end: &KeccakEnd,
         last_id: u64,
-        out_id: u64,
-        outputs: &[E],
+        evaluations: &mut super::Relay,
+        outputs_at: usize,
     ) -> Opened {
         let z = trace.len(self.table) as u64;
         let mut row = trace.row(self.table);
@@ -443,7 +450,13 @@ impl KeccakOpenings {
         row.set(&self.sid, sponge.sid());
         row.set(&self.cid, sponge.cid());
         row.set(&self.last_id, last_id);
-        row.set(&self.out_id, out_id);
+        row.set(&self.out_id, evaluations.id(outputs_at));
+        let mut outputs = Vec::with_capacity(LANES);
+        for (lane, column) in self.output_reads.iter().enumerate() {
+            let (_, reads, value) = evaluations.read(outputs_at + lane);
+            row.set(column, reads);
+            outputs.push(value);
+        }
         // The slots' coordinates come after the pack's and the last claim's own, all but its segment's.
         row.set(&self.slot_index, gpow((PACK_BITS + end.point.len() - 1) as u64).0);
         row.set(&self.act, 1);
@@ -539,9 +552,9 @@ impl KeccakOpenings {
 
         // The first claim's value.
         let dot_outputs =
-            (lanes_first.iter().zip(outputs)).fold(E::ZERO, |sum, (&weight, &output)| sum + weight * output);
+            (lanes_first.iter().zip(&outputs)).fold(E::ZERO, |sum, (&weight, &output)| sum + weight * output);
         let first_value = committed + sigma_first * dot_outputs;
-        set(&mut row, &self.outputs, outputs);
+        set(&mut row, &self.outputs, &outputs);
         row.set_ext(&self.dot_outputs, dot_outputs);
         row.set_ext(&self.first_value, first_value);
         trace.push(self.table, row);

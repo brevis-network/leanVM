@@ -3,7 +3,6 @@
 //!
 //! This is the first chain of it: a child's whole transcript, its commitment and out-of-domain sample, and the
 //! bus's GKR.
-//! The phases after the GKR come table by table; until a phase has its tables, its reads pass through `skip`.
 //!
 //! **It is not a sound verifier yet.** The child's shape (its stack's variables, its bus's depth) and its
 //! Fiat-Shamir IV are free values of the child's row until the shape table binds them, and nothing after the GKR is
@@ -14,6 +13,7 @@
 
 mod copy;
 mod eq;
+mod evals;
 mod ext;
 mod gkr;
 mod keccak;
@@ -21,8 +21,8 @@ mod openings;
 mod ring;
 mod ring_weight;
 mod rounds;
+mod script;
 mod shape;
-mod skip;
 mod transcript;
 mod weights;
 mod whir;
@@ -37,6 +37,7 @@ use verifier::{E, K};
 
 use self::copy::Copy;
 use self::eq::EqProducts;
+use self::evals::Evals;
 use self::ext::{Ext, Row, assert_eq};
 use self::gkr::{Layers, Rounds};
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
@@ -44,8 +45,8 @@ use self::openings::KeccakOpenings;
 use self::ring::Ring;
 use self::ring_weight::RingWeight;
 use self::rounds::Plain;
+use self::script::Script;
 use self::shape::{Shape, TableShape};
-use self::skip::{Script, Skip};
 use self::transcript::{Grind, Sponge, Tr};
 use self::weights::KeccakWeights;
 use self::whir::Whir;
@@ -67,6 +68,9 @@ const KECCAK_POINT: u64 = 1 << 30;
 const KECCAK_SINK_RET: u64 = 1 << 43;
 /// The coordinates of an instance of a pack: the low ones of the Keccak table's point.
 const PACK_BITS: usize = verifier::keccak::PACK.trailing_zeros() as usize;
+/// The exponent, past a child's base, its evaluations' identifiers on the relay channel start from: clear of the
+/// coordinates of the point WHIR ends on.
+const EVALS: u64 = 1 << 20;
 /// Challenges the bus draws after its grind's: the rest of its weights, then `beta`.
 const BUS_SAMPLES: u64 = 1 << verifier::layout::BUS_BITS;
 
@@ -150,9 +154,9 @@ pub struct Bus {
     /// The loop that takes the last point, until the phases after the GKR do.
     zs_wire: K,
     zs_ret: K,
-    /// The events no table checks yet.
-    sk_wire: K,
-    sk_ret: K,
+    /// A child's tables' evaluations: the loop that reads them.
+    ev_wire: K,
+    ev_ret: K,
     /// The rounds of a sumcheck with no `eq` factor.
     pr_wire: K,
     pr_ret: K,
@@ -356,7 +360,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 18],
+    entries: [Expr; 17],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -370,7 +374,7 @@ struct Child {
     table_end: Ext,
     sid_table: Expr,
     cid_table: Expr,
-    skipped: Expr,
+    evaluations_count: Expr,
     sid_keccak: Expr,
     cid_keccak: Expr,
     keccak_value: Ext,
@@ -378,8 +382,7 @@ struct Child {
     keccak_mu: Vec<Ext>,
     keccak_lanes: Vec<Ext>,
     keccak_sigma: Ext,
-    sid_out: Expr,
-    skipped_middle: Expr,
+    outputs_at: Expr,
     keccak_len: Expr,
     keccak_end: Ext,
     sid_layers: Expr,
@@ -425,7 +428,7 @@ fn statement_seed() -> [u64; 4] {
 /// The node: its kind, which reads no child's size, and its tables' columns.
 #[derive(Clone, Debug)]
 pub struct Node {
-    /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round, sink and skip
+    /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round, sink and evaluations
     /// tables, then of WHIR's levels, bits, queries of 32 words, paths, leaves, folds, subspace values and queries
     /// of 64 words, then of the plain sumcheck rounds, the Keccak reduction's layers, the point source and the
     /// Keccak claims' bit weights.
@@ -440,7 +443,7 @@ pub struct Node {
     layers: Layers,
     rounds: Rounds,
     sink: Sink,
-    skip: Skip,
+    evals: Evals,
     whir: Whir,
     plain: Plain,
     keccak: KeccakLayers,
@@ -501,8 +504,8 @@ impl Node {
             point: fresh(),
             zs_wire: fresh(),
             zs_ret: fresh(),
-            sk_wire: fresh(),
-            sk_ret: fresh(),
+            ev_wire: fresh(),
+            ev_ret: fresh(),
             pr_wire: fresh(),
             pr_ret: fresh(),
             kl_wire: fresh(),
@@ -573,7 +576,7 @@ impl Node {
         let layers = Layers::build(&mut tables, &bus, rows(4));
         let rounds = Rounds::build(&mut tables, &bus, rows(5));
         let sink = Sink::build(&mut tables, &bus, rows(6));
-        let skip = Skip::build(&mut tables, &bus, rows(7));
+        let evals = Evals::build(&mut tables, &bus, rows(7));
         let whir = Whir::build(
             &mut tables,
             &shared,
@@ -617,7 +620,7 @@ impl Node {
             layers,
             rounds,
             sink,
-            skip,
+            evals,
             whir,
             plain,
             keccak: keccak_layers,
@@ -653,7 +656,7 @@ impl Node {
             self.layers.table,
             self.rounds.table,
             self.sink.at.table,
-            self.skip.table,
+            self.evals.table,
             self.whir.levels.table,
             self.whir.bits.table,
             self.whir.queries[0].table,
@@ -836,7 +839,7 @@ impl Node {
             .collect();
         row.set(&c.tables, gpow(shapes.len() as u64).0);
         row.set(&c.keccak_height, gpow(shapes[keccak_table].log_height as u64).0);
-        row.set(&c.entries[17], gpow(trace.len(self.shape.table) as u64).0);
+        row.set(&c.entries[16], gpow(trace.len(self.shape.table) as u64).0);
         let greatest = self.shape.walk(trace, id, &shapes);
         assert_eq!(greatest, script.table_rounds, "the table sumcheck's rounds");
         row.set_ext(&c.table_claim, read.table_target);
@@ -871,23 +874,22 @@ impl Node {
 
         // The tables' evaluations: no table checks them yet. The walk goes round those of the Keccak table's output
         // lanes, which the first claim's value reads.
-        row.set(&c.entries[5], gpow(trace.len(self.skip.table) as u64).0);
-        row.set(&c.skipped, gpow(script.head as u64).0);
-        self.skip
-            .walk(tr, grind, trace, &mut sponge, &mut next, script.head, id, 1);
-        let out_id = sponge.sid();
-        row.set(&c.sid_out, out_id);
-        let outputs: Vec<E> = (0..STATE_LANES)
-            .map(|_| {
-                let output = next();
-                tr.absorb(grind, trace, &mut sponge, output, false);
-                output
-            })
-            .collect();
-        row.set(&c.entries[15], gpow(trace.len(self.skip.table) as u64).0);
-        row.set(&c.skipped_middle, gpow(script.middle as u64).0);
-        self.skip
-            .walk(tr, grind, trace, &mut sponge, &mut next, script.middle, id, 6);
+        // The tables' evaluations, a row each, on the relay channel: the Keccak table's output lanes' are among
+        // them, which the first claim's value reads.
+        row.set(&c.entries[5], gpow(trace.len(self.evals.table) as u64).0);
+        row.set(&c.evaluations_count, gpow(script.evaluations as u64).0);
+        let first_evaluation = trace.len(self.evals.table);
+        let mut evaluations = self.evals.walk(
+            tr,
+            grind,
+            trace,
+            &mut sponge,
+            &mut next,
+            script.evaluations,
+            base + EVALS,
+            id,
+        );
+        row.set(&c.outputs_at, evaluations.id(script.outputs_at));
         row.set(&c.sid_keccak, sponge.sid());
         row.set(&c.cid_keccak, sponge.cid());
 
@@ -1002,8 +1004,8 @@ impl Node {
             sigma,
             &keccak_end,
             gpow(keccak_end.point_exponent + short as u64).0,
-            out_id,
-            &outputs,
+            &mut evaluations,
+            script.outputs_at,
         );
         assert_eq!(opened.first_value, first.first_value, "the first claim's value");
         row.set(&c.sid_openings, sponge.sid());
@@ -1024,7 +1026,7 @@ impl Node {
         // each, which the ring switch's rows then weigh by the map's coefficients.
         let (f, g) = map.split_at(ring::MAP);
         let inputs = [&opened.low[..], &keccak_end.point[..short], &opened.slot[..]].concat();
-        row.set(&c.entries[16], gpow(trace.len(self.ring_weight.table) as u64).0);
+        row.set(&c.entries[15], gpow(trace.len(self.ring_weight.table) as u64).0);
         let products = self.ring_weight.walk(trace, &mut relay, id, &inputs);
         row.set(&c.entries[12], gpow(trace.len(self.ring.table) as u64).0);
         let (ring_target, ring_weight) = self
@@ -1066,6 +1068,7 @@ impl Node {
             id,
         );
         self.whir.close(trace, &relay, &script.levels, first_level);
+        self.evals.close(trace, &evaluations, first_evaluation);
         row.set(&c.sid_end, sponge.sid());
         row.set(&c.cid_end, sponge.cid());
         tr.finish(trace, &sponge);
@@ -1299,20 +1302,38 @@ impl Child {
         let iv: [Expr; 4] = t.committed_array("iv");
         let public: [Expr; 4] = t.committed_array("public");
         let init_out = Ext::committed(&mut t, "init out");
-        let [act, stack, depth, bus_bits, cid_ood, cid_bus, sid_gkr, cid_gkr, skipped] = [
-            "act", "stack", "depth", "bus bits", "cid ood", "cid bus", "sid gkr", "cid gkr", "skipped",
+        let [
+            act,
+            stack,
+            depth,
+            bus_bits,
+            cid_ood,
+            cid_bus,
+            sid_gkr,
+            cid_gkr,
+            evaluations_count,
+        ] = [
+            "act",
+            "stack",
+            "depth",
+            "bus bits",
+            "cid ood",
+            "cid bus",
+            "sid gkr",
+            "cid gkr",
+            "evaluations_count",
         ]
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 18] = t.committed_array("entry");
+        let entries: [Expr; 17] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
         let keccak_lanes: Vec<Ext> = (0..verifier::keccak::LANE_BITS)
             .map(|i| Ext::committed(&mut t, &format!("keccak lane {i}")))
             .collect();
-        let [sid_out, skipped_middle] = ["sid out", "skipped middle"].map(|name| t.committed(name));
+        let outputs_at = t.committed("outputs at");
         let [
             sid_keccak,
             cid_keccak,
@@ -1537,7 +1558,7 @@ impl Child {
         // pack and with the segment's. How many tables the child has is its kind's: a free value for now.
         t.push(
             "child: shape",
-            Shape::call(bus, &entries[17], &id, tables_count.clone()),
+            Shape::call(bus, &entries[16], &id, tables_count.clone()),
         );
         t.pull("child: shape return", Shape::returned(bus, &id, &table_rounds));
         t.pull(
@@ -1576,27 +1597,23 @@ impl Child {
             ],
         );
         t.pull("child: table point return", vec![c(bus.zs_ret), table_sink]);
-        // The tables' evaluations: as many as the row says, unchecked for now, but for those of the Keccak table's
-        // output lanes, which the first claim's value reads and the walk goes round.
+        // The tables' evaluations, a row each, as many as the row says: they go on the relay channel, by their
+        // column's index among the child's. Nothing reads them yet but the first claim's value, which reads those of
+        // the Keccak table's output lanes, at an index that is the kind's: a free value for now.
         t.push(
-            "child: skip",
-            Skip::call(bus, &entries[5], sid_table.clone(), skipped.clone(), &id, 1),
-        );
-        t.pull("child: skip return", Skip::returned(bus, &id, 1, &sid_out));
-        // The evaluations are scalars: no challenge is drawn among them.
-        t.constrain(&(&cid_table + &cid_keccak));
-        t.push(
-            "child: skip middle",
-            Skip::call(
+            "child: evaluations",
+            Evals::call(
                 bus,
-                &entries[15],
-                &sid_out * gpow(STATE_LANES as u64),
-                skipped_middle.clone(),
+                &entries[5],
+                sid_table.clone(),
+                &base * gpow(EVALS),
+                evaluations_count.clone(),
                 &id,
-                6,
             ),
         );
-        t.pull("child: skip middle return", Skip::returned(bus, &id, 6, &sid_keccak));
+        t.pull("child: evaluations return", Evals::returned(bus, &id, &sid_keccak));
+        // The evaluations are scalars: no challenge is drawn among them.
+        t.constrain(&(&cid_table + &cid_keccak));
         // The Keccak reduction's first claim. Its challenges: the segment's under a grind, whose nonce counts as a
         // scalar, then the lanes'. The scalar it adds, the committed state's, follows them.
         let first_bits = verifier::grinding_bits((1 + verifier::keccak::LANE_BITS) as u128);
@@ -1721,7 +1738,7 @@ impl Child {
                 &keccak_committed,
                 &keccak_end,
                 &keccak_point * &short,
-                sid_out.clone(),
+                outputs_at.clone(),
                 &short * pack,
             ),
         );
@@ -1764,7 +1781,7 @@ impl Child {
         let slots = gpow(PACK_BITS as u64 + 6);
         t.push(
             "child: ring weight",
-            RingWeight::call(bus, &entries[16], &id, base.clone(), &short * slots),
+            RingWeight::call(bus, &entries[15], &id, base.clone(), &short * slots),
         );
         // WHIR, from the commitment's root: as many levels as the row says.
         t.push(
@@ -1850,7 +1867,7 @@ impl Child {
             table_end,
             sid_table,
             cid_table,
-            skipped,
+            evaluations_count,
             sid_keccak,
             cid_keccak,
             keccak_value,
@@ -1858,8 +1875,7 @@ impl Child {
             keccak_mu,
             keccak_lanes,
             keccak_sigma,
-            sid_out,
-            skipped_middle,
+            outputs_at,
             keccak_len,
             keccak_end,
             sid_layers,

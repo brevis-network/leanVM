@@ -76,6 +76,8 @@ pub struct KeccakLayers {
     after_local: Ext,
     local_counters: [Expr; 2],
     shifts: [Ext; SHIFTS],
+    projections: Vec<Ext>,
+    instances: Ext,
     at_local: Ext,
     factor: Ext,
     beta: Ext,
@@ -339,14 +341,25 @@ impl KeccakLayers {
 
         // 1] The product polynomial's projection, each coefficient under the sum of the instance weights its bit
         // projects from, plus the iota term under all of them, is the claim.
-        let projected = product.iter().enumerate().fold(Ext::zero(), |sum, (c, coefficient)| {
-            let functional = (0..PACK)
-                .filter(|&i| RMFE_PROJECT[i] >> c & 1 == 1)
-                .fold(Ext::zero(), |f, i| f.plus(&mu[i]));
-            sum.plus(&coefficient.times(&functional))
+        // An instance's projection of the polynomial, and the weights' sum, are cells: the check is then a product an
+        // instance and one more.
+        let projections: Vec<Ext> = (0..PACK)
+            .map(|i| {
+                let sum = (0..PRODUCT_BITS)
+                    .filter(|c| RMFE_PROJECT[i] >> c & 1 == 1)
+                    .fold(Ext::zero(), |sum, c| sum.plus(&product[c]));
+                define(&mut t, &format!("projection {i}"), &sum)
+            })
+            .collect();
+        let projected = (mu.iter().zip(&projections)).fold(Ext::zero(), |sum, (weight, projection)| {
+            sum.plus(&weight.times(projection))
         });
-        let weights = mu.iter().fold(Ext::zero(), |sum, weight| sum.plus(weight));
-        assert_eq(&mut t, &projected.plus(&iota.times(&weights)), &value);
+        let instances = define(
+            &mut t,
+            "instances",
+            &mu.iter().fold(Ext::zero(), |sum, weight| sum.plus(weight)),
+        );
+        assert_eq(&mut t, &projected.plus(&iota.times(&instances)), &value);
 
         // 2] The polynomial at `s`, by the powers of `s`, which also give the next instance weights.
         let mut all = vec![Ext::base(&act), s.clone()];
@@ -571,6 +584,8 @@ impl KeccakLayers {
             after_local,
             local_counters,
             shifts,
+            projections,
+            instances,
             at_local,
             factor,
             beta,
@@ -635,13 +650,19 @@ impl KeccakLayers {
 
             // The product polynomial, its projection, and the polynomial at `s`.
             let product: Vec<E> = (0..PRODUCT_BITS).map(|_| read(trace, sponge)).collect();
-            let projected = product.iter().enumerate().fold(E::ZERO, |sum, (c, &coefficient)| {
-                let functional = (0..PACK)
-                    .filter(|&i| RMFE_PROJECT[i] >> c & 1 == 1)
-                    .fold(E::ZERO, |f, i| f + mu[i]);
-                sum + coefficient * functional
-            });
+            let projections: Vec<E> = (0..PACK)
+                .map(|i| {
+                    (0..PRODUCT_BITS)
+                        .filter(|c| RMFE_PROJECT[i] >> c & 1 == 1)
+                        .fold(E::ZERO, |sum, c| sum + product[c])
+                })
+                .collect();
+            let projected = (mu.iter().zip(&projections)).fold(E::ZERO, |sum, (&weight, &p)| sum + weight * p);
             let instances = mu.iter().fold(E::ZERO, |sum, &weight| sum + weight);
+            for (column, &projection) in self.projections.iter().zip(&projections) {
+                row.set_ext(column, projection);
+            }
+            row.set_ext(&self.instances, instances);
             assert_eq!(
                 projected + native.iota * instances,
                 value,

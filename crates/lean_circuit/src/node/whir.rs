@@ -33,7 +33,7 @@ use verifier::{E, K, MerklePath};
 use super::eq::EqProducts;
 use super::ext::{Ext, Row, assert_eq, define};
 use super::rounds::Plain;
-use super::skip::LevelScript;
+use super::script::LevelScript;
 use super::transcript::{Grind, Sponge, Tr};
 use super::{Bus, Relay, Trace, g_inv, next_ids, row_ids};
 use crate::programs::common::{
