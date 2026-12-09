@@ -30,11 +30,12 @@ use verifier::circuit::{
 };
 use verifier::{E, K, MerklePath};
 
+use super::eq::EqProducts;
 use super::ext::{Ext, Row, assert_eq, define};
 use super::rounds::Plain;
-use super::skip::{LevelScript, Skip};
+use super::skip::LevelScript;
 use super::transcript::{Grind, Sponge, Tr};
-use super::{Bus, Sink, Trace, g_inv, next_ids, row_ids};
+use super::{Bus, Relay, Trace, g_inv, next_ids, row_ids};
 use crate::programs::common::{
     PAD_FIRST, PAD_LAST, RATE_LANES, Requests, SharedChannels, one_block_expr, one_block_lanes,
 };
@@ -120,8 +121,7 @@ pub struct Levels {
     act: Expr,
     cont: Expr,
     last: Expr,
-    entries: [Expr; 5],
-    count: Expr,
+    entries: [Expr; 4],
     folds: Expr,
     claim_folded: Ext,
     /// The folds' challenges, `alpha` then `beta`, by how many folds follow.
@@ -150,6 +150,16 @@ pub struct Levels {
     products: [Ext; 2],
     claim_next: Ext,
     claim_end: Ext,
+    /// Where the last point's coordinates are on the relay channel: past the levels before, and past this one's.
+    pid_in: Expr,
+    pid: Expr,
+    /// How often each `alpha` was read, by how many folds follow.
+    alpha_reads: [Expr; FOLDS[1]],
+    /// The last sumcheck's challenges, and how often each was read.
+    tail: [Ext; RESIDUAL[1]],
+    tail_reads: [Expr; RESIDUAL[1]],
+    /// The weight the out-of-domain claim leaves at the last point.
+    ood_weight: Ext,
 }
 
 /// The bit rows' table: a row a challenge.
@@ -355,6 +365,17 @@ fn side(
     tuples
 }
 
+/// A level's out-of-domain point: the level's row, the index of its first challenge and the scalars before them,
+/// its challenges, and the coordinate of the last point its first pairs with.
+#[derive(Clone, Debug)]
+struct Ood {
+    row: usize,
+    cid: u64,
+    sid: u64,
+    point: Vec<E>,
+    from: usize,
+}
+
 /// A challenge a level's queries are cut from, as the transcript gave it.
 #[derive(Clone, Copy, Debug)]
 struct Sample {
@@ -412,9 +433,8 @@ impl Whir {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn walk(
         &self,
-        skip: &Skip,
+        products: &EqProducts,
         plain: &Plain,
-        sink: &Sink,
         tr: &Tr,
         grind: &Grind,
         trace: &mut Trace,
@@ -428,6 +448,11 @@ impl Whir {
     ) {
         assert_eq!(script.len(), openings.len(), "an opening a level");
         let lv = &self.levels;
+        // The last point, as the levels give it: every fold's `alpha`, then the last sumcheck's challenges. And each
+        // level's out-of-domain point, whose weight there waits for the point.
+        let mut alphas: Vec<E> = Vec::new();
+        let mut tail: Vec<E> = Vec::new();
+        let mut oods: Vec<Ood> = Vec::new();
         for (level, (l, paths)) in script.iter().zip(openings).enumerate() {
             let level0 = level == 0;
             assert_eq!(l.rounds, FOLDS[usize::from(level0)], "six folds, then four a level");
@@ -463,6 +488,9 @@ impl Whir {
                 row.set_ext(&lv.challenges[follow][1], beta);
             }
             counters(&mut row, &lv.after_folds, sponge);
+            row.set(&lv.pid_in, gpow(sponge.base + alphas.len() as u64).0);
+            alphas.extend(rounds.iter().map(|&(alpha, _)| alpha));
+            row.set(&lv.pid, gpow(sponge.base + alphas.len() as u64).0);
             // Past the next root's two scalars and the high part's, where a level that has them reads them.
             row.set(&lv.sid_high, sponge.scalar_id(sponge.scalars + 2 + l.rounds as u64));
 
@@ -497,9 +525,18 @@ impl Whir {
                     *coefficient = read(tr, grind, trace, sponge, next);
                     row.set_ext(column, *coefficient);
                 }
-                row.set(&lv.entries[1], gpow(trace.len(skip.table) as u64).0);
-                row.set(&lv.count, gpow(l.middle.len() as u64).0);
-                skip.walk(tr, grind, trace, sponge, next, &l.middle, id, 2);
+                // The out-of-domain point: its first challenge is the one its grind's permutation gives.
+                let cid = sponge.cid();
+                let nonce = next();
+                let mut point = vec![tr.grind(grind, trace, sponge, nonce, verifier::OOD_GRINDING_BITS)];
+                point.extend((1..l.mu).map(|_| tr.challenge(grind, trace, sponge)));
+                oods.push(Ood {
+                    row: z as usize,
+                    cid,
+                    sid: sponge.sid(),
+                    point,
+                    from: alphas.len(),
+                });
             }
             counters(&mut row, &lv.after_middle, sponge);
             if l.root {
@@ -541,12 +578,11 @@ impl Whir {
                 lambda = tr.challenge(grind, trace, sponge);
                 row.set_ext(&lv.lambda, lambda);
             } else {
-                // The last sumcheck, from the folded claim; its point is taken off its channel until the last check
-                // reads it.
+                // The last sumcheck, from the folded claim: its challenges are the last point's last coordinates.
                 let point = TAIL_IDS + TAIL_RANGE * z;
                 let mut end = claim;
                 row.set(&lv.entries[3], gpow(trace.len(plain.table) as u64).0);
-                let tail = plain.walk(
+                tail = plain.walk(
                     tr,
                     grind,
                     trace,
@@ -559,8 +595,9 @@ impl Whir {
                     gpow(SINK_RET + z).0,
                 );
                 row.set_ext(&lv.claim_end, end);
-                row.set(&lv.entries[4], gpow(trace.len(sink.at.table) as u64).0);
-                sink.walk(trace, point, &tail, gpow(SINK_RET + z).0);
+                for (column, &challenge) in lv.tail.iter().zip(&tail) {
+                    row.set_ext(column, challenge);
+                }
             }
             counters(&mut row, &lv.after_tail, sponge);
 
@@ -582,6 +619,40 @@ impl Whir {
             row.set_ext(&lv.claim_next, claim);
             trace.push(lv.table, row);
             root = next_root;
+        }
+
+        // The last point is known: each out-of-domain claim's weight there, against the coordinates past its level.
+        let first_row = trace.len(lv.table) - script.len();
+        let mut relay = Relay::new(sponge.base, [alphas, tail].concat());
+        for ood in &oods {
+            let entry = trace.len(products.table) as u64;
+            let weight = products.walk(
+                trace,
+                &mut relay,
+                &ood.point,
+                ood.cid,
+                ood.sid,
+                verifier::OOD_GRINDING_BITS,
+                ood.from,
+                gpow(SINK_RET + ood.row as u64).0,
+            );
+            let row = trace.row_mut(lv.table, ood.row);
+            row.set(&lv.entries[1], gpow(entry).0);
+            row.set_ext(&lv.ood_weight, weight);
+        }
+        // How often each coordinate was read: the count its level's row takes it back under.
+        let mut start = 0;
+        for (level, l) in script.iter().enumerate() {
+            let row = trace.row_mut(lv.table, first_row + level);
+            for follow in 0..l.rounds {
+                row.set(&lv.alpha_reads[follow], relay.left(start + l.rounds - 1 - follow));
+            }
+            start += l.rounds;
+            if !l.root {
+                for i in 0..l.mu {
+                    row.set(&lv.tail_reads[i], relay.left(start + i));
+                }
+            }
         }
     }
 
@@ -1037,8 +1108,12 @@ impl Levels {
         let high: [Ext; FOLDS[1]] = std::array::from_fn(|j| Ext::committed(&mut t, &format!("high {j}")));
         let [ood, lambda, batched, weight_end] =
             ["ood", "lambda", "batched", "weight end"].map(|name| Ext::committed(&mut t, name));
-        let entries: [Expr; 5] = t.committed_array("entry");
-        let count = t.committed("count");
+        let entries: [Expr; 4] = t.committed_array("entry");
+        let [pid_in, pid] = ["pid in", "pid"].map(|name| t.committed(name));
+        let alpha_reads: [Expr; FOLDS[1]] = t.committed_array("alpha reads");
+        let tail: [Ext; RESIDUAL[1]] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("tail {i}")));
+        let tail_reads: [Expr; RESIDUAL[1]] = t.committed_array("tail reads");
+        let ood_weight = Ext::committed(&mut t, "ood weight");
         let poly: Vec<Ext> = (0..POLY)
             .map(|j| Ext::committed(&mut t, &format!("poly {j}")))
             .collect();
@@ -1070,15 +1145,17 @@ impl Levels {
         for i in 0..2 {
             t.constrain(&(&last * &(&after_middle[i] + &after_poly[i])));
         }
-        for free in [&entries[3], &entries[4]]
-            .into_iter()
-            .cloned()
-            .chain(claim_end.coords())
-        {
+        for free in [entries[3].clone()].into_iter().chain(claim_end.coords()) {
             t.constrain(&(&cont * &free));
         }
-        for free in [&entries[1], &count] {
-            t.constrain(&(&last * free));
+        for free in [entries[1].clone()].into_iter().chain(ood_weight.coords()) {
+            t.constrain(&(&last * &free));
+        }
+        // The last point's coordinates are in a row on the relay channel: each level's `alpha`s, then the last
+        // sumcheck's challenges. A level's own end where the levels before it do, and the rest start past them.
+        t.constrain(&(&(&pid_in * &folds) + &pid));
+        for reads in &alpha_reads[FOLDS[0]..] {
+            t.constrain(&(&idle(&first) * reads));
         }
         // The final polynomial, on the last level: a coefficient a point of the residual cube, of two to five
         // variables, then one a fold. The flags say how far past two the variables go, and so which coefficients the
@@ -1112,6 +1189,21 @@ impl Levels {
                 t.constrain(&(&idle(reads(j)) * &limb));
             }
         }
+        // The last sumcheck has a challenge a variable of the residual: the row holds as many.
+        let tail_gates: Vec<Expr> = (0..RESIDUAL[1])
+            .map(|i| {
+                if i < RESIDUAL[0] {
+                    last.clone()
+                } else {
+                    residual[i - RESIDUAL[0]].clone()
+                }
+            })
+            .collect();
+        for ((challenge, reads), gate) in tail.iter().zip(&tail_reads).zip(&tail_gates) {
+            for value in challenge.coords().into_iter().chain([reads.clone()]) {
+                t.constrain(&(&idle(gate) * &value));
+            }
+        }
         // The scalars past the polynomial: none past the folds on a level that has no polynomial.
         let past = residual
             .iter()
@@ -1130,6 +1222,8 @@ impl Levels {
         // Past the next root's two scalars and the high part's, a coefficient a fold.
         let past = FOLDS.map(|folds| gpow(2 + folds as u64));
         t.constrain(&(&(&after_folds[0] * &(&(&act * past[0]) + &(&first * (past[0] + past[1])))) + &sid_high));
+        // The out-of-domain point is drawn under a grind, whose nonce is a scalar.
+        t.constrain(&(&cont * &(&after_middle[0] + &(&sid_high * gpow(1)))));
         // The queries come after the out-of-domain value, on a level that has one.
         t.constrain(&(&(&after_middle[0] * &(&act + &(&cont * (K(1) + gpow(1))))) + &sid_queries));
         // `lambda` is the one challenge after the queries, on a level that draws it.
@@ -1148,6 +1242,8 @@ impl Levels {
 
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
+        // The row's name to the tables it calls: apart from a child row's, whose index it may share.
+        let sink_ret = &id * gpow(SINK_RET);
         t.pull(
             "whir level: state",
             [
@@ -1155,10 +1251,29 @@ impl Levels {
                 root.to_vec(),
                 vec![first.clone()],
                 claim.coords().to_vec(),
-                vec![ret.clone(), act.clone()],
+                vec![pid_in.clone(), ret.clone(), act.clone()],
             ]
             .concat(),
         );
+        // The row is where the last point's coordinates it holds are from: each goes on the relay channel under no
+        // count, and comes back under the count its readers left.
+        for (follow, reads) in alpha_reads.iter().enumerate() {
+            let at = &pid * gpow(u64::MAX - 1 - follow as u64);
+            let gate = (follow >= FOLDS[0]).then_some(&first);
+            let alpha = &challenges[follow][0];
+            t.flush(
+                Direction::Push,
+                format!("whir level: alpha {follow}"),
+                Relay::at(bus, &at, Expr::one(), alpha),
+                gate,
+            );
+            t.flush(
+                Direction::Pull,
+                format!("whir level: alpha {follow} back"),
+                Relay::at(bus, &at, reads.clone(), alpha),
+                gate,
+            );
+        }
         // The folds, from the level's claim.
         t.push(
             "whir level: folds",
@@ -1225,25 +1340,27 @@ impl Levels {
                 Some(gate),
             );
         }
-        // The out-of-domain point, unchecked for now, then its value.
+        // The out-of-domain point, whose challenges a product's rows read: it leaves the claim's weight at the last
+        // point, against the coordinates past this level's. Then its value.
         t.flush(
             Direction::Push,
-            "whir level: middle".into(),
-            Skip::call(
+            "whir level: ood weight".into(),
+            EqProducts::call(
                 bus,
                 &entries[1],
-                sid_high.clone(),
                 after_folds[1].clone(),
-                count.clone(),
-                &id,
-                2,
+                &sid_high * gpow(1),
+                c(gpow(u64::from(verifier::OOD_GRINDING_BITS))),
+                pid.clone(),
+                mu.clone(),
+                &sink_ret,
             ),
             Some(&cont),
         );
         t.flush(
             Direction::Pull,
-            "whir level: middle return".into(),
-            Skip::returned(bus, &id, 2, &after_middle[0], &after_middle[1]),
+            "whir level: ood weight return".into(),
+            EqProducts::returned(bus, &sink_ret, &ood_weight, &after_middle[1]),
             Some(&cont),
         );
         t.flush(
@@ -1315,11 +1432,34 @@ impl Levels {
             .concat(),
             Some(&cont),
         );
-        // The last sumcheck, of as many rounds as variables are left, from the folded claim; its point goes to the
-        // point channel, and a sink takes it off until the last check reads it.
+        // The last sumcheck, of as many rounds as variables are left, from the folded claim; the row takes its
+        // challenges off the point channel: they are the last point's last coordinates.
         let tail_point = t.structure("tail point", row_ids(TAIL_IDS, TAIL_RANGE));
-        // The row's name to the rounds' table and to the sink: apart from a child row's, whose index it may share.
-        let sink_ret = &id * gpow(SINK_RET);
+        for (i, ((challenge, reads), gate)) in tail.iter().zip(&tail_reads).zip(&tail_gates).enumerate() {
+            let at = &pid * gpow(i as u64);
+            t.flush(
+                Direction::Pull,
+                format!("whir level: tail {i}"),
+                [
+                    vec![c(bus.point), &tail_point * gpow(i as u64)],
+                    challenge.coords().to_vec(),
+                ]
+                .concat(),
+                Some(gate),
+            );
+            t.flush(
+                Direction::Push,
+                format!("whir level: tail {i} out"),
+                Relay::at(bus, &at, Expr::one(), challenge),
+                Some(gate),
+            );
+            t.flush(
+                Direction::Pull,
+                format!("whir level: tail {i} back"),
+                Relay::at(bus, &at, reads.clone(), challenge),
+                Some(gate),
+            );
+        }
         t.flush(
             Direction::Push,
             "whir level: last sumcheck".into(),
@@ -1344,25 +1484,6 @@ impl Levels {
         );
         t.flush(
             Direction::Push,
-            "whir level: last point".into(),
-            vec![
-                c(bus.zs_wire),
-                entries[4].clone(),
-                tail_point,
-                mu.clone(),
-                sink_ret.clone(),
-                Expr::one(),
-            ],
-            Some(&last),
-        );
-        t.flush(
-            Direction::Pull,
-            "whir level: last point return".into(),
-            vec![c(bus.zs_ret), sink_ret],
-            Some(&last),
-        );
-        t.flush(
-            Direction::Push,
             "whir level: next state".into(),
             [
                 vec![
@@ -1375,7 +1496,7 @@ impl Levels {
                 next_root.iter().flat_map(Ext::coords).collect(),
                 vec![Expr::zero()],
                 claim_next.coords().to_vec(),
-                vec![ret.clone(), act.clone()],
+                vec![pid.clone(), ret.clone(), act.clone()],
             ]
             .concat(),
             Some(&cont),
@@ -1401,7 +1522,6 @@ impl Levels {
             cont,
             last,
             entries,
-            count,
             folds,
             claim_folded,
             challenges,
@@ -1427,6 +1547,12 @@ impl Levels {
             products,
             claim_next,
             claim_end,
+            pid_in,
+            pid,
+            alpha_reads,
+            tail,
+            tail_reads,
+            ood_weight,
         }
     }
 }

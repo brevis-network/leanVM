@@ -37,8 +37,6 @@ pub struct LevelScript {
     pub poly: usize,
     /// Whether the next level's root follows: on every level but the last.
     pub root: bool,
-    /// The out-of-domain point, under its grind. None on the last level.
-    pub middle: Vec<Event>,
     /// The challenges the queries are cut from, the first under the query grind.
     pub samples: usize,
     /// The log of the level's domain: the bits of a query, and the height of its Merkle tree.
@@ -162,9 +160,8 @@ impl Script {
                 l.poly = (1 << mu) + fold;
             } else {
                 // The level's row reads the folded polynomial's high part, the out-of-domain value and `lambda`
-                // itself: the out-of-domain point alone passes through here.
+                // itself, and the out-of-domain point has its rows.
                 l.root = true;
-                challenges(&mut l.middle, verifier::OOD_GRINDING_BITS, mu);
             }
             levels.push(l);
         }

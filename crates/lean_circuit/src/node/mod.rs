@@ -12,6 +12,7 @@
 //!
 //! The node is one kind of circuit: its parameters are its tables' rows, and one key takes children of every size.
 
+mod eq;
 mod ext;
 mod gkr;
 mod keccak;
@@ -30,6 +31,7 @@ use verifier::circuit::{
 };
 use verifier::{E, K};
 
+use self::eq::EqProducts;
 use self::ext::{Ext, Row, assert_eq};
 use self::gkr::{Layers, Rounds};
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
@@ -68,6 +70,46 @@ fn g_inv() -> K {
 /// The identifier of the row after: `g^(z + 1)`.
 fn next_ids() -> Recipe {
     row_ids(1, 1)
+}
+
+/// A point on the relay channel, on the values: its coordinates, the exponent their identifiers start from, and how
+/// often each was read so far.
+#[derive(Clone, Debug)]
+pub struct Relay {
+    from: u64,
+    values: Vec<E>,
+    reads: Vec<u64>,
+}
+
+impl Relay {
+    fn new(from: u64, values: Vec<E>) -> Self {
+        Self {
+            from,
+            reads: vec![0; values.len()],
+            values,
+        }
+    }
+
+    /// Read coordinate `j`: its identifier, the count the reader takes it under, and its value.
+    fn read(&mut self, j: usize) -> (u64, u64, E) {
+        let count = self.reads[j];
+        self.reads[j] += 1;
+        (gpow(self.from + j as u64).0, gpow(count).0, self.values[j])
+    }
+
+    /// The count coordinate `j` is left under: the one the row it is of takes it back under.
+    fn left(&self, j: usize) -> u64 {
+        gpow(self.reads[j]).0
+    }
+
+    /// The channel's tuple: the value `value` of identifier `id` under `count`.
+    fn at(bus: &Bus, id: &Expr, count: Expr, value: &Ext) -> Vec<Expr> {
+        [
+            vec![Expr::constant(bus.relay), id.clone(), count],
+            value.coords().to_vec(),
+        ]
+        .concat()
+    }
 }
 
 /// The channels the node's tables talk on.
@@ -123,6 +165,12 @@ pub struct Bus {
     /// The loop that puts a point no table derives yet on the point channel.
     ps_wire: K,
     ps_ret: K,
+    /// A value rows read as often as they ask: a reader takes the tuple under a count and puts it back under the
+    /// next, and the row the value is of puts it under no count and takes it back under the last.
+    relay: K,
+    /// The products of `eq` factors.
+    eq_wire: K,
+    eq_ret: K,
     /// WHIR: the levels, the bit rows and their bits, the queries, the paths and the leaves.
     lv_wire: K,
     lv_ret: K,
@@ -354,6 +402,7 @@ pub struct Node {
     source: Source,
     weights: KeccakWeights,
     openings: KeccakOpenings,
+    products: EqProducts,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -422,6 +471,9 @@ impl Node {
             kl_mu_end: [fresh(), fresh(), fresh()],
             ps_wire: fresh(),
             ps_ret: fresh(),
+            relay: fresh(),
+            eq_wire: fresh(),
+            eq_ret: fresh(),
             lv_wire: fresh(),
             lv_ret: fresh(),
             fd_wire: fresh(),
@@ -469,6 +521,7 @@ impl Node {
         let source = Source::build(&mut tables, &bus, rows(18));
         let weights = KeccakWeights::build(&mut tables, &bus, rows(19));
         let openings = KeccakOpenings::build(&mut tables, &bus, rows(20));
+        let products = EqProducts::build(&mut tables, &bus, rows(21));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -476,7 +529,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 21,
+            params: 22,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -502,6 +555,7 @@ impl Node {
             source,
             weights,
             openings,
+            products,
         }
     }
 
@@ -540,6 +594,7 @@ impl Node {
             self.source.at.table,
             self.weights.table,
             self.openings.table,
+            self.products.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -851,9 +906,8 @@ impl Node {
         row.set(&c.levels, gpow(script.levels.len() as u64).0);
         row.set_ext(&c.target, read.whir_target);
         self.whir.walk(
-            &self.skip,
+            &self.products,
             &self.plain,
-            &self.sink,
             tr,
             grind,
             trace,
@@ -1545,7 +1599,8 @@ impl Child {
                 root.iter().flat_map(Ext::coords).collect(),
                 vec![Expr::one()],
                 target.coords().to_vec(),
-                vec![id.clone(), Expr::one()],
+                // The identifier the last point's coordinates start from, on the relay channel.
+                vec![base.clone(), id.clone(), Expr::one()],
             ]
             .concat(),
         );
