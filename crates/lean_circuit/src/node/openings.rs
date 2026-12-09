@@ -50,6 +50,8 @@ const _: () = assert!(2 * LANES <= 1 << SLOT_BITS && 1 << PACK_BITS == verifier:
 #[derive(Clone, Debug)]
 pub struct Opened {
     pub first_value: E,
+    /// The committed outputs' word.
+    pub word: E,
     pub slices: Vec<E>,
     pub slices_id: u64,
     pub low: Vec<E>,
@@ -330,6 +332,8 @@ impl KeccakOpenings {
                 counters[2][1].clone(),
                 first_value.0.clone(),
                 first_value.1.clone(),
+                word.0.clone(),
+                word.1.clone(),
             ],
         );
         let table = tables.len();
@@ -402,11 +406,13 @@ impl KeccakOpenings {
         .concat()
     }
 
-    /// The tuple the row returns to the caller `ret`: the counters past the openings, and the first claim's value.
-    pub fn returned(bus: &Bus, ret: &Expr, sid: &Expr, cid: &Expr, first_value: &Ext) -> Vec<Expr> {
+    /// The tuple the row returns to the caller `ret`: the counters past the openings, the first claim's value, and
+    /// the committed outputs' word, which is a claim of the child's one opening.
+    pub fn returned(bus: &Bus, ret: &Expr, sid: &Expr, cid: &Expr, first_value: &Ext, word: &Ext) -> Vec<Expr> {
         [
             vec![Expr::constant(bus.ko_ret), ret.clone(), sid.clone(), cid.clone()],
             first_value.coords().to_vec(),
+            word.coords().to_vec(),
         ]
         .concat()
     }
@@ -560,6 +566,7 @@ impl KeccakOpenings {
         trace.push(self.table, row);
         Opened {
             first_value,
+            word,
             slices,
             slices_id,
             low,

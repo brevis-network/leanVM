@@ -192,6 +192,11 @@ pub struct Bus {
     /// A child's tables' evaluations: the loop that reads them.
     ev_wire: K,
     ev_ret: K,
+    /// The batch of the evaluations that are claims of the child's opening: from a row to the one before, what the
+    /// claims after them leave, and the batch from the first on.
+    ev_back: K,
+    ev_tail: K,
+    ev_head: K,
     /// The rounds of a sumcheck with no `eq` factor.
     pr_wire: K,
     pr_ret: K,
@@ -458,6 +463,10 @@ struct Child {
     sid_keccak: Expr,
     cid_keccak: Expr,
     keccak_value: Ext,
+    /// The Keccak reduction's committed outputs' word, and the batch of the stacked columns' evaluations and the
+    /// claims after them: with the ring switch's target they are the claim WHIR starts from.
+    keccak_word: Ext,
+    stacked: Ext,
     keccak_low: Vec<Ext>,
     keccak_mu: Vec<Ext>,
     keccak_lanes: Vec<Ext>,
@@ -626,6 +635,9 @@ impl Node {
             zs_ret: fresh(),
             ev_wire: fresh(),
             ev_ret: fresh(),
+            ev_back: fresh(),
+            ev_tail: fresh(),
+            ev_head: fresh(),
             pr_wire: fresh(),
             pr_ret: fresh(),
             kl_wire: fresh(),
@@ -1502,6 +1514,30 @@ impl Node {
         );
         row.set_ext(&c.ring_target, ring_target);
         row.set_ext(&c.ring_weight, ring_weight);
+        // The claim WHIR starts from: the opening's claims under the powers of the batching challenge. The
+        // evaluations' rows batch those of the columns in the child's stack, from the claims after them.
+        let placed: Vec<bool> = (layout.placements.iter())
+            .flat_map(|table| table.iter().map(Option::is_some))
+            .collect();
+        let ood_value = E {
+            c0: row.get(&c.ood_value.0),
+            c1: row.get(&c.ood_value.1),
+        };
+        let stacked = self.evals.batch(
+            trace,
+            &evaluations,
+            first_evaluation,
+            &placed,
+            gamma,
+            opened.word + gamma * ood_value,
+        );
+        row.set_ext(&c.keccak_word, opened.word);
+        row.set_ext(&c.stacked, stacked);
+        assert_eq!(
+            ring_target + gamma * stacked,
+            read.whir_target,
+            "the claim WHIR starts from"
+        );
         row.set(&c.sid_head, sponge.sid());
         row.set(&c.cid_head, sponge.cid());
 
@@ -1868,6 +1904,7 @@ impl Child {
         ]
         .map(|name| t.committed(name));
         let keccak_value = Ext::committed(&mut t, "keccak value");
+        let [keccak_word, stacked] = ["keccak word", "stacked"].map(|name| Ext::committed(&mut t, name));
         let keccak_committed = Ext::committed(&mut t, "keccak committed");
         // The ring switch: its map's challenges, `f` then `g`, the batching challenge drawn after them, and its
         // target.
@@ -2183,8 +2220,18 @@ impl Child {
                 &base * gpow(EVALS),
                 evaluations_count.clone(),
                 &id,
+                &gamma,
             ),
         );
+        // The claim WHIR starts from: the claims of the child's one opening, each under a power of the batching
+        // challenge. The ring switch's is first; the stacked columns' evaluations follow, which their rows batch from
+        // the last; then the Keccak reduction's committed outputs' word; and the out-of-domain value is last.
+        t.push(
+            "child: the claims past the evaluations",
+            Evals::tail(bus, &id, &keccak_word.plus(&gamma.times(&ood_value))),
+        );
+        t.pull("child: the evaluations' batch", Evals::head(bus, &id, &stacked));
+        assert_eq(&mut t, &target, &ring_target.plus(&gamma.times(&stacked)));
         t.pull("child: evaluations return", Evals::returned(bus, &id, &sid_keccak));
         // The child's constraints and flushes at the table sumcheck's point, a row a multiplication of the kind's
         // program: how long the program is is the kind's, a free value for now. The rows read the bus's weights and
@@ -2437,7 +2484,7 @@ impl Child {
         );
         t.pull(
             "child: keccak openings return",
-            KeccakOpenings::returned(bus, &id, &sid_openings, &cid_openings, &keccak_value),
+            KeccakOpenings::returned(bus, &id, &sid_openings, &cid_openings, &keccak_value, &keccak_word),
         );
         // The ring switch. Its map's challenges are drawn under the batching grind, whose nonce is a scalar and whose
         // bits the stacked claims' count sets: a free value until the child's shape has its rows. The batching
@@ -2565,6 +2612,8 @@ impl Child {
             sid_keccak,
             cid_keccak,
             keccak_value,
+            keccak_word,
+            stacked,
             keccak_low,
             keccak_mu,
             keccak_lanes,
