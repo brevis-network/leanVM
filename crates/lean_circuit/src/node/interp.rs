@@ -22,12 +22,17 @@
 //! and the product, up to the table's height, of the factors of the power of `g`, which the rows of another table
 //! put there by height. A column's unit sums its terms, adds the evaluation the proof gave, and must end in zero.
 //!
+//! And a fourth: what a block's padding rows add to what its table owes the bus. A flush's leaf, plus one, on a
+//! padding row is a polynomial in the table's structure columns, the other columns at their padding values: its
+//! sum over the padding rows is each monomial's sum there, which the rows of another table scan, under `beta` and
+//! the bus's weights. A flush's unit sums those and hands the sum to the flush's row.
+//!
 //! Not sound yet: the program, which is the child's kind's, is free values here. It is to be the table's structure
 //! columns, whose claims a parent defers.
 
 use std::collections::BTreeMap;
 
-use verifier::circuit::{Circuit, Column, Count, Direction, Expr, Monomial, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Circuit, Column, Count, Direction, Expr, Monomial, Structure, TableBuilder, TableKind, gpow};
 use verifier::layout::BUS_BITS;
 use verifier::{E, K};
 
@@ -60,6 +65,8 @@ pub enum Value {
     Published(usize),
     /// A family's product of powers of `g`, by the family and by its number among the family's.
     Product(usize, usize),
+    /// A scan's sum over a table's padding rows, by its number among the scans.
+    Scan(usize),
 }
 
 /// What a row multiplies first.
@@ -85,6 +92,8 @@ pub enum Ends {
     Publish(usize),
     /// Nothing: the leaf is zero.
     Zero,
+    /// What the padding rows of the flush of that index add.
+    Padding(usize),
 }
 
 /// A row of a child's program: the two values it multiplies; the constants the product is added under, to the sum
@@ -416,14 +425,163 @@ pub fn structures(circuit: &Circuit) -> Structures {
     }
 }
 
+/// A scan of a table's padding rows: the table, and a term's factors `(f_k(0), f_k(1))`, one a bit of its height.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scan {
+    pub table: usize,
+    pub factors: Vec<(K, K)>,
+}
+
+/// The program of what the padding rows of `circuit`'s blocks add, and the scans it reads.
+pub struct Paddings {
+    pub steps: Vec<Step>,
+    pub scans: Vec<Scan>,
+    /// How many values the program puts on the relay channel, those before it counted.
+    pub published: usize,
+}
+
+/// The program of what the padding rows of `circuit`'s blocks add to what the tables owe the bus: a unit a flush
+/// whose padding rows add something, after the units that put a monomial's sum on the relay channel where it is of
+/// several scans. The values it puts there are numbered from `published` on.
+///
+/// As the native verifier's `padding_correction`: a flush under a committed gate adds nothing, nor does a table
+/// with no padding row; another's leaf plus one is `beta + 1 + sum_j w_j coord_j`, times the gate if it has one,
+/// with the columns that are no structure column at their padding values.
+///
+/// # Panics
+///
+/// If a structure column in a flush is registered.
+pub fn paddings(circuit: &Circuit, published: usize) -> Paddings {
+    let one = Value::Special(ONE);
+    let mut steps = Vec::new();
+    let mut scans: Vec<Scan> = Vec::new();
+    let mut published = published;
+    let mut index = 0;
+    for (t, table) in circuit.tables.iter().enumerate() {
+        let height = table.log_height;
+        let structure = |c: usize| match &table.columns[c] {
+            Column::Structure(s) => Some(s),
+            _ => None,
+        };
+        // A monomial of structure columns: its sum over the padding rows, where it has one.
+        let mut sums: BTreeMap<Vec<usize>, Option<Value>> = BTreeMap::new();
+        for flush in &table.flushes {
+            let own = index;
+            index += 1;
+            let committed_gate = flush.gate.is_some_and(|gate| structure(gate).is_none());
+            if committed_gate || table.rows == 1 << height {
+                continue;
+            }
+            // The polynomial: each monomial's constant under each of `beta + 1` and the weights.
+            let gated = |mut monomial: Vec<usize>| {
+                monomial.extend(flush.gate);
+                monomial.sort_unstable();
+                monomial
+            };
+            let mut poly: BTreeMap<(Vec<usize>, usize), K> = BTreeMap::from([((gated(Vec::new()), ONE_BETA), K(1))]);
+            for (j, coord) in flush.coords.iter().enumerate() {
+                for &(monomial, constant) in coord.terms() {
+                    let mut constant = constant;
+                    let mut columns = Vec::new();
+                    for column in monomial.columns() {
+                        if structure(column).is_some() {
+                            columns.push(column);
+                        } else {
+                            constant = constant * table.padding[column];
+                        }
+                    }
+                    let slot = poly.entry((gated(columns), weight(j))).or_insert(K(0));
+                    *slot = *slot + constant;
+                }
+            }
+            let mut unit = Vec::new();
+            for ((monomial, under), constant) in poly {
+                if constant == K(0) {
+                    continue;
+                }
+                let sum = *sums.entry(monomial.clone()).or_insert_with(|| {
+                    // The monomial's terms, each a scan; several are summed once, on the channel.
+                    let product = (monomial.iter()).fold(Structure::constant(K(1)), |product, &c| {
+                        let column = structure(c).expect("a structure column");
+                        assert!(column.registered.is_none(), "a registered column in a flush");
+                        product.times(column)
+                    });
+                    let mut terms = Vec::new();
+                    for term in &product.terms {
+                        let factors: Vec<(K, K)> = (0..height)
+                            .map(|k| term.factors.get(k).copied().unwrap_or((K(1), K(1))))
+                            .collect();
+                        // A term that is zero on every padding row adds nothing: from the low bit up, whether
+                        // some value of the bits so far is not zero, and some value above the rows less one.
+                        let (_, above) = factors.iter().enumerate().fold((true, false), |(all, above), (k, f)| {
+                            let (clear, set) = (f.0 != K(0), f.1 != K(0));
+                            let above = if (table.rows - 1) >> k & 1 == 0 {
+                                (set && all) || (clear && above)
+                            } else {
+                                set && above
+                            };
+                            (all && (clear || set), above)
+                        });
+                        if term.coeff == K(0) || !above {
+                            continue;
+                        }
+                        let scan = Scan { table: t, factors };
+                        let number = scans.iter().position(|other| *other == scan).unwrap_or_else(|| {
+                            scans.push(scan);
+                            scans.len() - 1
+                        });
+                        terms.push((term.coeff, Value::Scan(number)));
+                    }
+                    match terms[..] {
+                        [] => None,
+                        [(K(1), scan)] => Some(scan),
+                        _ => {
+                            let start = steps.len();
+                            steps.extend(terms.iter().map(|&(constant, scan)| Step {
+                                to_leaf: constant,
+                                ..Step::new(First::Read(scan), one)
+                            }));
+                            steps[start].keep_leaf = false;
+                            steps.last_mut().expect("a unit's steps").ends = Ends::Publish(published);
+                            published += 1;
+                            Some(Value::Published(published - 1))
+                        }
+                    }
+                });
+                if let Some(sum) = sum {
+                    unit.push(Step {
+                        to_leaf: constant,
+                        ..Step::new(First::Read(Value::Special(under)), sum)
+                    });
+                }
+            }
+            if let Some(first) = unit.first_mut() {
+                first.keep_leaf = false;
+            }
+            if let Some(last) = unit.last_mut() {
+                last.ends = Ends::Padding(own);
+                steps.extend(unit);
+            }
+        }
+    }
+    Paddings {
+        steps,
+        scans,
+        published,
+    }
+}
+
 /// What a program reads past the child's evaluations and the values beside them: the table sumcheck's point on the
-/// relay channel and how many coordinates it has, the families' products there, and where the program's own values
-/// go there.
+/// relay channel and how many coordinates it has, the families' products there, the scans' sums there, and where
+/// the program's own values go there. And what the walk leaves: each flush's index whose padding rows add
+/// something, with what they add.
 pub struct Sources<'a> {
     pub challenges: &'a mut Relay,
     pub rounds: usize,
     pub products: &'a mut [Relay],
+    pub scans: &'a mut Relay,
     pub published: Relay,
+    pub paddings: Vec<(usize, E)>,
 }
 
 /// A table that runs a program: the constraints', or the flushes'.
@@ -477,6 +635,9 @@ struct LeafCells {
     out_id: Expr,
     out_reads: Expr,
     zero: Expr,
+    /// Whether the row hands the leaf to a flush's row as what its padding rows add: `out_id` is then the flush's
+    /// index.
+    pads: Expr,
 }
 
 impl Program {
@@ -537,15 +698,14 @@ impl Program {
                 "leaf'",
                 &value.times_base(&keep_leaf).plus(&product.times_base(&to_leaf)),
             );
-            let [publishes, zero] = ["publishes", "zero"].map(|name| t.boolean(name));
+            let [publishes, zero, pads] = ["publishes", "zero", "pads"].map(|name| t.boolean(name));
             let [out_id, out_reads] = ["out id", "out reads"].map(|name| t.committed(name));
             for limb in next.coords() {
                 t.constrain(&(&zero * &limb));
             }
-            // Only a row that puts its leaf on the channel says where.
-            for unused in [&out_id, &out_reads] {
-                t.constrain(&(&(&act + &publishes) * unused));
-            }
+            // Only a row that puts its leaf on the channel, or hands it to a flush, says where.
+            t.constrain(&(&(&(&act + &publishes) + &pads) * &out_id));
+            t.constrain(&(&(&act + &publishes) * &out_reads));
             LeafCells {
                 to_leaf,
                 fold: fold_leaf,
@@ -556,6 +716,7 @@ impl Program {
                 out_id,
                 out_reads,
                 zero,
+                pads,
             }
         });
         let starts = (!leaves).then(|| t.boolean("starts"));
@@ -568,7 +729,7 @@ impl Program {
         // one on the relay channel, or holds a zero.
         let ends = leaf
             .as_ref()
-            .map_or(hands.clone(), |l| &(&hands + &l.publishes) + &l.zero);
+            .map_or(hands.clone(), |l| &(&(&hands + &l.publishes) + &l.zero) + &l.pads);
         t.constrain(&(&(&cont * &ends) + &reset));
         t.constrain(&(&(&keep + &cont) + &reset));
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
@@ -666,6 +827,12 @@ impl Program {
                 Relay::at(bus, &l.out_id, l.out_reads.clone(), &l.next),
                 Some(&l.publishes),
             );
+            t.flush(
+                Direction::Push,
+                "program: a flush's padding rows".into(),
+                Self::flush_padding(bus, &ret, l.out_id.clone(), &l.next),
+                Some(&l.pads),
+            );
         }
         t.flush(
             Direction::Push,
@@ -755,6 +922,15 @@ impl Program {
         .concat()
     }
 
+    /// The tuple that hands the caller `ret` what the padding rows of its flush `index` add.
+    pub fn flush_padding(bus: &Bus, ret: &Expr, index: Expr, padding: &Ext) -> Vec<Expr> {
+        [
+            vec![Expr::constant(bus.cn_pad), ret.clone(), index],
+            padding.coords().to_vec(),
+        ]
+        .concat()
+    }
+
     /// Walk a child's program for the caller `ret`: `evaluations` are the child's on the relay channel, `specials`
     /// the values beside them, `seeds` each table's seed, for the constraints' program, and `sources` what the
     /// structure columns' units read, for the flushes'.
@@ -773,13 +949,13 @@ impl Program {
         evaluations: &mut Relay,
         specials: &mut Relay,
         seeds: &[E],
-        mut sources: Option<Sources>,
+        mut sources: Option<&mut Sources>,
     ) -> Vec<E> {
         let mut handed = Vec::new();
         let mut units = 0u64;
         let mut publishers = Vec::new();
         let (mut sum, mut leaf) = (E::ZERO, E::ZERO);
-        let mut read = |value: Value, sources: &mut Option<Sources>| {
+        let mut read = |value: Value, sources: &mut Option<&mut Sources>| {
             let other = sources.as_mut();
             let missing = "a step of the structure columns' program";
             match value {
@@ -791,13 +967,14 @@ impl Program {
                 }
                 Value::Published(number) => other.expect(missing).published.read(number),
                 Value::Product(family, number) => other.expect(missing).products[family].read(number),
+                Value::Scan(number) => other.expect(missing).scans.read(number),
             }
         };
         let own = if self.leaf.is_some() { Ends::Flush } else { Ends::Table };
         for (i, step) in steps.iter().enumerate() {
             let left = (steps.len() - i) as u64;
             let more = left > 1;
-            let other = matches!(step.ends, Ends::Publish(_) | Ends::Zero);
+            let other = matches!(step.ends, Ends::Publish(_) | Ends::Zero | Ends::Padding(_));
             assert!(
                 step.ends == Ends::Nothing || step.ends == own || (other && self.leaf.is_some()),
                 "a step of the table's program"
@@ -876,6 +1053,11 @@ impl Program {
                 (Ends::Zero, Some(l), _) => {
                     row.set(&l.zero, 1);
                     assert_eq!(leaf, E::ZERO, "step {i}: a structure column at the point");
+                }
+                (Ends::Padding(flush), Some(l), Some(sources)) => {
+                    row.set(&l.pads, 1);
+                    row.set(&l.out_id, gpow(flush as u64).0);
+                    sources.paddings.push((flush, leaf));
                 }
                 _ => {}
             }

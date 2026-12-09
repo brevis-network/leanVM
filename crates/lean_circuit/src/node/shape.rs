@@ -85,6 +85,10 @@ pub struct Shape {
     /// last, as powers of `g`.
     nodes: [Expr; 2],
     nodes_past: [Expr; 2],
+    /// The table's rows less one and `g` to its height go on the relay channel, for the rows that sum over its
+    /// padding rows: where the tables' start there, and how often this one's is read.
+    shapes_id: Expr,
+    shape_reads: Expr,
     /// The table's weight in the table sumcheck's last check, which it reads on the relay channel by its height:
     /// where the weights start there, and how often this one was read before.
     weights_id: Expr,
@@ -125,6 +129,7 @@ impl Shape {
         let [xi_id, xi_reads] = ["xi id", "xi reads"].map(|name| t.committed(name));
         let [pushed, pulled, xi, total] =
             ["pushed", "pulled", "xi", "forms before"].map(|name| Ext::committed(&mut t, name));
+        let [shapes_id, shape_reads] = ["shapes id", "shape reads"].map(|name| t.committed(name));
         let nodes = ["first push node", "first pull node"].map(|name| t.committed(name));
         let nodes_past = ["push node past", "pull node past"].map(|name| t.committed(name));
         // A table of no flush has no sums and takes no node.
@@ -200,6 +205,7 @@ impl Shape {
                     weights_id.clone(),
                     later,
                     xi_id.clone(),
+                    shapes_id.clone(),
                 ],
                 total.coords().to_vec(),
             ]
@@ -235,6 +241,14 @@ impl Shape {
             "shape: table's forms".into(),
             Flushes::forms(bus, &ret, index.clone(), &pushed, &pulled, &nodes_past),
             Some(&flushed),
+        );
+        // The table's rows less one and its height, on the relay channel by the table's index.
+        let own = &shapes_id * &index;
+        let shape = Ext(packed(&low), power(&act, &height));
+        t.push("shape: rows and height", Relay::at(bus, &own, Expr::one(), &shape));
+        t.pull(
+            "shape: rows and height back",
+            Relay::at(bus, &own, shape_reads.clone(), &shape),
         );
         // The table's blocks' nodes, by the tables' order: its flushes' rows take them one after another.
         t.pull(
@@ -338,6 +352,8 @@ impl Shape {
             total,
             nodes,
             nodes_past,
+            shapes_id,
+            shape_reads,
             weights_id,
             weight_reads,
             weight,
@@ -345,8 +361,17 @@ impl Shape {
     }
 
     /// The tuple that calls the table at row `entry` for the caller `ret`, over `count` tables: the tables' weights
-    /// are on the relay channel from the identifier `weights_id` on, by height, and `xi` at `xi_id`.
-    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr, weights_id: Expr, xi_id: Expr) -> Vec<Expr> {
+    /// are on the relay channel from the identifier `weights_id` on, by height, and `xi` at `xi_id`; the tables'
+    /// rows and heights go there from `shapes_id` on.
+    pub fn call(
+        bus: &Bus,
+        entry: &Expr,
+        ret: &Expr,
+        count: Expr,
+        weights_id: Expr,
+        xi_id: Expr,
+        shapes_id: Expr,
+    ) -> Vec<Expr> {
         vec![
             Expr::constant(bus.sh_wire),
             entry.clone(),
@@ -358,6 +383,7 @@ impl Shape {
             weights_id,
             Expr::zero(),
             xi_id,
+            shapes_id,
             Expr::zero(),
             Expr::zero(),
         ]
@@ -384,8 +410,8 @@ impl Shape {
 
     /// Walk a child's tables for the caller `ret`: `chain` holds, a table, what the tables after it leave the last
     /// check, its seed, and what its constraints' rows hand back; `forms` a table's flushes' two sums, where it has
-    /// flushes; `nodes` its blocks' nodes; `weights` the tables' weights by height, on the relay channel; `xi` the
-    /// relay's read of it.
+    /// flushes; `nodes` its blocks' nodes; `on_channel` the tables' rows less one and heights on the relay channel,
+    /// read already; `weights` the tables' weights by height there; `xi` the relay's read of it.
     /// Returns the greatest height, each table's weight, and the last check's value.
     ///
     /// # Panics
@@ -399,6 +425,7 @@ impl Shape {
         chain: &[(E, E, E)],
         forms: &[Option<[E; 2]>],
         nodes: &[Nodes],
+        on_channel: &Relay,
         weights: &mut Relay,
         xi: &mut dyn FnMut() -> (u64, u64, E),
     ) -> (usize, Vec<E>, E) {
@@ -451,6 +478,13 @@ impl Shape {
             let (xi_id, xi_reads, xi) = xi();
             let [pushed, pulled] = forms[i].unwrap_or([E::ZERO; 2]);
             let form = pushed + xi * pulled;
+            row.set(&self.shapes_id, on_channel.id(0));
+            row.set(&self.shape_reads, on_channel.left(i));
+            assert_eq!(
+                (on_channel.values[i].c0, on_channel.values[i].c1),
+                (table.rows - 1, gpow(table.log_height as u64).0),
+                "table {i}: its rows and height on the channel"
+            );
             row.set(&self.flushed, u64::from(forms[i].is_some()));
             for side in 0..2 {
                 row.set(&self.nodes[side], gpow(nodes[i][0][side]).0);

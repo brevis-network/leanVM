@@ -15,8 +15,11 @@
 //! The table sumcheck starts from what the tables owe the bus's trees: a side, each block's selector, once and once
 //! more under what the block's padding rows add. The rows sum those too, and the last hands the two sums back.
 //!
-//! Not sound yet: which table a flush is of, its side, and whether it is gated are the kind's, and free values here;
-//! so is what a block's padding rows add.
+//! What a block's padding rows add comes from the rows of the child's program, for the flushes whose padding rows
+//! add something.
+//!
+//! Not sound yet: which table a flush is of, its side, whether it is gated and whether its padding rows add
+//! something are the kind's, and free values here.
 
 use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
 use verifier::{E, K};
@@ -39,7 +42,8 @@ pub struct FlushAt {
     pub node: u64,
     pub level: u64,
     pub selector: E,
-    pub padding: E,
+    /// What the block's padding rows add, where a unit of the program hands it.
+    pub padding: Option<E>,
 }
 
 /// The flushes' table.
@@ -78,6 +82,7 @@ pub struct Flushes {
     sums_next: [Ext; 2],
     /// What the block's padding rows add, the selector under one more than it, and what the blocks so far owe the
     /// two trees, before the row and after.
+    pads: Expr,
     padding: Ext,
     padded: Ext,
     owed: [Ext; 2],
@@ -110,6 +115,11 @@ impl Flushes {
         ];
         let [padding, owed_push, owed_pull] =
             ["padding", "owed push", "owed pull"].map(|name| Ext::committed(&mut t, name));
+        // The padding rows of a flush the program has no unit for add nothing.
+        let pads = t.boolean("pads");
+        for limb in padding.coords() {
+            t.constrain(&(&(&act + &pads) * &limb));
+        }
         let padded = define(&mut t, "padded", &selector.times(&padding.plus(&Ext::base(&act))));
         let owed = [owed_push, owed_pull];
         let owed_next = [
@@ -174,6 +184,12 @@ impl Flushes {
         let plain = &act + &gated;
         let handed = Ext(&(&leaf.0 + &gated) + &(&plain * &beta.0), &leaf.1 + &(&plain * &beta.1));
         t.pull("flush: leaf", Program::flush_leaf(bus, &ret, index.clone(), &handed));
+        t.flush(
+            Direction::Pull,
+            "flush: padding rows".into(),
+            Program::flush_padding(bus, &ret, index.clone(), &padding),
+            Some(&pads),
+        );
         t.pull(
             "flush: selector",
             Selectors::node(bus, &ret, &pull, &node, &level, &selector),
@@ -242,6 +258,7 @@ impl Flushes {
             weighted,
             sums,
             sums_next,
+            pads,
             padding,
             padded,
             owed,
@@ -369,8 +386,10 @@ impl Flushes {
             for (column, &sum) in self.sums_next.iter().zip(&sums) {
                 row.set_ext(column, sum);
             }
-            let padded = flush.selector * (E::ONE + flush.padding);
-            row.set_ext(&self.padding, flush.padding);
+            let padding = flush.padding.unwrap_or(E::ZERO);
+            let padded = flush.selector * (E::ONE + padding);
+            row.set(&self.pads, u64::from(flush.padding.is_some()));
+            row.set_ext(&self.padding, padding);
             row.set_ext(&self.padded, padded);
             for (column, &sum) in self.owed.iter().zip(&owed) {
                 row.set_ext(column, sum);
