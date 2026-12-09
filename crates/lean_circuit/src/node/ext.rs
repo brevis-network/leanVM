@@ -81,6 +81,11 @@ impl Row {
         self.0[verifier::circuit::single_column(column)] = value;
     }
 
+    /// The value of a single column.
+    pub fn get(&self, column: &Expr) -> u64 {
+        self.0[verifier::circuit::single_column(column)]
+    }
+
     /// Set a value of `E`, two single columns.
     pub fn set_ext(&mut self, column: &Ext, value: E) {
         self.set(&column.0, value.c0);

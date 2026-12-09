@@ -25,54 +25,59 @@ pub enum Event {
     Grind(u32),
 }
 
-/// The challenges a WHIR level cuts its queries from.
-#[derive(Clone, Copy, Debug)]
-pub struct QueryRun {
-    /// The index of the first, among the script's challenges.
-    pub first: usize,
-    /// How many challenges.
+/// What a WHIR level reads, in the segments the node's level row walks.
+#[derive(Clone, Debug, Default)]
+pub struct LevelScript {
+    /// The folds, and on the last level the final polynomial.
+    pub folds: Vec<Event>,
+    /// Whether the next level's root follows: on every level but the last.
+    pub root: bool,
+    /// After the root: the folded polynomial's high part and the out-of-domain sample. None on the last level.
+    pub middle: Vec<Event>,
+    /// The challenges the queries are cut from, the first under the query grind.
     pub samples: usize,
-    /// The log of the level's domain: the bits of a query.
+    /// The log of the level's domain: the bits of a query, and the height of its Merkle tree.
     pub depth: usize,
     /// The queries.
     pub count: usize,
+    /// The words of a leaf.
+    pub leaf_words: usize,
+    /// After the queries: `lambda`, or on the last level the final sumcheck.
+    pub tail: Vec<Event>,
 }
 
-/// The events of a circuit's proof after its bus's GKR, in order, and where the WHIR queries are drawn.
+/// The events of a circuit's proof after its bus's GKR, in order.
 #[derive(Clone, Debug, Default)]
 pub struct Script {
-    /// The events.
-    pub events: Vec<Event>,
-    /// Per WHIR level, its queries' challenges.
-    pub queries: Vec<QueryRun>,
-    challenges: usize,
+    /// From the table sumcheck to the batching challenge.
+    pub head: Vec<Event>,
+    /// WHIR, level by level.
+    pub levels: Vec<LevelScript>,
+}
+
+fn scalars(events: &mut Vec<Event>, count: usize) {
+    events.extend(std::iter::repeat_n(Event::Scalar, count));
+}
+
+/// `count` challenges, the first under a grind of `bits` bits: no grind at all for no bit.
+fn challenges(events: &mut Vec<Event>, bits: u32, count: usize) {
+    if count == 0 {
+        assert_eq!(bits, 0, "a grind is followed by a challenge");
+        return;
+    }
+    events.push(if bits > 0 { Event::Grind(bits) } else { Event::Challenge });
+    events.extend(std::iter::repeat_n(Event::Challenge, count - 1));
+}
+
+/// A sumcheck of `rounds` rounds, each `per_round` scalars and a challenge.
+fn sumcheck(events: &mut Vec<Event>, rounds: usize, per_round: usize) {
+    for _ in 0..rounds {
+        scalars(events, per_round);
+        challenges(events, 0, 1);
+    }
 }
 
 impl Script {
-    fn scalars(&mut self, count: usize) {
-        self.events.extend(std::iter::repeat_n(Event::Scalar, count));
-    }
-
-    /// `count` challenges, the first under a grind of `bits` bits: no grind at all for no bit.
-    fn challenges(&mut self, bits: u32, count: usize) {
-        if count == 0 {
-            assert_eq!(bits, 0, "a grind is followed by a challenge");
-            return;
-        }
-        let first = if bits > 0 { Event::Grind(bits) } else { Event::Challenge };
-        self.events.push(first);
-        self.events.extend(std::iter::repeat_n(Event::Challenge, count - 1));
-        self.challenges += count;
-    }
-
-    /// A sumcheck of `rounds` rounds, each `scalars` scalars and a challenge.
-    fn sumcheck(&mut self, rounds: usize, scalars: usize) {
-        for _ in 0..rounds {
-            self.scalars(scalars);
-            self.challenges(0, 1);
-        }
-    }
-
     /// The events after the GKR of a proof of `circuit` at rate `2^-log_inv_rate`, as the native verifier walks them
     /// (`verify_circuit_with_iv`, `verify_keccak`, `ring_switch`, `verify_whir`).
     ///
@@ -80,96 +85,81 @@ impl Script {
     ///
     /// If the circuit has no layout or the commitment no configuration: no proof of it verifies.
     pub fn after_gkr(circuit: &Circuit, layout: &CircuitLayout, log_inv_rate: usize) -> Self {
-        let mut s = Self::default();
+        let mut head = Vec::new();
+        let s = &mut head;
         // The table sumcheck: a message of degree three a round, then every column's evaluation.
         let constraints: usize = circuit.tables.iter().map(|t| t.constraints.len()).sum();
         let powers = constraints + verifier::N_BUS_TREES;
-        s.challenges(verifier::grinding_bits(powers as u128 - 1), 1);
+        challenges(s, verifier::grinding_bits(powers as u128 - 1), 1);
         let rounds = circuit.tables.iter().map(|t| t.log_height).max().unwrap_or(0);
-        s.sumcheck(rounds, 3);
-        s.scalars(circuit.tables.iter().map(|t| t.width()).sum());
+        sumcheck(s, rounds, 3);
+        scalars(s, circuit.tables.iter().map(|t| t.width()).sum());
 
         // The Keccak reduction: the segment and the lane, then a layer per round of a segment, then the openings.
         let shape = layout.keccak.1;
         let segments = shape.segments();
         let segment_bits = segments.next_power_of_two().trailing_zeros() as usize;
         let pack_bits = PACK.trailing_zeros() as usize;
-        s.challenges(
+        challenges(
+            s,
             verifier::grinding_bits((segment_bits + LANE_BITS) as u128),
             segment_bits,
         );
-        s.challenges(0, LANE_BITS);
-        s.scalars(usize::from(segments > 1));
+        challenges(s, 0, LANE_BITS);
+        scalars(s, usize::from(segments > 1));
         for _ in 0..shape.depth {
-            s.scalars(PRODUCT_BITS);
-            s.challenges(verifier::grinding_bits(PRODUCT_BITS as u128 - 1), 1);
-            s.sumcheck(shape.log_steps - pack_bits + segment_bits, 2);
-            s.sumcheck(LOCAL_BITS, 3);
-            s.scalars(3);
-            s.challenges(verifier::grinding_bits(2), 1);
+            scalars(s, PRODUCT_BITS);
+            challenges(s, verifier::grinding_bits(PRODUCT_BITS as u128 - 1), 1);
+            sumcheck(s, shape.log_steps - pack_bits + segment_bits, 2);
+            sumcheck(s, LOCAL_BITS, 3);
+            scalars(s, 3);
+            challenges(s, verifier::grinding_bits(2), 1);
         }
         if segments > 1 {
-            s.sumcheck(shape.slot_bits(), 2);
-            s.scalars(1);
+            sumcheck(s, shape.slot_bits(), 2);
+            scalars(s, 1);
         }
-        s.sumcheck(pack_bits, 2);
-        s.sumcheck(shape.slot_bits(), 2);
-        s.scalars(verifier::layout::K_BITS);
+        sumcheck(s, pack_bits, 2);
+        sumcheck(s, shape.slot_bits(), 2);
+        scalars(s, verifier::layout::K_BITS);
 
         // The ring switch under the batching grind, then the batching challenge.
         let claims = verifier::circuit::stacked_claims(layout);
-        s.challenges(verifier::batch_grinding_bits(claims), 16);
-        s.challenges(0, 1);
+        challenges(s, verifier::batch_grinding_bits(claims), 16);
+        challenges(s, 0, 1);
 
         // WHIR, level by level.
         let config = verifier::derive_config(layout.stack_log, log_inv_rate).expect("a commitment's configuration");
-        let levels = config.folds.len();
+        let last = config.folds.len() - 1;
         let mut folded = 0;
+        let mut levels = Vec::with_capacity(last + 1);
         for (level, (&fold, &rate)) in config.folds.iter().zip(&config.log_inv_rates).enumerate() {
+            let mut l = LevelScript::default();
             for _ in 0..fold {
-                s.scalars(4);
-                s.challenges(verifier::FOLD_GRINDING_BITS, 1);
-                s.challenges(0, 1);
+                scalars(&mut l.folds, 4);
+                challenges(&mut l.folds, verifier::FOLD_GRINDING_BITS, 1);
+                challenges(&mut l.folds, 0, 1);
             }
             folded += fold;
             let mu = layout.stack_log - folded;
-            let depth = mu + rate;
-            let count = config.queries[level];
-            let samples = count.div_ceil(128 / depth);
-            let run = |s: &Self| QueryRun {
-                first: s.challenges,
-                samples,
-                depth,
-                count,
-            };
-            if level + 1 == levels {
-                s.scalars((1 << mu) + fold);
-                s.queries.push(run(&s));
-                s.challenges(verifier::QUERY_GRINDING_BITS, samples);
-                s.sumcheck(mu, 2);
+            l.depth = mu + rate;
+            l.count = config.queries[level];
+            l.samples = l.count.div_ceil(128 / l.depth);
+            // Level 0 commits the witness in `K`, a word a lane; a deeper level a folded one in `E`, two words.
+            l.leaf_words = if level == 0 { 1 << fold } else { 2 << fold };
+            if level == last {
+                scalars(&mut l.folds, (1 << mu) + fold);
+                sumcheck(&mut l.tail, mu, 2);
             } else {
-                s.scalars(2 + fold);
-                s.challenges(verifier::OOD_GRINDING_BITS, mu);
-                s.scalars(1);
-                s.queries.push(run(&s));
-                s.challenges(verifier::QUERY_GRINDING_BITS, samples);
-                s.challenges(0, 1);
+                l.root = true;
+                scalars(&mut l.middle, fold);
+                challenges(&mut l.middle, verifier::OOD_GRINDING_BITS, mu);
+                scalars(&mut l.middle, 1);
+                challenges(&mut l.tail, 0, 1);
             }
+            levels.push(l);
         }
-        s
-    }
-
-    /// The queries a level cuts from the script's challenges, as `sample_queries` does.
-    pub fn queries_of(run: &QueryRun, challenges: &[E]) -> Vec<u64> {
-        let per_word = 128 / run.depth;
-        let mut out = Vec::with_capacity(run.count);
-        for sample in &challenges[run.first..run.first + run.samples] {
-            let word = u128::from(sample.c0) | u128::from(sample.c1) << 64;
-            for chunk in 0..per_word.min(run.count - out.len()) {
-                out.push((word >> (chunk * run.depth)) as u64 & ((1 << run.depth) - 1));
-            }
-        }
-        out
+        Self { head, levels }
     }
 }
 
@@ -184,6 +174,7 @@ pub struct Skip {
     cid_next: Expr,
     cnt: Expr,
     ret: Expr,
+    tag: Expr,
     act: Expr,
     gbits: Expr,
     scalar: Expr,
@@ -198,8 +189,8 @@ impl Skip {
     /// The table, of `rows` events.
     pub fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
         let mut t = TableBuilder::new("node skip", rows);
-        let [sid, cid, sid_next, cid_next, cnt, ret, act, gbits] =
-            ["sid", "cid", "sid'", "cid'", "cnt", "ret", "act", "grind bits"].map(|name| t.committed(name));
+        let [sid, cid, sid_next, cid_next, cnt, ret, tag, act, gbits] =
+            ["sid", "cid", "sid'", "cid'", "cnt", "ret", "tag", "act", "grind bits"].map(|name| t.committed(name));
         let [scalar, nonce, challenge, cont, last] =
             ["scalar", "nonce", "challenge", "cont", "last"].map(|name| t.boolean(name));
         let value = Ext::committed(&mut t, "value");
@@ -225,6 +216,7 @@ impl Skip {
                 cid.clone(),
                 cnt.clone(),
                 ret.clone(),
+                tag.clone(),
                 act.clone(),
             ],
         );
@@ -255,6 +247,7 @@ impl Skip {
                 cid_next.clone(),
                 &cnt * g_inv(),
                 ret.clone(),
+                tag.clone(),
                 act.clone(),
             ],
             Some(&cont),
@@ -262,7 +255,13 @@ impl Skip {
         t.flush(
             Direction::Push,
             "skip: return".into(),
-            vec![c(bus.sk_ret), ret.clone(), sid_next.clone(), cid_next.clone()],
+            vec![
+                c(bus.sk_ret),
+                ret.clone(),
+                tag.clone(),
+                sid_next.clone(),
+                cid_next.clone(),
+            ],
             Some(&last),
         );
         let table = tables.len();
@@ -275,6 +274,7 @@ impl Skip {
             cid_next,
             cnt,
             ret,
+            tag,
             act,
             gbits,
             scalar,
@@ -286,7 +286,33 @@ impl Skip {
         }
     }
 
-    /// Walk `events` for the caller `ret`, over the scalars `next` gives. Returns the challenges, in order.
+    /// The tuple that calls the table at row `entry` for `count` events, from the counters `sid` and `cid`.
+    pub fn call(bus: &Bus, entry: &Expr, sid: Expr, cid: Expr, count: Expr, ret: &Expr, tag: u64) -> Vec<Expr> {
+        vec![
+            Expr::constant(bus.sk_wire),
+            entry.clone(),
+            sid,
+            cid,
+            count,
+            ret.clone(),
+            Expr::constant(K(tag)),
+            Expr::one(),
+        ]
+    }
+
+    /// The tuple the table returns to the caller `ret` of the call tagged `tag`: the counters past the events.
+    pub fn returned(bus: &Bus, ret: &Expr, tag: u64, sid: &Expr, cid: &Expr) -> Vec<Expr> {
+        vec![
+            Expr::constant(bus.sk_ret),
+            ret.clone(),
+            Expr::constant(K(tag)),
+            sid.clone(),
+            cid.clone(),
+        ]
+    }
+
+    /// Walk `events` for the caller `ret`, its call tagged `tag`, over the scalars `next` gives.
+    /// Returns the challenges, in order.
     #[allow(clippy::too_many_arguments)]
     pub fn walk(
         &self,
@@ -297,6 +323,7 @@ impl Skip {
         next: &mut dyn FnMut() -> E,
         events: &[Event],
         ret: u64,
+        tag: u64,
     ) -> Vec<E> {
         let mut challenges = Vec::new();
         for (i, &event) in events.iter().enumerate() {
@@ -306,6 +333,7 @@ impl Skip {
             row.set(&self.cid, sponge.cid());
             row.set(&self.cnt, gpow(left).0);
             row.set(&self.ret, ret);
+            row.set(&self.tag, tag);
             row.set(&self.act, 1);
             row.set(&self.cont, u64::from(left > 1));
             row.set(&self.last, u64::from(left == 1));

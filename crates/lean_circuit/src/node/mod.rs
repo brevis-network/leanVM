@@ -16,6 +16,7 @@ mod ext;
 mod gkr;
 mod skip;
 mod transcript;
+mod whir;
 
 use keccak256::STATE_LANES;
 use verifier::circuit::{
@@ -29,6 +30,7 @@ use self::ext::{Ext, Row, assert_eq};
 use self::gkr::{Layers, Rounds};
 use self::skip::{Script, Skip};
 use self::transcript::{Grind, Sponge, Tr};
+use self::whir::Whir;
 use crate::programs::common::{Requests, SharedChannels, bytes_of, lanes, one_block_expr, one_block_lanes, row_ids};
 use crate::witness::{CircuitWitness, KeccakCall};
 
@@ -76,6 +78,18 @@ pub struct Bus {
     /// The events no table checks yet.
     sk_wire: K,
     sk_ret: K,
+    /// WHIR: the levels, the bit rows and their bits, the queries, the paths and the leaves.
+    lv_wire: K,
+    lv_ret: K,
+    bt_wire: K,
+    bt_ret: K,
+    bit: K,
+    qr_wire: K,
+    qr_ret: K,
+    mk_wire: K,
+    mk_ret: K,
+    lf_wire: K,
+    lf_ret: K,
     /// A child's IV and public input, from the statement.
     child: K,
 }
@@ -189,12 +203,15 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 6],
+    entries: [Expr; 7],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
     cid_gkr: Expr,
     skipped: Expr,
+    sid_head: Expr,
+    cid_head: Expr,
+    levels: Expr,
     sid_end: Expr,
     cid_end: Expr,
     values: [Ext; 3],
@@ -220,7 +237,7 @@ fn statement_seed() -> [u64; 4] {
 #[derive(Clone, Debug)]
 pub struct Node {
     /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round, sink and skip
-    /// tables.
+    /// tables, then of WHIR's levels, bits, queries, paths and leaves.
     pub kind: CircuitKind,
     /// The rate a child's proof must announce.
     pub log_inv_rate: usize,
@@ -233,6 +250,7 @@ pub struct Node {
     rounds: Rounds,
     sink: Sink,
     skip: Skip,
+    whir: Whir,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -284,6 +302,17 @@ impl Node {
             zs_ret: fresh(),
             sk_wire: fresh(),
             sk_ret: fresh(),
+            lv_wire: fresh(),
+            lv_ret: fresh(),
+            bt_wire: fresh(),
+            bt_ret: fresh(),
+            bit: fresh(),
+            qr_wire: fresh(),
+            qr_ret: fresh(),
+            mk_wire: fresh(),
+            mk_ret: fresh(),
+            lf_wire: fresh(),
+            lf_ret: fresh(),
             child: fresh(),
         };
         let mut requests = Requests::default();
@@ -298,12 +327,15 @@ impl Node {
         let rounds = Rounds::build(&mut tables, &bus, rows(5));
         let sink = Sink::build(&mut tables, &bus, rows(6));
         let skip = Skip::build(&mut tables, &bus, rows(7));
-        // The calls: the statement's, each child's first permutation, each transcript row's.
+        let whir = Whir::build(&mut tables, &shared, &bus, &mut requests, [8, 9, 10, 11, 12].map(rows));
+        // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
+        // and the leaves.
         let keccak = tables.len();
-        tables.push(keccak_component_kind(&shared.keccak, rows(0) + rows(1) + 1));
+        let calls = rows(0) + rows(1) + rows(11) + rows(12) + 1;
+        tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 8,
+            params: 13,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -323,6 +355,7 @@ impl Node {
             rounds,
             sink,
             skip,
+            whir,
         }
     }
 
@@ -348,6 +381,11 @@ impl Node {
             self.rounds.table,
             self.sink.at.table,
             self.skip.table,
+            self.whir.levels.table,
+            self.whir.bits.table,
+            self.whir.queries.table,
+            self.whir.paths.table,
+            self.whir.leaves.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -460,23 +498,37 @@ impl Node {
         }
         row.set(&c.point, gpow(end.point_exponent).0);
 
-        // The rest of the transcript, to its end: no table checks it yet.
+        // From the table sumcheck to the batching challenge: no table checks it yet.
         let script = Script::after_gkr(child.circuit, &layout, self.log_inv_rate);
         row.set(&c.entries[5], gpow(trace.len(self.skip.table) as u64).0);
-        row.set(&c.skipped, gpow(script.events.len() as u64).0);
-        let challenges = self
-            .skip
-            .walk(tr, grind, trace, &mut sponge, &mut next, &script.events, id);
+        row.set(&c.skipped, gpow(script.head.len() as u64).0);
+        self.skip
+            .walk(tr, grind, trace, &mut sponge, &mut next, &script.head, id, 1);
+        row.set(&c.sid_head, sponge.sid());
+        row.set(&c.cid_head, sponge.cid());
+
+        // WHIR: each level's reads, and its queries' leaves and paths, from the commitment's root.
+        let root: Vec<u64> = (c.root.iter())
+            .flat_map(|half| [row.get(&half.0), row.get(&half.1)])
+            .collect();
+        row.set(&c.entries[6], gpow(trace.len(self.whir.levels.table) as u64).0);
+        row.set(&c.levels, gpow(script.levels.len() as u64).0);
+        self.whir.walk(
+            &self.skip,
+            tr,
+            grind,
+            trace,
+            &mut sponge,
+            &mut next,
+            &script.levels,
+            &read.openings,
+            root.try_into().expect("a root of four lanes"),
+            id,
+        );
         row.set(&c.sid_end, sponge.sid());
         row.set(&c.cid_end, sponge.cid());
         tr.finish(trace, &sponge);
         assert!(scalars.next().is_none(), "every scalar the native verifier read");
-        // The walk drew the native verifier's challenges: each level's queries are the ones it opened.
-        assert_eq!(script.queries.len(), read.openings.len(), "an opening a level");
-        for (run, opened) in script.queries.iter().zip(&read.openings) {
-            let positions: Vec<u64> = opened.iter().map(|path| path.leaf_index).collect();
-            assert_eq!(Script::queries_of(run, &challenges), positions, "a level's queries");
-        }
 
         // The last point, taken off its channel.
         row.set(&c.entries[4], gpow(trace.len(self.sink.at.table) as u64).0);
@@ -651,25 +703,13 @@ impl Child {
         let iv: [Expr; 4] = t.committed_array("iv");
         let public: [Expr; 4] = t.committed_array("public");
         let init_out = Ext::committed(&mut t, "init out");
-        let [
-            act,
-            stack,
-            depth,
-            bus_bits,
-            cid_ood,
-            cid_bus,
-            sid_gkr,
-            cid_gkr,
-            skipped,
-            sid_end,
-            cid_end,
-            point,
-        ] = [
-            "act", "stack", "depth", "bus bits", "cid ood", "cid bus", "sid gkr", "cid gkr", "skipped", "sid end",
-            "cid end", "point",
+        let [act, stack, depth, bus_bits, cid_ood, cid_bus, sid_gkr, cid_gkr, skipped] = [
+            "act", "stack", "depth", "bus bits", "cid ood", "cid bus", "sid gkr", "cid gkr", "skipped",
         ]
         .map(|name| t.committed(name));
-        let entries: [Expr; 6] = t.committed_array("entry");
+        let [sid_head, cid_head, levels, sid_end, cid_end, point] =
+            ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
+        let entries: [Expr; 7] = t.committed_array("entry");
         let rate = Ext::committed(&mut t, "rate");
         let root: [Ext; 2] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("root {i}")));
         let ood_first = Ext::committed(&mut t, "ood first");
@@ -821,22 +861,39 @@ impl Child {
             ]
             .concat(),
         );
-        // The rest of the transcript: as many events as the row says, unchecked for now.
+        // From the table sumcheck to the batching challenge: as many events as the row says, unchecked for now.
         t.push(
             "child: skip",
-            vec![
-                c(bus.sk_wire),
-                entries[5].clone(),
+            Skip::call(
+                bus,
+                &entries[5],
                 sid_gkr.clone(),
                 cid_gkr.clone(),
                 skipped.clone(),
-                id.clone(),
-                Expr::one(),
-            ],
+                &id,
+                1,
+            ),
+        );
+        t.pull("child: skip return", Skip::returned(bus, &id, 1, &sid_head, &cid_head));
+        // WHIR, from the commitment's root: as many levels as the row says.
+        t.push(
+            "child: whir",
+            [
+                vec![
+                    c(bus.lv_wire),
+                    entries[6].clone(),
+                    sid_head.clone(),
+                    cid_head.clone(),
+                    levels.clone(),
+                ],
+                root.iter().flat_map(Ext::coords).collect(),
+                vec![Expr::one(), id.clone(), Expr::one()],
+            ]
+            .concat(),
         );
         t.pull(
-            "child: skip return",
-            vec![c(bus.sk_ret), id.clone(), sid_end.clone(), cid_end.clone()],
+            "child: whir return",
+            vec![c(bus.lv_ret), id.clone(), sid_end.clone(), cid_end.clone()],
         );
         t.pull(
             "child: transcript end",
@@ -880,6 +937,9 @@ impl Child {
             sid_gkr,
             cid_gkr,
             skipped,
+            sid_head,
+            cid_head,
+            levels,
             sid_end,
             cid_end,
             values,
