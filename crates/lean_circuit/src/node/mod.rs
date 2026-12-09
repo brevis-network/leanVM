@@ -87,8 +87,18 @@ pub struct Bus {
     bt_wire: K,
     bt_ret: K,
     bit: K,
-    qr_wire: K,
-    qr_ret: K,
+    /// The query tables, of 32 words then of 64: their state, their return, and the four tuples beside the state.
+    qr_wire: [K; 2],
+    qr_ret: [K; 2],
+    qr_side: [[K; 4]; 2],
+    /// The four tuples beside a bit row's state, and the accumulators a level's bit rows return.
+    bt_side: [K; 4],
+    bt_side_ret: K,
+    /// A leaf's words: a block's first nine lanes, and its last eight.
+    words: [K; 2],
+    /// A query's first subspace values, and the one past its last coordinate.
+    what: K,
+    what_top: K,
     mk_wire: K,
     mk_ret: K,
     qg_wire: K,
@@ -242,7 +252,8 @@ fn statement_seed() -> [u64; 4] {
 #[derive(Clone, Debug)]
 pub struct Node {
     /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round, sink and skip
-    /// tables, then of WHIR's levels, bits, queries, paths, leaves, folds and subspace values.
+    /// tables, then of WHIR's levels, bits, queries of 32 words, paths, leaves, folds, subspace values and queries
+    /// of 64 words.
     pub kind: CircuitKind,
     /// The rate a child's proof must announce.
     pub log_inv_rate: usize,
@@ -315,8 +326,17 @@ impl Node {
             bt_wire: fresh(),
             bt_ret: fresh(),
             bit: fresh(),
-            qr_wire: fresh(),
-            qr_ret: fresh(),
+            qr_wire: [fresh(), fresh()],
+            qr_ret: [fresh(), fresh()],
+            qr_side: [
+                [fresh(), fresh(), fresh(), fresh()],
+                [fresh(), fresh(), fresh(), fresh()],
+            ],
+            bt_side: [fresh(), fresh(), fresh(), fresh()],
+            bt_side_ret: fresh(),
+            words: [fresh(), fresh()],
+            what: fresh(),
+            what_top: fresh(),
             mk_wire: fresh(),
             mk_ret: fresh(),
             qg_wire: fresh(),
@@ -341,7 +361,7 @@ impl Node {
             &shared,
             &bus,
             &mut requests,
-            [8, 9, 10, 11, 12, 13, 14].map(rows),
+            [8, 9, 10, 11, 12, 13, 14, 15].map(rows),
         );
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
@@ -350,7 +370,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 15,
+            params: 16,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -398,11 +418,12 @@ impl Node {
             self.skip.table,
             self.whir.levels.table,
             self.whir.bits.table,
-            self.whir.queries.table,
+            self.whir.queries[0].table,
             self.whir.paths.table,
             self.whir.leaves.table,
             self.whir.folds.table,
             self.whir.subspace.table,
+            self.whir.queries[1].table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)

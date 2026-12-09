@@ -36,7 +36,7 @@ pub struct LevelScript {
     pub poly: Vec<Event>,
     /// Whether the next level's root follows: on every level but the last.
     pub root: bool,
-    /// After the root: the folded polynomial's high part and the out-of-domain sample. None on the last level.
+    /// The out-of-domain point, under its grind. None on the last level.
     pub middle: Vec<Event>,
     /// The challenges the queries are cut from, the first under the query grind.
     pub samples: usize,
@@ -46,7 +46,7 @@ pub struct LevelScript {
     pub count: usize,
     /// The words of a leaf.
     pub leaf_words: usize,
-    /// After the queries: `lambda`, or on the last level the final sumcheck.
+    /// After the queries, on the last level: the final sumcheck.
     pub tail: Vec<Event>,
 }
 
@@ -154,11 +154,10 @@ impl Script {
                 scalars(&mut l.poly, (1 << mu) + fold);
                 sumcheck(&mut l.tail, mu, 2);
             } else {
+                // The level's row reads the folded polynomial's high part, the out-of-domain value and `lambda`
+                // itself: the out-of-domain point alone passes through here.
                 l.root = true;
-                scalars(&mut l.middle, fold);
                 challenges(&mut l.middle, verifier::OOD_GRINDING_BITS, mu);
-                scalars(&mut l.middle, 1);
-                challenges(&mut l.tail, 0, 1);
             }
             levels.push(l);
         }
