@@ -60,8 +60,7 @@ fn run<P: isa::Prover>(cli: Cli) {
                 "stable",
                 "the circuit proves on the stable prover's pool: pass --prover stable"
             );
-            let _ = (n, xmss_per_leaf, leaf_log_inv_rate, plan);
-            panic!("the recursion circuit is not ported to this branch: it is being redesigned");
+            circuit::run_node(n, xmss_per_leaf, leaf_log_inv_rate, cli.log_inv_rate, plan);
         }
         Command::Circuit {
             xmss,
@@ -196,13 +195,14 @@ enum Command {
         #[arg(long)]
         describe: bool,
     },
-    /// Aggregate n leanXMSS circuit leaves with the recursion circuit, the VM's `recursion` on circuits.
+    /// Walk leanXMSS circuit leaves with the recursion node, as far as the node is built: its report says what it
+    /// checks and what it does not yet.
     CircuitRecursion {
-        /// Number of child leaves.
-        #[arg(long, default_value = "2")]
+        /// Number of child leaves: one, so far.
+        #[arg(long, default_value = "1")]
         n: usize,
         /// leanXMSS signatures in each leaf.
-        #[arg(long, default_value = "1400")]
+        #[arg(long, default_value = "1300")]
         xmss_per_leaf: usize,
         /// WHIR inverse-rate logarithm of the leaves (1 through 4).
         #[arg(

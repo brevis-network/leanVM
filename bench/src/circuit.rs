@@ -316,6 +316,80 @@ pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate
     }
 }
 
+/// The recursion node over one leanXMSS leaf, as far as it is built: a pass is the node's witness, from the leaf's
+/// proof, then the node's proof.
+pub fn run_node(n: usize, xmss_per_leaf: usize, leaf_log_inv_rate: usize, log_inv_rate: usize, plan: Plan) {
+    use lean_circuit::node::{ChildProof, Node};
+    assert_eq!(n, 1, "the node takes one child so far");
+    let signers = signers_cache::get_signers::<StableProver>(xmss_per_leaf)[..xmss_per_leaf].to_vec();
+    let leaf = XmssCircuit::new(xmss_per_leaf);
+    let (leaf_witness, leaf_public) = leaf.witness(&signers);
+    let leaf_iv = leaf.kind.iv();
+    let leaf_params = [xmss_per_leaf as u64];
+    let (leaf_proof, _) = lean_circuit::prove_kind(
+        leaf_iv,
+        &leaf_params,
+        &leaf.circuit,
+        &leaf_witness,
+        &leaf_public,
+        leaf_log_inv_rate,
+    )
+    .expect("the leaf proves");
+    let child = ChildProof {
+        circuit: &leaf.circuit,
+        iv: instance_iv(leaf_iv, &leaf_params),
+        public_input: leaf_public,
+        // The node walks the instance's proof: past the parameters the proof leads with.
+        proof: &leaf_proof[8 * leaf_params.len()..],
+    };
+    let node = Node::new(leaf_log_inv_rate);
+    let node_iv = node.kind.iv();
+    let trace_span = tracing::info_span!("node", log_inv_rate).entered();
+    let ((proof, stats, instance, witness_time), time) = plan.warm_then_measure(|last| {
+        let _quiet = (!last).then(bench_harness::suppress_tracing);
+        let started = std::time::Instant::now();
+        let instance = node.instance(&child);
+        let witness_time = started.elapsed();
+        let (proof, stats) = lean_circuit::prove_kind(
+            node_iv,
+            &instance.params,
+            &instance.circuit,
+            &instance.witness,
+            &instance.public,
+            log_inv_rate,
+        )
+        .expect("the node proves");
+        (proof, stats, instance, witness_time)
+    });
+    let (_, verify_time) = Plan::new(plan.repeat, 0).measure_quiet(|_| {
+        let params = verify_kind(&node.kind, node_iv, &instance.public, &proof).expect("the node's proof verifies");
+        assert_eq!(params, instance.params, "the shape the proof names");
+    });
+    drop(trace_span);
+    report(
+        &format!(
+            "\nnode over one leaf of {} leanXMSS signatures, leaf rate = 1/{}, node rate = 1/{}",
+            pretty_integer(xmss_per_leaf),
+            1 << leaf_log_inv_rate,
+            1 << log_inv_rate
+        ),
+        &stats,
+        proof.len(),
+        &time,
+    );
+    println!(
+        "  of which the witness        : {} s (the leaf verified natively, then the rows)",
+        pretty_f64(witness_time.as_secs_f64())
+    );
+    println!(
+        "  verifying                   : {} ms",
+        pretty_f64(verify_time.mean() * 1000.0)
+    );
+    println!("  checked                     : the transcript, the bus's GKR, the queries' leaves and Merkle paths");
+    println!("  not checked yet             : the leaf's shape and IV, the table sumcheck and its terminal, the");
+    println!("                                Keccak reduction, the folds and what the leaves fold to");
+}
+
 #[cfg(any())] // not ported to main's leanXMSS and proof format yet
 /// Set to prove the leaves of `run_recursion` in a process of their own.
 const PROVE_LEAVES: &str = "LEANCIRCUIT_PROVE_LEAVES";
