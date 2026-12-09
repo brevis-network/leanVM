@@ -17,14 +17,12 @@ The differences from the VM, each checked against the counting probe (`--log`):
 - The stacked opening has one claim per placed column, where the VM has 13 in all, and its batching grind grows with
   them.
 - The proof leads with the rate alone, and the bus sends no boundary value.
-- The witness builds every structure column term by term, a step the VM does not have.
+- The structure columns are built once per circuit, in its proving key, so a proof does not pay for them.
 
 Usage:
     circuit.py --circuit circuit.json --log-inv-rate 2
     circuit.py --circuit circuit.json --log-inv-rate 2 --calib calib/m3pro-4t-stable.json
     circuit.py --circuit circuit.json --log traced.log --all      # check the formulas against the probe
-    circuit.py --circuit circuit.json --log traced.log --calib calib/m3pro-4t-stable.json \\
-               --calibrate-witness m3pro-4t > calib/m3pro-4t-circuit.json
 """
 import argparse
 import json
@@ -187,8 +185,7 @@ def counts(model, s):
                   "key": key})
 
     # ---- witness ----
-    add("witness.structure", "witness", "structure columns", "Σ_j structure_terms_j·2^tau_j", s["structure_terms"],
-        "term values", "witness_terms")
+    add("fill", "witness", "Fill columns", "lanes·2^(stack_log−6)", lanes * lane_words, "K words", "fill_words")
     add("qkeccak", "witness", "q_keccak", "rounds_per_segment·middle_states·held_blocks",
         depth * (segments - 1) * held, "block·rounds", "qkeccak_block_rounds")
 
@@ -514,22 +511,6 @@ def checks(model, d, run):
     return out
 
 
-def witness_calibration(model, d, run, calib, device):
-    """The constant of the witness's structure columns from one traced run: term values per second of the `Witness`
-    span, less `q_keccak`'s share at the VM's constant."""
-    s = shapes(model, d, next(c["log_inv_rate"] for c in run["counts"] if c["site"] == "circuit"))
-    rows = {c["id"]: c["value"] for c in counts(model, s)}
-    measured, _ = measured_stages(run)
-    seconds = measured["witness"] - rows["qkeccak"] / calib["constants"]["qkeccak_block_rounds"]
-    return {
-        "about": "The constants of a leanCircuit proof's own steps. The steps it shares with the VM take the VM's "
-                 "constants of the same device.",
-        "provenance": {"prover": "stable", "device": device, "reference": d["name"],
-                       "log_inv_rate": s["log_inv_rate"], "reference_runs": 1},
-        "constants": {"witness_terms": rows["witness.structure"] / seconds},
-    }
-
-
 def verify(model, d, run, show_all):
     """Print the comparison of the formulas with the probes of a traced run. Returns the entries that differ."""
     import verify as vm_verify
@@ -559,8 +540,6 @@ def main():
                     help="a calibration file; repeat it to add the constants of a second one")
     ap.add_argument("--log", help="a traced run of the measurement copy: check the formulas against its probes")
     ap.add_argument("--all", action="store_true", help="with --log, list every entry and not only those that differ")
-    ap.add_argument("--calibrate-witness", metavar="DEVICE",
-                    help="with --log and --calib, print the circuit's own calibration file for this device")
     args = ap.parse_args()
     model = shape.load_model(args.model)
     d = load(args.circuit)
@@ -574,11 +553,6 @@ def main():
             more = json.load(f)
         calib = calib or {"constants": {}}
         calib["constants"].update(more["constants"])
-    if args.calibrate_witness:
-        if not (run and calib):
-            raise SystemExit("--calibrate-witness needs --log and --calib")
-        print(json.dumps(witness_calibration(model, d, run, calib, args.calibrate_witness), indent=1))
-        return 0
     rate = args.log_inv_rate
     if rate is None and run:
         rate = next((c["log_inv_rate"] for c in run["counts"] if c["site"] == "circuit"), None)

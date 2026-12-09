@@ -95,11 +95,11 @@ Section 1 of the comparison marks each shape quantity that crosses a power of tw
 ```
 cargo leanvm-bench --prover stable circuit --xmss 1400 --describe > .build/circuit.json
 python3 bench/cost_model/circuit.py --circuit .build/circuit.json --log-inv-rate 2 \
-    --calib bench/cost_model/calib/m3pro-4t-stable.json --calib bench/cost_model/calib/m3pro-4t-circuit.json
+    --calib bench/cost_model/calib/m3pro-4t-stable.json
 ```
 
 - The structure lists, per table, its rows, its height, its columns by kind, the terms of its structure columns, and the monomials of its constraints and of its flushes' coordinates. `circuit.py` derives the proof's shape from it: the stack, the bus's trees, each table's summand as the table sumcheck groups it, the claims of the stacked opening, the scalars in the proof.
-- A circuit's proof runs the VM's protocol, so the rows from the commitment on are `cost.py`'s and take the VM's constants. The witness of a circuit has a step of its own, the structure columns, whose constant is in the device's `-circuit.json` file.
+- A circuit's proof runs the VM's protocol, so its rows are `cost.py`'s and take the VM's constants. The structure columns are built once per circuit, in its proving key, and are no row of a proof.
 - With `--log`, `circuit.py` also checks the shape against the probes of a traced run, entry by entry, as `verify.py` does for a VM run, and sets each stage's predicted time beside its span.
 
 The module's docstring lists how a circuit's layout differs from the VM's.
