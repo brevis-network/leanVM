@@ -25,6 +25,7 @@ mod ring_weight;
 mod rounds;
 mod script;
 mod shape;
+mod table_weights;
 mod transcript;
 mod weights;
 mod whir;
@@ -51,6 +52,7 @@ use self::ring_weight::RingWeight;
 use self::rounds::Plain;
 use self::script::Script;
 use self::shape::{Shape, TableShape};
+use self::table_weights::TableWeights;
 use self::transcript::{Grind, Sponge, Tr};
 use self::weights::KeccakWeights;
 use self::whir::Whir;
@@ -72,6 +74,11 @@ const KECCAK_POINT: u64 = 1 << 30;
 const KECCAK_SINK_RET: u64 = 1 << 43;
 /// The coordinates of an instance of a pack: the low ones of the Keccak table's point.
 const PACK_BITS: usize = verifier::keccak::PACK.trailing_zeros() as usize;
+/// The exponents, past a child's base, the identifiers on the relay channel start from of the bus's point, of the
+/// table sumcheck's challenges, and of the tables' weights by height: clear of the evaluations'.
+const ZETA: u64 = 1 << 22;
+const TABLE_CHALLENGES: u64 = 1 << 23;
+const WEIGHTS: u64 = 1 << 24;
 /// The exponent, past a child's base, its evaluations' identifiers on the relay channel start from: clear of the
 /// coordinates of the point WHIR ends on.
 const EVALS: u64 = 1 << 20;
@@ -215,6 +222,10 @@ pub struct Bus {
     /// The rows that evaluate a child's flushes' leaves: their state and their return.
     cf_wire: K,
     cf_ret: K,
+    /// The tables' weights: their rows' state, the product that comes back up the rows, and their return.
+    tw_wire: K,
+    tw_back: K,
+    tw_ret: K,
     /// A child's flushes: the loop over them.
     fl_wire: K,
     fl_ret: K,
@@ -339,11 +350,13 @@ struct Samples {
     value: Ext,
 }
 
-/// The loop that takes a point's coordinates off the point channel.
+/// The loop that takes a point's coordinates off the point channel and puts them on the relay channel.
 #[derive(Clone, Debug)]
 struct Sink {
     at: Loop,
     rd: Expr,
+    rid: Expr,
+    reads: Expr,
     value: Ext,
 }
 
@@ -377,7 +390,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 20],
+    entries: [Expr; 21],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -488,6 +501,7 @@ pub struct Node {
     constraints: Program,
     flushes: Flushes,
     leaves: Program,
+    table_weights: TableWeights,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -577,6 +591,9 @@ impl Node {
             cn_leaf: fresh(),
             cf_wire: fresh(),
             cf_ret: fresh(),
+            tw_wire: fresh(),
+            tw_back: fresh(),
+            tw_ret: fresh(),
             fl_wire: fresh(),
             fl_ret: fresh(),
             relay: fresh(),
@@ -638,6 +655,7 @@ impl Node {
         let constraints = Program::build(&mut tables, &bus, rows(26), false);
         let flushes = Flushes::build(&mut tables, &bus, rows(27));
         let leaves = Program::build(&mut tables, &bus, rows(28), true);
+        let table_weights = TableWeights::build(&mut tables, &bus, rows(29));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -645,7 +663,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 29,
+            params: 30,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -679,6 +697,7 @@ impl Node {
             constraints,
             flushes,
             leaves,
+            table_weights,
         }
     }
 
@@ -725,6 +744,7 @@ impl Node {
             self.constraints.table,
             self.flushes.table,
             self.leaves.table,
+            self.table_weights.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -915,13 +935,24 @@ impl Node {
         row.set_ext(&c.table_end, table_claim);
         row.set(&c.sid_table, sponge.sid());
         row.set(&c.cid_table, sponge.cid());
-        row.set(&c.entries[8], gpow(trace.len(self.sink.at.table) as u64).0);
-        self.sink.walk(
+        // The sumcheck's challenges and the bus's point go on the relay channel: the tables' weights read both.
+        let first_challenge = trace.len(self.sink.at.table);
+        row.set(&c.entries[8], gpow(first_challenge as u64).0);
+        let mut challenges = self.sink.walk(
             trace,
             base + TABLE_POINT,
             &table_point,
             gpow(TABLE_SINK_RET + z as u64).0,
+            base + TABLE_CHALLENGES,
         );
+        let first_zeta = trace.len(self.sink.at.table);
+        row.set(&c.entries[4], gpow(first_zeta as u64).0);
+        let mut zeta = self.sink.walk(trace, end.point_exponent, &end.point, id, base + ZETA);
+        let first_weight = trace.len(self.table_weights.table);
+        row.set(&c.entries[20], gpow(first_weight as u64).0);
+        let mut by_height = self
+            .table_weights
+            .walk(trace, id, &mut zeta, &mut challenges, base + WEIGHTS);
 
         // The tables' evaluations: no table checks them yet. The walk goes round those of the Keccak table's output
         // lanes, which the first claim's value reads.
@@ -1010,8 +1041,16 @@ impl Node {
         row.set(&c.entries[18], gpow(trace.len(self.flushes.table) as u64).0);
         self.flushes.walk(trace, id, &leaves);
         row.set(&c.entries[16], gpow(trace.len(self.shape.table) as u64).0);
-        let greatest = self.shape.walk(trace, id, &shapes, &sums);
+        let (greatest, table_weights) = self.shape.walk(trace, id, &shapes, &sums, &mut by_height);
         assert_eq!(greatest, script.table_rounds, "the table sumcheck's rounds");
+        // The native weights: each table's, by its height, at the sumcheck's point and the bus's.
+        let heights: Vec<usize> = shapes.iter().map(|shape| shape.log_height).collect();
+        let point: Vec<E> = table_point.iter().rev().copied().collect();
+        assert_eq!(
+            table_weights,
+            verifier::table_weights(&heights, &point, &end.point),
+            "the tables' weights"
+        );
         row.set(&c.sid_keccak, sponge.sid());
         row.set(&c.cid_keccak, sponge.cid());
 
@@ -1191,14 +1230,14 @@ impl Node {
         );
         self.whir.close(trace, &relay, &script.levels, first_level);
         self.evals.close(trace, &evaluations, first_evaluation);
+        self.sink.close(trace, &challenges, first_challenge);
+        self.sink.close(trace, &zeta, first_zeta);
+        self.table_weights.close(trace, &by_height, first_weight);
         row.set(&c.sid_end, sponge.sid());
         row.set(&c.cid_end, sponge.cid());
         tr.finish(trace, &sponge);
         assert!(scalars.next().is_none(), "every scalar the native verifier read");
 
-        // The last point, taken off its channel.
-        row.set(&c.entries[4], gpow(trace.len(self.sink.at.table) as u64).0);
-        self.sink.walk(trace, end.point_exponent, &end.point, id);
         trace.push(c.table, row);
     }
 }
@@ -1331,28 +1370,32 @@ impl Samples {
 
 impl Sink {
     fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
-        let mut t = TableBuilder::new("node point sink", rows);
+        let mut t = TableBuilder::new("node point relay", rows);
         let (cnt, ret, act, cont, last) = Loop::columns(&mut t);
-        let rd = t.committed("rd");
+        let [rd, rid, reads] = ["rd", "rid", "reads"].map(|name| t.committed(name));
         let value = Ext::committed(&mut t, "value");
         let c = |channel: K| Expr::constant(channel);
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
-        let state = |id: Expr, rd: Expr, cnt: Expr| vec![c(bus.zs_wire), id, rd, cnt, ret.clone(), act.clone()];
-        t.pull("sink: state", state(id, rd.clone(), cnt.clone()));
+        let state =
+            |id: Expr, rd: Expr, cnt: Expr, rid: Expr| vec![c(bus.zs_wire), id, rd, cnt, ret.clone(), act.clone(), rid];
+        t.pull("point relay: state", state(id, rd.clone(), cnt.clone(), rid.clone()));
         t.pull(
-            "sink: coordinate",
+            "point relay: coordinate",
             [vec![c(bus.point), rd.clone()], value.coords().to_vec()].concat(),
         );
+        // The row is where the coordinate is from, for the rows that read it on the relay channel.
+        t.push("point relay: out", Relay::at(bus, &rid, Expr::one(), &value));
+        t.pull("point relay: back", Relay::at(bus, &rid, reads.clone(), &value));
         t.flush(
             Direction::Push,
-            "sink: next state".into(),
-            state(next_id, &rd * gpow(1), &cnt * g_inv()),
+            "point relay: next state".into(),
+            state(next_id, &rd * gpow(1), &cnt * g_inv(), &rid * gpow(1)),
             Some(&cont),
         );
         t.flush(
             Direction::Push,
-            "sink: return".into(),
+            "point relay: return".into(),
             vec![c(bus.zs_ret), ret.clone()],
             Some(&last),
         );
@@ -1368,18 +1411,33 @@ impl Sink {
                 last,
             },
             rd,
+            rid,
+            reads,
             value,
         }
     }
 
-    /// Take the coordinates of `point`, whose identifiers start at exponent `from`.
-    fn walk(&self, trace: &mut Trace, from: u64, point: &[E], ret: u64) {
+    /// Take the coordinates of `point`, whose identifiers on the point channel start at exponent `from`, to the
+    /// relay channel, from the identifier of exponent `rid` on. Returns them there, read by no row yet.
+    fn walk(&self, trace: &mut Trace, from: u64, point: &[E], ret: u64, rid: u64) -> Relay {
         for (k, &value) in point.iter().enumerate() {
             let mut row = trace.row(self.at.table);
             self.at.fill(&mut row, (point.len() - k) as u64, ret);
             row.set(&self.rd, gpow(from + k as u64).0);
+            row.set(&self.rid, gpow(rid + k as u64).0);
             row.set_ext(&self.value, value);
             trace.push(self.at.table, row);
+        }
+        Relay::new(rid, point.to_vec())
+    }
+
+    /// Close a point once every reader has read: the rows, the first at `first_row`, take their coordinates back
+    /// under the counts their readers left.
+    fn close(&self, trace: &mut Trace, relay: &Relay, first_row: usize) {
+        for j in 0..relay.values.len() {
+            trace
+                .row_mut(self.at.table, first_row + j)
+                .set(&self.reads, relay.left(j));
         }
     }
 }
@@ -1478,7 +1536,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 20] = t.committed_array("entry");
+        let entries: [Expr; 21] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -1736,7 +1794,7 @@ impl Child {
         // pack and with the segment's. How many tables the child has is its kind's: a free value for now.
         t.push(
             "child: shape",
-            Shape::call(bus, &entries[16], &id, tables_count.clone()),
+            Shape::call(bus, &entries[16], &id, tables_count.clone(), &base * gpow(WEIGHTS)),
         );
         t.pull("child: shape return", Shape::returned(bus, &id, &table_rounds));
         t.pull(
@@ -1772,9 +1830,25 @@ impl Child {
                 table_rounds.clone(),
                 table_sink.clone(),
                 Expr::one(),
+                &base * gpow(TABLE_CHALLENGES),
             ],
         );
         t.pull("child: table point return", vec![c(bus.zs_ret), table_sink]);
+        // The tables' weights in the sumcheck's last check, a row a round: from the bus's point and the sumcheck's
+        // challenges, the last first. The shape's rows read their tables' by height.
+        t.push(
+            "child: table weights",
+            TableWeights::call(
+                bus,
+                &entries[20],
+                &id,
+                table_rounds.clone(),
+                &base * gpow(ZETA),
+                &(&base * &table_rounds) * gpow(TABLE_CHALLENGES - 1),
+                &base * gpow(WEIGHTS),
+            ),
+        );
+        t.pull("child: table weights return", vec![c(bus.tw_ret), id.clone()]);
         // The tables' evaluations, a row each, as many as the row says: they go on the relay channel, by their
         // column's index among the child's. Nothing reads them yet but the first claim's value, which reads those of
         // the Keccak table's output lanes, at an index that is the kind's: a free value for now.
@@ -2047,6 +2121,7 @@ impl Child {
                 depth.clone(),
                 id.clone(),
                 Expr::one(),
+                &base * gpow(ZETA),
             ],
         );
         t.pull("child: point sink return", vec![c(bus.zs_ret), id]);

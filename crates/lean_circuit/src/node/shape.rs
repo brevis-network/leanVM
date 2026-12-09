@@ -19,7 +19,7 @@ use verifier::E;
 
 use super::ext::Ext;
 use super::interp::Program;
-use super::{Bus, Trace, g_inv, next_ids, row_ids};
+use super::{Bus, Relay, Trace, g_inv, next_ids, row_ids};
 
 /// Bits of a table's rows, less one, and of a height in unary: heights are at most that.
 const BITS: usize = MAX_TABLE_LOG + 1;
@@ -61,6 +61,11 @@ pub struct Shape {
     /// rows that evaluate the child's constraints hand out.
     index: Expr,
     constraints: Ext,
+    /// The table's weight in the table sumcheck's last check, which it reads on the relay channel by its height:
+    /// where the weights start there, and how often this one was read before.
+    weights_id: Expr,
+    weight_reads: Expr,
+    weight: Ext,
 }
 
 /// A number in unary, packed: bit `j` at `x^j`.
@@ -79,9 +84,18 @@ impl Shape {
     /// The table, of `rows` rows: one a table of a child.
     pub fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
         let mut t = TableBuilder::new("node shape", rows);
-        let [ret, cnt, act, least_word, before_word, index] =
-            ["ret", "cnt", "act", "least word", "greatest before word", "index"].map(|name| t.committed(name));
-        let constraints = Ext::committed(&mut t, "constraints");
+        let [ret, cnt, act, least_word, before_word, index, weights_id, weight_reads] = [
+            "ret",
+            "cnt",
+            "act",
+            "least word",
+            "greatest before word",
+            "index",
+            "weights id",
+            "weight reads",
+        ]
+        .map(|name| t.committed(name));
+        let [constraints, weight] = ["constraints", "weight"].map(|name| Ext::committed(&mut t, name));
         let [cont, last, keccak] = ["cont", "last", "keccak"].map(|name| t.boolean(name));
         let bits = |t: &mut TableBuilder, name: &str| -> Vec<Expr> {
             (0..BITS).map(|j| t.boolean(format!("{name} {j}"))).collect()
@@ -127,7 +141,16 @@ impl Shape {
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
         let state = |id: Expr, cnt: Expr, word: Expr, index: Expr| {
-            vec![c(bus.sh_wire), id, ret.clone(), cnt, act.clone(), word, index]
+            vec![
+                c(bus.sh_wire),
+                id,
+                ret.clone(),
+                cnt,
+                act.clone(),
+                word,
+                index,
+                weights_id.clone(),
+            ]
         };
         t.pull(
             "shape: state",
@@ -138,6 +161,16 @@ impl Shape {
             "shape: next state".into(),
             state(next_id, &cnt * g_inv(), packed(&greatest), &index * gpow(1)),
             Some(&cont),
+        );
+        // The table's weight is the one of its height.
+        let weight_id = &weights_id * &power(&act, &height);
+        t.pull(
+            "shape: table's weight",
+            Relay::at(bus, &weight_id, weight_reads.clone(), &weight),
+        );
+        t.push(
+            "shape: table's weight back",
+            Relay::at(bus, &weight_id, &weight_reads * gpow(1), &weight),
         );
         t.pull(
             "shape: table's constraints",
@@ -175,11 +208,15 @@ impl Shape {
             before_word,
             index,
             constraints,
+            weights_id,
+            weight_reads,
+            weight,
         }
     }
 
-    /// The tuple that calls the table at row `entry` for the caller `ret`, over `count` tables.
-    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr) -> Vec<Expr> {
+    /// The tuple that calls the table at row `entry` for the caller `ret`, over `count` tables: the tables' weights
+    /// are on the relay channel from the identifier `weights_id` on, by height.
+    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr, weights_id: Expr) -> Vec<Expr> {
         vec![
             Expr::constant(bus.sh_wire),
             entry.clone(),
@@ -188,6 +225,7 @@ impl Shape {
             Expr::one(),
             Expr::zero(),
             Expr::one(),
+            weights_id,
         ]
     }
 
@@ -202,12 +240,21 @@ impl Shape {
     }
 
     /// Walk a child's tables for the caller `ret`: `constraints` holds each table's constraints at the table
-    /// sumcheck's point, batched. Returns the greatest height.
+    /// sumcheck's point, batched, and `weights` the tables' weights by height, on the relay channel.
+    /// Returns the greatest height, and each table's weight.
     ///
     /// # Panics
     ///
     /// If a table's height is not the one its rows and its least height give.
-    pub fn walk(&self, trace: &mut Trace, ret: u64, tables: &[TableShape], constraints: &[E]) -> usize {
+    pub fn walk(
+        &self,
+        trace: &mut Trace,
+        ret: u64,
+        tables: &[TableShape],
+        constraints: &[E],
+        weights: &mut Relay,
+    ) -> (usize, Vec<E>) {
+        let mut own = Vec::with_capacity(tables.len());
         assert_eq!(tables.len(), constraints.len(), "a sum a table");
         let unary = |n: usize| -> Vec<u64> { (0..BITS).map(|j| u64::from(n > j)).collect() };
         let word = |n: usize| -> u64 { (1u64 << n) - 1 };
@@ -240,10 +287,15 @@ impl Shape {
             row.set(&self.before_word, word(greatest));
             row.set(&self.index, gpow(i as u64).0);
             row.set_ext(&self.constraints, constraints[i]);
+            let (_, reads, weight) = weights.read(height);
+            row.set(&self.weights_id, weights.id(0));
+            row.set(&self.weight_reads, reads);
+            row.set_ext(&self.weight, weight);
+            own.push(weight);
             greatest = greatest.max(height);
             set(&mut row, &self.greatest, &unary(greatest));
             trace.push(self.table, row);
         }
-        greatest
+        (greatest, own)
     }
 }
