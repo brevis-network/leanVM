@@ -43,7 +43,7 @@ use self::evals::Evals;
 use self::ext::{Ext, Row, assert_eq};
 use self::flushes::Flushes;
 use self::gkr::{Layers, Rounds};
-use self::interp::Constraints;
+use self::interp::Program;
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
 use self::openings::KeccakOpenings;
 use self::ring::Ring;
@@ -212,6 +212,9 @@ pub struct Bus {
     cn_ret: K,
     cn_sum: K,
     cn_leaf: K,
+    /// The rows that evaluate a child's flushes' leaves: their state and their return.
+    cf_wire: K,
+    cf_ret: K,
     /// A child's flushes: the loop over them.
     fl_wire: K,
     fl_ret: K,
@@ -374,7 +377,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 19],
+    entries: [Expr; 20],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -416,8 +419,13 @@ struct Child {
     weight_reads: Expr,
     xi_reads: Expr,
     one_reads: Expr,
-    /// How many flushes the child has.
+    /// How many flushes the child has, and how many steps the program of their leaves.
     flushes: Expr,
+    leaf_program: Expr,
+    /// `beta`, where the row reads it to put one more than it beside the evaluations, and how often that is read.
+    beta: Ext,
+    beta_at: Expr,
+    one_beta_reads: Expr,
     sid_openings: Expr,
     cid_openings: Expr,
     keccak_committed: Ext,
@@ -477,8 +485,9 @@ pub struct Node {
     copy: Copy,
     ring_weight: RingWeight,
     shape: Shape,
-    constraints: Constraints,
+    constraints: Program,
     flushes: Flushes,
+    leaves: Program,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -566,6 +575,8 @@ impl Node {
             cn_ret: fresh(),
             cn_sum: fresh(),
             cn_leaf: fresh(),
+            cf_wire: fresh(),
+            cf_ret: fresh(),
             fl_wire: fresh(),
             fl_ret: fresh(),
             relay: fresh(),
@@ -624,8 +635,9 @@ impl Node {
         let copy = Copy::build(&mut tables, &bus, rows(23));
         let ring_weight = RingWeight::build(&mut tables, &bus, rows(24));
         let shape = Shape::build(&mut tables, &bus, rows(25));
-        let constraints = Constraints::build(&mut tables, &bus, rows(26));
+        let constraints = Program::build(&mut tables, &bus, rows(26), false);
         let flushes = Flushes::build(&mut tables, &bus, rows(27));
+        let leaves = Program::build(&mut tables, &bus, rows(28), true);
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -633,7 +645,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 28,
+            params: 29,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -666,6 +678,7 @@ impl Node {
             shape,
             constraints,
             flushes,
+            leaves,
         }
     }
 
@@ -711,6 +724,7 @@ impl Node {
             self.shape.table,
             self.constraints.table,
             self.flushes.table,
+            self.leaves.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -820,7 +834,7 @@ impl Node {
         let specials_at = base + EVALS - interp::SPECIALS as u64;
         let sampled = self
             .samples
-            .walk(tr, grind, trace, &mut sponge, BUS_SAMPLES, id, 2, specials_at);
+            .walk(tr, grind, trace, &mut sponge, BUS_SAMPLES, id, 2, specials_at + 1);
         row.set(&c.cid_bus, sponge.cid());
         let shared = read_scalar(trace, &mut sponge, &mut next);
         let count = read_scalar(trace, &mut sponge, &mut next);
@@ -928,24 +942,34 @@ impl Node {
         );
         row.set(&c.outputs_at, evaluations.id(script.outputs_at));
 
-        // The child's constraints at the point, a row a term, and each table's sum to its row of the shape.
-        let steps = interp::program(child.circuit);
-        // Beside the evaluations: the bus's weights past the first and `beta`, as the sampling loop drew them, then
-        // the first weight, `xi` and the constant one.
-        let mut specials = Relay::new(specials_at, [&sampled[..], &[weight_first, xi, E::ONE]].concat());
+        // The child's constraints and its flushes' leaves at the point, a row a multiplication of two programs: each
+        // table's sum goes to its row of the shape, each leaf to its flush's row.
+        // Beside the evaluations: one more than `beta`; the bus's weights past the first and `beta`, as the sampling
+        // loop drew them; then the first weight, `xi` and the constant one.
+        let beta = sampled[sampled.len() - 1];
+        let mut specials = Relay::new(
+            specials_at,
+            [&[E::ONE + beta][..], &sampled[..], &[weight_first, xi, E::ONE]].concat(),
+        );
+        let (_, beta_at, _) = specials.read(interp::BETA);
+        row.set_ext(&c.beta, beta);
+        row.set(&c.beta_at, beta_at);
+        let steps = interp::constraints(child.circuit);
         row.set(&c.program, gpow(steps.len() as u64).0);
         row.set(&c.entries[17], gpow(trace.len(self.constraints.table) as u64).0);
-        let (sums, leaves) = self
+        let sums = self
             .constraints
             .walk(trace, id, &steps, &mut evaluations, &mut specials);
+        let steps = interp::flushes(child.circuit);
+        row.set(&c.leaf_program, gpow(steps.len() as u64).0);
+        row.set(&c.entries[19], gpow(trace.len(self.leaves.table) as u64).0);
+        let handed = self.leaves.walk(trace, id, &steps, &mut evaluations, &mut specials);
         let counts: Vec<u64> = (0..interp::SPECIALS).map(|j| specials.left(j)).collect();
-        self.samples.close(trace, first_sample, &counts[..sampled.len()]);
-        row.set(&c.weight_reads, counts[sampled.len()]);
-        row.set(&c.xi_reads, counts[sampled.len() + 1]);
-        row.set(&c.one_reads, counts[sampled.len() + 2]);
-        row.set(&c.flushes, gpow(leaves.len() as u64).0);
-        row.set(&c.entries[18], gpow(trace.len(self.flushes.table) as u64).0);
-        self.flushes.walk(trace, id, &leaves);
+        row.set(&c.one_beta_reads, counts[interp::ONE_BETA]);
+        self.samples.close(trace, first_sample, &counts[1..=sampled.len()]);
+        row.set(&c.weight_reads, counts[sampled.len() + 1]);
+        row.set(&c.xi_reads, counts[sampled.len() + 2]);
+        row.set(&c.one_reads, counts[sampled.len() + 3]);
         // The native sums: each table's constraints on its evaluations, under the powers of `xi`.
         let mut offset = 0;
         for (t, table) in child.circuit.tables.iter().enumerate() {
@@ -961,7 +985,8 @@ impl Node {
             [&[weight_first][..], &sampled[..sampled.len() - 1]].concat(),
             sampled[sampled.len() - 1],
         );
-        let (mut offset, mut flush_index) = (0, 0);
+        let mut offset = 0;
+        let mut leaves = Vec::with_capacity(handed.len());
         for table in &child.circuit.tables {
             let column = |c: usize| evaluations.values[offset + c];
             for flush in &table.flushes {
@@ -971,15 +996,19 @@ impl Node {
                     None => fingerprint,
                     Some(gate) => E::ONE + column(gate) * (E::ONE + fingerprint),
                 };
-                assert_eq!(
-                    leaves[flush_index], native,
-                    "flush {flush_index}: its leaf at the point"
-                );
-                flush_index += 1;
+                // The program hands out a gated leaf less one.
+                let gated = flush.gate.is_some();
+                let at = leaves.len();
+                let leaf = if gated { handed[at] + E::ONE } else { handed[at] };
+                assert_eq!(leaf, native, "flush {at}: its leaf at the point");
+                leaves.push((leaf, gated));
             }
             offset += table.width();
         }
-        assert_eq!(flush_index, leaves.len(), "a leaf a flush");
+        assert_eq!(leaves.len(), handed.len(), "a leaf a flush");
+        row.set(&c.flushes, gpow(leaves.len() as u64).0);
+        row.set(&c.entries[18], gpow(trace.len(self.flushes.table) as u64).0);
+        self.flushes.walk(trace, id, &leaves);
         row.set(&c.entries[16], gpow(trace.len(self.shape.table) as u64).0);
         let greatest = self.shape.walk(trace, id, &shapes, &sums);
         assert_eq!(greatest, script.table_rounds, "the table sumcheck's rounds");
@@ -1449,7 +1478,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 19] = t.committed_array("entry");
+        let entries: [Expr; 20] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -1496,6 +1525,9 @@ impl Child {
             xi_reads,
             one_reads,
             flushes_count,
+            leaf_steps,
+            beta_at,
+            one_beta_reads,
         ] = [
             "tables",
             "keccak height",
@@ -1504,8 +1536,12 @@ impl Child {
             "xi reads",
             "one reads",
             "flushes",
+            "leaf program",
+            "beta at",
+            "one beta reads",
         ]
         .map(|name| t.committed(name));
+        let beta = Ext::committed(&mut t, "beta");
         let keccak_end = Ext::committed(&mut t, "keccak end");
         // The coordinates of the Keccak table's point that say which instance of a pack: the first claim's instance
         // weights are their kernel.
@@ -1635,8 +1671,8 @@ impl Child {
                 id.clone(),
                 c(K(tag)),
                 Expr::one(),
-                // The challenges go on the relay channel, the first of the values beside the child's evaluations.
-                &base * gpow(EVALS - interp::SPECIALS as u64),
+                // The challenges go on the relay channel, beside the child's evaluations, past one more than `beta`.
+                &base * gpow(EVALS - interp::SPECIALS as u64 + 1),
             ]
         };
         // The bus: the first weight under its grind, the other weights and `beta` by the sampling loop.
@@ -1760,7 +1796,13 @@ impl Child {
         // there, and the sampling loop the others.
         let before = |back: u64| &base * gpow(EVALS - back);
         let one = Ext(act.clone(), Expr::zero());
+        // A gated flush's leaf takes one more than `beta`: the row reads `beta`, the last the sampling loop drew.
+        let beta_id = before(4);
+        t.pull("child: beta", Relay::at(bus, &beta_id, beta_at.clone(), &beta));
+        t.push("child: beta back", Relay::at(bus, &beta_id, &beta_at * gpow(1), &beta));
+        let one_beta = Ext(&act + &beta.0, beta.1.clone());
         for (at, value, reads) in [
+            (before(interp::SPECIALS as u64), &one_beta, &one_beta_reads),
             (before(3), &weight_first, &weight_reads),
             (before(2), &xi, &xi_reads),
             (before(1), &one, &one_reads),
@@ -1773,9 +1815,14 @@ impl Child {
         }
         t.push(
             "child: constraints",
-            Constraints::call(bus, &entries[17], &id, program_steps.clone()),
+            Program::call(bus, false, &entries[17], &id, program_steps.clone()),
         );
-        t.pull("child: constraints return", vec![c(bus.cn_ret), id.clone()]);
+        t.pull("child: constraints return", Program::returned(bus, false, &id));
+        t.push(
+            "child: flushes' leaves",
+            Program::call(bus, true, &entries[19], &id, leaf_steps.clone()),
+        );
+        t.pull("child: flushes' leaves return", Program::returned(bus, true, &id));
         // The child's flushes, a row each, take the leaves the program hands out: how many is the kind's.
         t.push(
             "child: flushes",
@@ -2063,6 +2110,10 @@ impl Child {
             xi_reads,
             one_reads,
             flushes: flushes_count,
+            leaf_program: leaf_steps,
+            beta,
+            beta_at,
+            one_beta_reads,
             sid_openings,
             cid_openings,
             keccak_committed,

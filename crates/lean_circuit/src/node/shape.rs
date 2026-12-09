@@ -18,7 +18,7 @@ use verifier::{K, MAX_TABLE_LOG};
 use verifier::E;
 
 use super::ext::Ext;
-use super::interp::Constraints;
+use super::interp::Program;
 use super::{Bus, Trace, g_inv, next_ids, row_ids};
 
 /// Bits of a table's rows, less one, and of a height in unary: heights are at most that.
@@ -141,7 +141,7 @@ impl Shape {
         );
         t.pull(
             "shape: table's constraints",
-            Constraints::table_sum(bus, &ret, index.clone(), &constraints),
+            Program::table_sum(bus, &ret, index.clone(), &constraints),
         );
         t.flush(
             Direction::Push,
