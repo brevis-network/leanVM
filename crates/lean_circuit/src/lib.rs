@@ -16,7 +16,7 @@ pub mod recursion;
 mod witness;
 
 pub use check::{CheckError, check};
-pub use prove::{ProveError, Stats, prove, prove_with_iv};
+pub use prove::{ProveError, ProvingKey, Stats, prove, prove_with_key};
 pub use witness::{CircuitWitness, KECCAK_FULL, KECCAK_REQ, KECCAK_WIDE, KeccakCall, TableWitness};
 
 /// `stage!("name", || ...)`: one named prover stage, in its own `tracing` span.

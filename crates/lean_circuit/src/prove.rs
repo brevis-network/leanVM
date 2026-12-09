@@ -8,7 +8,7 @@ use lean_vm_core::leaf::{self, Block, Coord};
 use pcs::StackClaim;
 use primitives::field::{F64, F128};
 use primitives::transcript::ProverState;
-use verifier::circuit::{Circuit, CircuitLayout, Column, Direction, Expr, Monomial, Table};
+use verifier::circuit::{Circuit, CircuitLayout, Column, Direction, Expr, Monomial, Structure, Table};
 use verifier::layout::QKECCAK_SLOTS;
 
 use crate::witness::CircuitWitness;
@@ -110,26 +110,95 @@ fn identities(table: &Table, weights: &[F128]) -> Form {
     form
 }
 
+/// Where a column's values are.
+#[derive(Clone, Copy)]
+enum Location {
+    /// At this offset of the stack.
+    Stack(usize),
+    /// This buffer of the proof's own.
+    Owned(usize),
+    /// This structure column of the proving key.
+    Key(usize),
+}
+
 /// Every column of every table, height `2^log_height`, as the bus and the table sumcheck read them: the committed
-/// columns in the stack, the Keccak input lanes and the columns riding spare slots in `q_keccak`, and the structure
-/// columns and output lanes in buffers of their own.
+/// columns in the stack, the Keccak input lanes and the columns riding spare slots in `q_keccak`, the structure
+/// columns in the proving key, and the output lanes in buffers of their own.
 struct Columns {
     owned: Vec<Vec<F64>>,
-    /// Per global column, where it is: `Ok(offset)` into the stack, `Err(i)` the owned buffer `i`.
-    location: Vec<Result<usize, usize>>,
+    /// Per global column.
+    location: Vec<Location>,
     heights: Vec<usize>,
 }
 
 impl Columns {
-    fn views<'a>(&'a self, stack: &'a [F64]) -> Vec<&'a [F64]> {
+    fn views<'a>(&'a self, stack: &'a [F64], key: &'a ProvingKey<'_>) -> Vec<&'a [F64]> {
         self.location
             .iter()
             .zip(&self.heights)
             .map(|(location, &n)| match *location {
-                Ok(offset) => &stack[offset..offset + n],
-                Err(i) => &self.owned[i][..],
+                Location::Stack(offset) => &stack[offset..offset + n],
+                Location::Owned(i) => &self.owned[i][..],
+                Location::Key(i) => &key.structure[i][..],
             })
             .collect()
+    }
+}
+
+/// What every proof of a circuit shares, computed once: its layout, its Fiat-Shamir IV, and its structure columns'
+/// values, which depend on no witness.
+#[derive(Debug)]
+pub struct ProvingKey<'a> {
+    circuit: &'a Circuit,
+    layout: CircuitLayout,
+    iv: verifier::Digest,
+    /// The structure columns over their tables' heights, in the order of the tables and of their columns.
+    structure: Vec<Vec<F64>>,
+}
+
+impl<'a> ProvingKey<'a> {
+    /// The key of `circuit`.
+    ///
+    /// # Errors
+    ///
+    /// If the circuit is not well formed, or its witness is too large to commit.
+    pub fn new(circuit: &'a Circuit) -> Result<Self, ProveError> {
+        Self::with_iv(circuit, circuit.fiat_shamir_iv())
+    }
+
+    /// The key of a circuit whose Fiat-Shamir IV is known.
+    ///
+    /// # Errors
+    ///
+    /// If the circuit is not well formed, or its witness is too large to commit.
+    #[tracing::instrument(name = "Circuit key", skip_all, fields(circuit = %circuit.name))]
+    pub fn with_iv(circuit: &'a Circuit, iv: verifier::Digest) -> Result<Self, ProveError> {
+        circuit.validate().map_err(|e| ProveError::Malformed(e.0))?;
+        let layout = CircuitLayout::new(circuit).map_err(|_| ProveError::TooLarge)?;
+        let columns: Vec<(&Structure, usize)> = circuit
+            .tables
+            .iter()
+            .flat_map(|t| t.columns.iter().map(move |c| (c, t.log_height)))
+            .filter_map(|(c, log_height)| match c {
+                Column::Structure(s) => Some((s, log_height)),
+                _ => None,
+            })
+            .collect();
+        let structure = parallel::map_collect(columns.len(), |i| {
+            let (s, log_height) = columns[i];
+            s.values(log_height).into_iter().map(F64).collect()
+        });
+        Ok(Self {
+            circuit,
+            layout,
+            iv,
+            structure,
+        })
+    }
+
+    /// The circuit.
+    pub fn circuit(&self) -> &'a Circuit {
+        self.circuit
     }
 }
 
@@ -149,32 +218,30 @@ pub fn prove(
     public_input: &[u8; 32],
     log_inv_rate: usize,
 ) -> Result<(Vec<u8>, Stats), ProveError> {
-    prove_with_iv(circuit, circuit.fiat_shamir_iv(), witness, public_input, log_inv_rate)
+    prove_with_key(&ProvingKey::new(circuit)?, witness, public_input, log_inv_rate)
 }
 
-/// The proof of a circuit whose Fiat-Shamir IV was computed beforehand, once per circuit: its proving key.
+/// The proof of a circuit whose key was built beforehand, once per circuit.
 ///
 /// # Errors
 ///
-/// If the circuit is not well formed, the rate is unsupported, or the witness is too large to commit.
+/// If the rate is unsupported.
 ///
 /// # Panics
 ///
 /// If the witness has the wrong shape.
-#[tracing::instrument(name = "Prove circuit", skip_all, fields(circuit = %circuit.name))]
-pub fn prove_with_iv(
-    circuit: &Circuit,
-    iv: verifier::Digest,
+#[tracing::instrument(name = "Prove circuit", skip_all, fields(circuit = %key.circuit.name))]
+pub fn prove_with_key(
+    key: &ProvingKey<'_>,
     witness: &CircuitWitness,
     public_input: &[u8; 32],
     log_inv_rate: usize,
 ) -> Result<(Vec<u8>, Stats), ProveError> {
-    circuit.validate().map_err(|e| ProveError::Malformed(e.0))?;
+    let (circuit, layout, iv) = (key.circuit, &key.layout, key.iv);
     if !(verifier::MIN_LOG_INV_RATE..=verifier::MAX_LOG_INV_RATE).contains(&log_inv_rate) {
         return Err(ProveError::InvalidRate(log_inv_rate));
     }
-    let layout = CircuitLayout::new(circuit).map_err(|_| ProveError::TooLarge)?;
-    let stats = Stats::of(circuit, &layout);
+    let stats = Stats::of(circuit, layout);
     let mu = layout.stack_log;
     let n_lanes = (layout.placed_words as usize).div_ceil(1 << (mu - LOG_BATCH)).max(1);
 
@@ -200,6 +267,7 @@ pub fn prove_with_iv(
         let mut owned = Vec::new();
         let mut location = Vec::new();
         let mut heights = Vec::new();
+        let mut structure = 0;
         let mut reduction = None;
         for (t, table) in circuit.tables.iter().enumerate() {
             let n = 1usize << table.log_height;
@@ -215,15 +283,15 @@ pub fn prove_with_iv(
                             *slot = F64(v);
                         }
                         window[rows..].fill(F64(table.padding[c].0));
-                        location.push(Ok(p.index as usize));
+                        location.push(Location::Stack(p.index as usize));
                     }
-                    (Column::KeccakIn(_), Some(p)) => location.push(Ok(p.index as usize)),
-                    (Column::Structure(s), None) => {
-                        location.push(Err(owned.len()));
-                        owned.push(s.values(table.log_height).into_iter().map(F64).collect());
+                    (Column::KeccakIn(_), Some(p)) => location.push(Location::Stack(p.index as usize)),
+                    (Column::Structure(_), None) => {
+                        location.push(Location::Key(structure));
+                        structure += 1;
                     }
                     (Column::KeccakOut(l), None) => {
-                        location.push(Err(owned.len()));
+                        location.push(Location::Owned(owned.len()));
                         let mut lane: Vec<F64> = witness.keccak.iter().map(|call| F64(call.output[*l])).collect();
                         lane.resize(n, F64(table.padding[c].0));
                         owned.push(lane);
@@ -254,7 +322,7 @@ pub fn prove_with_iv(
     ps.add_scalar(F128::new(log_inv_rate as u64, 0));
     let committed = crate::stage!("Commit", || pcs::commit(&mut ps, &stack, mu, log_inv_rate));
 
-    let cols = columns.views(&stack);
+    let cols = columns.views(&stack, key);
     // The bus: the public tuple, then each table's pushes, on the push tree; each table's pulls on the pull tree.
     let public = circuit.public_tuple(public_input).map(|k| Coord::Const(F64(k.0)));
     let mut push = vec![Block::full(0, public.to_vec())];

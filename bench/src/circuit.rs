@@ -8,7 +8,7 @@ use lean_circuit::programs::common::{claim_lanes, empty_list_digest, list_digest
 use lean_circuit::programs::da::DaCircuit;
 use lean_circuit::programs::sphincs::SphincsCircuit;
 use lean_circuit::programs::xmss::XmssCircuit;
-use lean_circuit::{Stats, prove};
+use lean_circuit::{ProvingKey, Stats, prove_with_key};
 use stable_lean_vm_core::StableProver;
 use verifier::circuit::verify_circuit;
 
@@ -252,10 +252,14 @@ pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate
         )
     };
     let trace_span = tracing::info_span!("circuit", log_inv_rate).entered();
+    // The key is the circuit's, not the proof's: built once, as the VM's program is compiled once.
+    let started = std::time::Instant::now();
+    let key = ProvingKey::new(program.circuit()).expect("a well-formed circuit");
+    let key_time = started.elapsed();
     let ((proof, stats, public), prove_time) = plan.warm_then_measure(|last| {
         let _quiet = (!last).then(bench_harness::suppress_tracing);
         let (witness, public) = program.witness();
-        let (proof, stats) = prove(program.circuit(), &witness, &public, log_inv_rate).expect("the circuit proves");
+        let (proof, stats) = prove_with_key(&key, &witness, &public, log_inv_rate).expect("the circuit proves");
         (proof, stats, public)
     });
     let (_, verify_time) = Plan::new(plan.repeat, 0).measure_quiet(|_| {
@@ -274,6 +278,10 @@ pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate
     println!(
         "  verifying                   : {} ms",
         pretty_f64(verify_time.mean() * 1000.0)
+    );
+    println!(
+        "  key, once per circuit       : {} s",
+        pretty_f64(key_time.as_secs_f64())
     );
 }
 

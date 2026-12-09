@@ -112,6 +112,15 @@ pub struct Structure {
     pub registered: Option<Arc<Registered>>,
 }
 
+/// `values` scaled by `factor`. Most factors of a structure column are one or zero, which cost no product.
+fn scale(values: &mut [K], factor: K) {
+    match factor {
+        K(1) => {}
+        K(0) => values.fill(K(0)),
+        _ => values.iter_mut().for_each(|v| *v = *v * factor),
+    }
+}
+
 /// `g`, the generator of `K^*` every identifier is a power of.
 pub const G: K = K(2);
 
@@ -296,15 +305,19 @@ impl Structure {
     /// Its `2^log_height` values, row by row, each separable term's values built as a tensor product.
     pub fn values(&self, log_height: usize) -> Vec<u64> {
         let mut out = vec![0u64; 1 << log_height];
+        let mut values = Vec::with_capacity(1 << log_height);
         for term in &self.terms {
-            let mut values = vec![term.coeff];
+            values.clear();
+            values.push(term.coeff);
             for k in 0..log_height {
                 let (a, b) = term.factors.get(k).copied().unwrap_or((K(1), K(1)));
-                let low: Vec<K> = values.iter().map(|&v| v * a).collect();
-                values.extend(values.iter().map(|&v| v * b).collect::<Vec<_>>());
-                values[..low.len()].copy_from_slice(&low);
+                // The rows with bit `k` set are a copy of the rows without, each half then scaled by its factor.
+                let n = values.len();
+                values.extend_from_within(..);
+                scale(&mut values[n..], b);
+                scale(&mut values[..n], a);
             }
-            for (slot, v) in out.iter_mut().zip(values) {
+            for (slot, v) in out.iter_mut().zip(&values) {
                 *slot ^= v.0;
             }
         }
