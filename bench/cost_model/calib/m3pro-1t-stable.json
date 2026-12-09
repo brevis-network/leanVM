@@ -1,0 +1,2045 @@
+{
+ "about": "Calibration constants of the leanVM cost calculator, in operations per second. Written by calib.py: do not edit by hand.",
+ "provenance": {
+  "prover": "stable",
+  "device": "m3pro-1t",
+  "cpu": "Apple M3 Pro",
+  "physical_cores": 12,
+  "arch": "arm64",
+  "os": "Darwin 25.5.0",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "threads": "1 thread",
+  "leanvm_commit": "efe5a080c1",
+  "reference": "xmss1400-r2",
+  "reference_runs": 5,
+  "runs": [
+   "stable-xmss1400-r2-1.json",
+   "stable-xmss1400-r2-2.json",
+   "stable-xmss1400-r2-3.json",
+   "stable-xmss1400-r2-4.json",
+   "stable-xmss1400-r2-5.json"
+  ],
+  "date": "2026-12-07"
+ },
+ "constants": {
+  "exec_steps": 9048349.514563106,
+  "fill_words": 518701978.6910197,
+  "qkeccak_block_rounds": 64814.09001956947,
+  "keccak_perms": 15588833.68501822,
+  "commit_bf": 1852890421.024328,
+  "open_commit_bf": 1849391066.7158296,
+  "bus_leaves": 156474064.51612905,
+  "gkr_leaves": 79001563.51791531,
+  "ood_words": 1725504810.1265824,
+  "decompose_words": 2126597191.8876755,
+  "air_join": 479727736.2283876,
+  "air_eval_words": 1665841182.2660096,
+  "keccak_witness": 80388.3495145631,
+  "keccak_outputs": 1698098785.425101,
+  "keccak_product": 3952.2673031026247,
+  "keccak_skip": 6344.827586206897,
+  "keccak_tables": 16829.268292682926,
+  "keccak_tail": 244537313.43283582,
+  "keccak_openings": 196224748.53801167,
+  "project_words": 201459318.13900927,
+  "induce_words": 2386515539.007742,
+  "dense_fold": 538941123.3447021,
+  "keccak_positions": 99801015.2284264,
+  "lanes_mults": 668142295.4386511,
+  "grind_perms": 17849657.918205187
+ },
+ "detail": {
+  "exec_steps": {
+   "per_second": 9048349.514563106,
+   "unit": "steps",
+   "samples": 5,
+   "spread": 0.09513546798029539,
+   "reference_ms": 82.4,
+   "spans": [
+    "Execute program (all)"
+   ],
+   "rows": [
+    "exec"
+   ],
+   "minus_rows": []
+  },
+  "fill_words": {
+   "per_second": 518701978.6910197,
+   "unit": "K words",
+   "samples": 5,
+   "spread": 0.2508654923123917,
+   "reference_ms": 65.7,
+   "spans": [
+    "Build witness/Fill columns (all)"
+   ],
+   "rows": [
+    "fill"
+   ],
+   "minus_rows": []
+  },
+  "qkeccak_block_rounds": {
+   "per_second": 64814.09001956947,
+   "unit": "block·rounds",
+   "samples": 5,
+   "spread": 0.03244638335063902,
+   "reference_ms": 51.1,
+   "spans": [
+    "Build witness/Build q_keccak (all)"
+   ],
+   "rows": [
+    "qkeccak"
+   ],
+   "minus_rows": []
+  },
+  "keccak_perms": {
+   "per_second": 15588833.68501822,
+   "unit": "Keccak-f",
+   "samples": 5,
+   "spread": 0.02188781431676566,
+   "reference_ms": 521.3000000000001,
+   "spans": [
+    "Commit/Merkle (all)",
+    "PCS open/Commit/Merkle (all)"
+   ],
+   "rows": [
+    "commit.merkle",
+    "open.merkle"
+   ],
+   "minus_rows": []
+  },
+  "commit_bf": {
+   "per_second": 1852890421.024328,
+   "unit": "butterfly",
+   "samples": 5,
+   "spread": 0.06652481150347923,
+   "reference_ms": 882.8253098182122,
+   "spans": [
+    "Commit/NTT (all)"
+   ],
+   "rows": [
+    "commit.encode"
+   ],
+   "minus_rows": [
+    "commit.leaf"
+   ]
+  },
+  "open_commit_bf": {
+   "per_second": 1849391066.7158296,
+   "unit": "butterfly",
+   "samples": 5,
+   "spread": 0.1069258121974381,
+   "reference_ms": 444.5158186363827,
+   "spans": [
+    "PCS open/Commit/NTT (all)"
+   ],
+   "rows": [
+    "open.encode"
+   ],
+   "minus_rows": [
+    "open.leaf"
+   ]
+  },
+  "bus_leaves": {
+   "per_second": 156474064.51612905,
+   "unit": "leaves",
+   "samples": 5,
+   "spread": 0.09834635365031526,
+   "reference_ms": 154.99999999999997,
+   "spans": [
+    "Prove bus/Bus leaves (all)"
+   ],
+   "rows": [
+    "bus.leaves"
+   ],
+   "minus_rows": []
+  },
+  "gkr_leaves": {
+   "per_second": 79001563.51791531,
+   "unit": "leaves",
+   "samples": 5,
+   "spread": 0.049370671355361696,
+   "reference_ms": 307.0,
+   "spans": [
+    "Prove bus/Bus GKR (all)"
+   ],
+   "rows": [
+    "bus.gkr"
+   ],
+   "minus_rows": []
+  },
+  "ood_words": {
+   "per_second": 1725504810.1265824,
+   "unit": "K words",
+   "samples": 5,
+   "spread": 0.008438968807862072,
+   "reference_ms": 23.7,
+   "spans": [
+    "Commit/OOD (all)"
+   ],
+   "rows": [
+    "commit.ood"
+   ],
+   "minus_rows": []
+  },
+  "decompose_words": {
+   "per_second": 2126597191.8876755,
+   "unit": "K words",
+   "samples": 5,
+   "spread": 0.03517574751147635,
+   "reference_ms": 6.41,
+   "spans": [
+    "Prove bus/Bus decompose (all)"
+   ],
+   "rows": [
+    "bus.decompose"
+   ],
+   "minus_rows": []
+  },
+  "air_join": {
+   "per_second": 479727736.2283876,
+   "unit": "E×K",
+   "samples": 5,
+   "spread": 0.03923159768819779,
+   "reference_ms": 248.70000000000002,
+   "spans": [
+    "Prove constraints (self)"
+   ],
+   "rows": [
+    "air.join"
+   ],
+   "minus_rows": []
+  },
+  "air_eval_words": {
+   "per_second": 1665841182.2660096,
+   "unit": "K words",
+   "samples": 5,
+   "spread": 0.024038461538461484,
+   "reference_ms": 20.300000000000004,
+   "spans": [
+    "Prove constraints/Constraint evals (all)"
+   ],
+   "rows": [
+    "air.evals"
+   ],
+   "minus_rows": []
+  },
+  "keccak_witness": {
+   "per_second": 80388.3495145631,
+   "unit": "block·rounds",
+   "samples": 5,
+   "spread": 0.12171435892411699,
+   "reference_ms": 82.4,
+   "spans": [
+    "Keccak reduction/Witness (all)"
+   ],
+   "rows": [
+    "keccak.witness"
+   ],
+   "minus_rows": []
+  },
+  "keccak_outputs": {
+   "per_second": 1698098785.425101,
+   "unit": "K words",
+   "samples": 5,
+   "spread": 0.0689376995278241,
+   "reference_ms": 9.88,
+   "spans": [
+    "Keccak reduction/Outputs (all)"
+   ],
+   "rows": [
+    "keccak.outputs"
+   ],
+   "minus_rows": []
+  },
+  "keccak_product": {
+   "per_second": 3952.2673031026247,
+   "unit": "tasks",
+   "samples": 5,
+   "spread": 0.03168752818159503,
+   "reference_ms": 1676.0000000000002,
+   "spans": [
+    "Keccak reduction/Layer/Product (all)"
+   ],
+   "rows": [
+    "keccak.product"
+   ],
+   "minus_rows": []
+  },
+  "keccak_skip": {
+   "per_second": 6344.827586206897,
+   "unit": "tasks",
+   "samples": 5,
+   "spread": 0.051764679564197696,
+   "reference_ms": 1044.0,
+   "spans": [
+    "Keccak reduction/Layer/Skip (all)"
+   ],
+   "rows": [
+    "keccak.skip"
+   ],
+   "minus_rows": []
+  },
+  "keccak_tables": {
+   "per_second": 16829.268292682926,
+   "unit": "tasks",
+   "samples": 5,
+   "spread": 0.027238412556864593,
+   "reference_ms": 393.6,
+   "spans": [
+    "Keccak reduction/Layer/Tables (all)"
+   ],
+   "rows": [
+    "keccak.tables"
+   ],
+   "minus_rows": []
+  },
+  "keccak_tail": {
+   "per_second": 244537313.43283582,
+   "unit": "E elements",
+   "samples": 5,
+   "spread": 0.038861124569908555,
+   "reference_ms": 160.8,
+   "spans": [
+    "Keccak reduction/Layer/Tail (all)"
+   ],
+   "rows": [
+    "keccak.tail"
+   ],
+   "minus_rows": []
+  },
+  "keccak_openings": {
+   "per_second": 196224748.53801167,
+   "unit": "K words",
+   "samples": 5,
+   "spread": 0.020048828933212085,
+   "reference_ms": 85.50000000000001,
+   "spans": [
+    "Keccak reduction/Openings (all)"
+   ],
+   "rows": [
+    "keccak.openings"
+   ],
+   "minus_rows": []
+  },
+  "project_words": {
+   "per_second": 201459318.13900927,
+   "unit": "K words",
+   "samples": 5,
+   "spread": 0.02064100933130709,
+   "reference_ms": 530.8999999999999,
+   "spans": [
+    "PCS open/Fold round/Project (all)"
+   ],
+   "rows": [
+    "open.project"
+   ],
+   "minus_rows": []
+  },
+  "induce_words": {
+   "per_second": 2386515539.007742,
+   "unit": "K words",
+   "samples": 5,
+   "spread": 0.03026075308505847,
+   "reference_ms": 49.150499999999994,
+   "spans": [
+    "PCS open/Induce (all)"
+   ],
+   "rows": [
+    "open.induce"
+   ],
+   "minus_rows": []
+  },
+  "dense_fold": {
+   "per_second": 538941123.3447021,
+   "unit": "E×E",
+   "samples": 5,
+   "spread": 0.039364979065655475,
+   "reference_ms": 13.61915,
+   "spans": [
+    "PCS open/Fold round (level_ge1)"
+   ],
+   "rows": [
+    "open.dense"
+   ],
+   "minus_rows": []
+  },
+  "keccak_positions": {
+   "per_second": 99801015.2284264,
+   "unit": "E elements",
+   "samples": 5,
+   "spread": 0.048738238508318696,
+   "reference_ms": 0.985,
+   "spans": [
+    "Keccak reduction/Layer/Positions (all)"
+   ],
+   "rows": [
+    "keccak.positions"
+   ],
+   "minus_rows": []
+  },
+  "lanes_mults": {
+   "per_second": 668142295.4386511,
+   "unit": "multiplications",
+   "samples": 5,
+   "spread": 0.08696680193557971,
+   "reference_ms": 128.69,
+   "spans": [
+    "PCS open/Fold round/Lanes (all)"
+   ],
+   "rows": [
+    "open.lanes"
+   ],
+   "minus_rows": []
+  },
+  "grind_perms": {
+   "per_second": 17849657.918205187,
+   "unit": "Keccak-f (expected)",
+   "samples": 15,
+   "spread": null,
+   "pooled_over_configs": 15,
+   "config_range": [
+    0.24179773420394532,
+    3.7379448304308953
+   ],
+   "reference_ms": 163.8431399302731,
+   "spans": [
+    "Prove bus/Bus grind (all)",
+    "Commit/Grind (all)",
+    "PCS open/Grind (all)",
+    "PCS open/Final level/Grind (all)"
+   ],
+   "rows": [
+    "grind.bus",
+    "grind.whir"
+   ],
+   "minus_rows": []
+  }
+ },
+ "coverage": {
+  "prove_measured_ms": 8690.0,
+  "predicted_ms": 8459.977789930274,
+  "ratio": 0.9735302404983053
+ },
+ "portability": {
+  "blobs16-r1": {
+   "prove_measured_s": 4.3,
+   "prove_predicted_s": 4.4339650793255485,
+   "prove_ratio": 0.9697866183136639,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 0.348579078417689,
+     "measured_ms": 51.6
+    },
+    "fill_words": {
+     "ratio": 0.5267795084882739,
+     "measured_ms": 40.3
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 0.9644953871959744,
+     "measured_ms": 12.5
+    },
+    "keccak_perms": {
+     "ratio": 1.0342995045918089,
+     "measured_ms": 269.59
+    },
+    "commit_bf": {
+     "ratio": 1.0089706444876754,
+     "measured_ms": 864.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.024868282402529,
+     "measured_ms": 486.3
+    },
+    "bus_leaves": {
+     "ratio": 0.9315715061757018,
+     "measured_ms": 155.0
+    },
+    "gkr_leaves": {
+     "ratio": 1.01957011750826,
+     "measured_ms": 336.0
+    },
+    "ood_words": {
+     "ratio": 0.9996835443037976,
+     "measured_ms": 24.3
+    },
+    "decompose_words": {
+     "ratio": 1.0124804992199687,
+     "measured_ms": 6.49
+    },
+    "air_join": {
+     "ratio": 0.8949044929502663,
+     "measured_ms": 221.6
+    },
+    "air_eval_words": {
+     "ratio": 1.0090241814379743,
+     "measured_ms": 20.9
+    },
+    "keccak_witness": {
+     "ratio": 1.0527045769764216,
+     "measured_ms": 22.0
+    },
+    "keccak_outputs": {
+     "ratio": 1.0607287449392713,
+     "measured_ms": 2.6200000000000006
+    },
+    "keccak_product": {
+     "ratio": 1.0228844186839412,
+     "measured_ms": 434.8
+    },
+    "keccak_skip": {
+     "ratio": 0.999688013136289,
+     "measured_ms": 264.7
+    },
+    "keccak_tables": {
+     "ratio": 1.045217770034843,
+     "measured_ms": 104.34
+    },
+    "keccak_tail": {
+     "ratio": 0.9990049751243781,
+     "measured_ms": 40.160000000000004
+    },
+    "keccak_openings": {
+     "ratio": 1.0339181286549708,
+     "measured_ms": 22.1
+    },
+    "project_words": {
+     "ratio": 1.0248634394424565,
+     "measured_ms": 544.1
+    },
+    "induce_words": {
+     "ratio": 0.9942973807439812,
+     "measured_ms": 96.79639999999999
+    },
+    "dense_fold": {
+     "ratio": 1.0214991390798986,
+     "measured_ms": 13.911950000000001
+    },
+    "keccak_positions": {
+     "ratio": 0.9580710659898477,
+     "measured_ms": 0.9437
+    },
+    "lanes_mults": {
+     "ratio": 0.9955707514181367,
+     "measured_ms": 128.12
+    },
+    "grind_perms": {
+     "ratio": 0.4872910762939315,
+     "measured_ms": 79.83930000000001
+    }
+   }
+  },
+  "blobs32-r1": {
+   "prove_measured_s": 8.51,
+   "prove_predicted_s": 8.811461672316653,
+   "prove_ratio": 0.9657875522214698,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 0.2932285562090096,
+     "measured_ms": 83.20000000000002
+    },
+    "fill_words": {
+     "ratio": 0.5098871289558953,
+     "measured_ms": 77.5
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 0.9941291585127201,
+     "measured_ms": 25.4
+    },
+    "keccak_perms": {
+     "ratio": 1.037214655668521,
+     "measured_ms": 540.7
+    },
+    "commit_bf": {
+     "ratio": 1.0296319899619089,
+     "measured_ms": 1810.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.0254124595002239,
+     "measured_ms": 1008.0
+    },
+    "bus_leaves": {
+     "ratio": 0.9001028427234775,
+     "measured_ms": 285.00000000000006
+    },
+    "gkr_leaves": {
+     "ratio": 1.0141395306666712,
+     "measured_ms": 636.0
+    },
+    "ood_words": {
+     "ratio": 0.9996835443037976,
+     "measured_ms": 48.6
+    },
+    "decompose_words": {
+     "ratio": 1.0087035060349783,
+     "measured_ms": 9.45
+    },
+    "air_join": {
+     "ratio": 0.824636721391897,
+     "measured_ms": 408.4
+    },
+    "air_eval_words": {
+     "ratio": 0.8907414424655803,
+     "measured_ms": 36.900000000000006
+    },
+    "keccak_witness": {
+     "ratio": 1.0509708737864076,
+     "measured_ms": 43.3
+    },
+    "keccak_outputs": {
+     "ratio": 1.0182186234817814,
+     "measured_ms": 5.03
+    },
+    "keccak_product": {
+     "ratio": 1.0258949880668258,
+     "measured_ms": 859.7
+    },
+    "keccak_skip": {
+     "ratio": 1.0068965517241377,
+     "measured_ms": 525.5999999999999
+    },
+    "keccak_tables": {
+     "ratio": 1.046747967479675,
+     "measured_ms": 206.00000000000003
+    },
+    "keccak_tail": {
+     "ratio": 1.0094527363184078,
+     "measured_ms": 81.16
+    },
+    "keccak_openings": {
+     "ratio": 1.0362573099415204,
+     "measured_ms": 44.3
+    },
+    "project_words": {
+     "ratio": 0.9963269919005464,
+     "measured_ms": 1057.9
+    },
+    "induce_words": {
+     "ratio": 0.9969634911073018,
+     "measured_ms": 194.1119
+    },
+    "dense_fold": {
+     "ratio": 1.0119049279874295,
+     "measured_ms": 27.56257
+    },
+    "keccak_positions": {
+     "ratio": 0.9708629441624366,
+     "measured_ms": 0.9563
+    },
+    "lanes_mults": {
+     "ratio": 0.9969694614966198,
+     "measured_ms": 256.6
+    },
+    "grind_perms": {
+     "ratio": 0.5300624305801128,
+     "measured_ms": 149.124
+    }
+   }
+  },
+  "blobs8-r1": {
+   "prove_measured_s": 2.3,
+   "prove_predicted_s": 2.2954885433232692,
+   "prove_ratio": 1.0019653579582668,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 0.4390374356956963,
+     "measured_ms": 35.2
+    },
+    "fill_words": {
+     "ratio": 0.6097110765241855,
+     "measured_ms": 23.9
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 0.9527071102413568,
+     "measured_ms": 6.35
+    },
+    "keccak_perms": {
+     "ratio": 1.0349529941683018,
+     "measured_ms": 134.88
+    },
+    "commit_bf": {
+     "ratio": 1.0776447975286394,
+     "measured_ms": 455.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.036961500027901,
+     "measured_ms": 237.20000000000002
+    },
+    "bus_leaves": {
+     "ratio": 0.9576720218134016,
+     "measured_ms": 87.4
+    },
+    "gkr_leaves": {
+     "ratio": 1.0123945057259347,
+     "measured_ms": 183.0
+    },
+    "ood_words": {
+     "ratio": 1.0033961099104662,
+     "measured_ms": 12.5
+    },
+    "decompose_words": {
+     "ratio": 1.0363494539781593,
+     "measured_ms": 5.110000000000001
+    },
+    "air_join": {
+     "ratio": 0.9394307426400751,
+     "measured_ms": 117.50000000000001
+    },
+    "air_eval_words": {
+     "ratio": 1.0863107741884848,
+     "measured_ms": 11.4
+    },
+    "keccak_witness": {
+     "ratio": 1.0234627831715208,
+     "measured_ms": 11.0
+    },
+    "keccak_outputs": {
+     "ratio": 1.1174089068825908,
+     "measured_ms": 1.38
+    },
+    "keccak_product": {
+     "ratio": 1.0228321400159108,
+     "measured_ms": 223.60000000000002
+    },
+    "keccak_skip": {
+     "ratio": 0.9943167305236272,
+     "measured_ms": 135.40000000000003
+    },
+    "keccak_tables": {
+     "ratio": 1.043258807588076,
+     "measured_ms": 53.56
+    },
+    "keccak_tail": {
+     "ratio": 0.9721393034825871,
+     "measured_ms": 19.540000000000003
+    },
+    "keccak_openings": {
+     "ratio": 1.03859649122807,
+     "measured_ms": 11.1
+    },
+    "project_words": {
+     "ratio": 1.0029007346016203,
+     "measured_ms": 284.49
+    },
+    "induce_words": {
+     "ratio": 1.003330620788304,
+     "measured_ms": 48.837900000000005
+    },
+    "dense_fold": {
+     "ratio": 1.0167374615890126,
+     "measured_ms": 6.9235500000000005
+    },
+    "keccak_positions": {
+     "ratio": 0.9403045685279188,
+     "measured_ms": 0.9261999999999999
+    },
+    "lanes_mults": {
+     "ratio": 0.9985059233252566,
+     "measured_ms": 68.95
+    },
+    "grind_perms": {
+     "ratio": 0.8431062462015575,
+     "measured_ms": 88.60900000000001
+    }
+   }
+  },
+  "fib2m-r1": {
+   "prove_measured_s": 2.91,
+   "prove_predicted_s": 3.5619368349865503,
+   "prove_ratio": 0.816971253228579,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 0.3035350762688801,
+     "measured_ms": 68.3
+    },
+    "fill_words": {
+     "ratio": 0.4257641628549573,
+     "measured_ms": 27.9
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 0.8587866927592954,
+     "measured_ms": 0.159
+    },
+    "keccak_perms": {
+     "ratio": 1.0313837153433585,
+     "measured_ms": 268.83000000000004
+    },
+    "commit_bf": {
+     "ratio": 1.0088916805116737,
+     "measured_ms": 784.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.0198103266596417,
+     "measured_ms": 483.90000000000003
+    },
+    "bus_leaves": {
+     "ratio": 0.7813492477140467,
+     "measured_ms": 163.0
+    },
+    "gkr_leaves": {
+     "ratio": 0.9632388459758904,
+     "measured_ms": 398.0
+    },
+    "ood_words": {
+     "ratio": 1.0023014959723824,
+     "measured_ms": 20.100000000000005
+    },
+    "decompose_words": {
+     "ratio": 0.9959810446857279,
+     "measured_ms": 2.96
+    },
+    "air_join": {
+     "ratio": 0.7427970762608442,
+     "measured_ms": 163.3
+    },
+    "air_eval_words": {
+     "ratio": 0.8356427424551899,
+     "measured_ms": 13.9
+    },
+    "keccak_witness": {
+     "ratio": 0.9144174757281552,
+     "measured_ms": 0.27299999999999996
+    },
+    "keccak_outputs": {
+     "ratio": 4.850526315789472,
+     "measured_ms": 0.09359999999999999
+    },
+    "keccak_product": {
+     "ratio": 1.0942840095465394,
+     "measured_ms": 6.645
+    },
+    "keccak_skip": {
+     "ratio": 1.3702183908045977,
+     "measured_ms": 5.183
+    },
+    "keccak_tables": {
+     "ratio": 1.0805792682926827,
+     "measured_ms": 1.541
+    },
+    "keccak_tail": {
+     "ratio": 0.6540099502487562,
+     "measured_ms": 0.2054
+    },
+    "keccak_openings": {
+     "ratio": 3.2396725146198824,
+     "measured_ms": 0.5409999999999999
+    },
+    "project_words": {
+     "ratio": 0.37924941888023456,
+     "measured_ms": 179.63000000000002
+    },
+    "induce_words": {
+     "ratio": 0.9938474649901249,
+     "measured_ms": 96.7526
+    },
+    "dense_fold": {
+     "ratio": 1.0101504132049357,
+     "measured_ms": 13.75739
+    },
+    "keccak_positions": {
+     "ratio": 0.8909644670050761,
+     "measured_ms": 0.8775999999999999
+    },
+    "lanes_mults": {
+     "ratio": 1.0040911219712993,
+     "measured_ms": 116.61
+    },
+    "grind_perms": {
+     "ratio": 0.29597821441067135,
+     "measured_ms": 48.494
+    }
+   }
+  },
+  "recursion2x1400-r1": {
+   "prove_measured_s": 1.68,
+   "prove_predicted_s": 1.35979920695416,
+   "prove_ratio": 1.2354765258049119,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 0.4787888429353111,
+     "measured_ms": 20.800000000000004
+    },
+    "fill_words": {
+     "ratio": 0.7029958906440477,
+     "measured_ms": 14.5
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 0.9124126362873919,
+     "measured_ms": 4.73
+    },
+    "keccak_perms": {
+     "ratio": 1.0348020781399332,
+     "measured_ms": 67.42999999999999
+    },
+    "commit_bf": {
+     "ratio": 1.1359254608415927,
+     "measured_ms": 239.00000000000003
+    },
+    "open_commit_bf": {
+     "ratio": 1.0337791415325865,
+     "measured_ms": 113.84
+    },
+    "bus_leaves": {
+     "ratio": 0.9934607444968341,
+     "measured_ms": 59.4
+    },
+    "gkr_leaves": {
+     "ratio": 0.996413484291728,
+     "measured_ms": 118.00000000000001
+    },
+    "ood_words": {
+     "ratio": 1.0133647335884606,
+     "measured_ms": 6.62
+    },
+    "decompose_words": {
+     "ratio": 1.0099843993759752,
+     "measured_ms": 4.980000000000001
+    },
+    "air_join": {
+     "ratio": 0.7971136395744356,
+     "measured_ms": 44.32
+    },
+    "air_eval_words": {
+     "ratio": 1.0346650463314597,
+     "measured_ms": 4.62
+    },
+    "keccak_witness": {
+     "ratio": 1.0455270457697643,
+     "measured_ms": 8.740000000000002
+    },
+    "keccak_outputs": {
+     "ratio": 1.2404858299595138,
+     "measured_ms": 0.766
+    },
+    "keccak_product": {
+     "ratio": 1.0245311967269009,
+     "measured_ms": 174.20000000000002
+    },
+    "keccak_skip": {
+     "ratio": 1.041892446633826,
+     "measured_ms": 110.35000000000001
+    },
+    "keccak_tables": {
+     "ratio": 1.0363022648083622,
+     "measured_ms": 41.38
+    },
+    "keccak_tail": {
+     "ratio": 0.9602985074626865,
+     "measured_ms": 9.651
+    },
+    "keccak_openings": {
+     "ratio": 1.0479532163742689,
+     "measured_ms": 5.6
+    },
+    "project_words": {
+     "ratio": 1.117421898124479,
+     "measured_ms": 162.85000000000002
+    },
+    "induce_words": {
+     "ratio": 1.002321905559338,
+     "measured_ms": 24.394399999999997
+    },
+    "dense_fold": {
+     "ratio": 1.0581012765113829,
+     "measured_ms": 3.60261
+    },
+    "keccak_positions": {
+     "ratio": 0.9201015228426396,
+     "measured_ms": 0.9063
+    },
+    "lanes_mults": {
+     "ratio": 0.9933369596187223,
+     "measured_ms": 35.076
+    },
+    "grind_perms": {
+     "ratio": 3.737944830430895,
+     "measured_ms": 392.85150000000004
+    }
+   }
+  },
+  "sphincs125-r1": {
+   "prove_measured_s": 3.47,
+   "prove_predicted_s": 3.368359334629974,
+   "prove_ratio": 1.0301751254164193,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 0.5715680845363486,
+     "measured_ms": 44.2
+    },
+    "fill_words": {
+     "ratio": 0.8975801292656562,
+     "measured_ms": 31.3
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 0.986671186649614,
+     "measured_ms": 23.2
+    },
+    "keccak_perms": {
+     "ratio": 1.0346460686065675,
+     "measured_ms": 134.84
+    },
+    "commit_bf": {
+     "ratio": 1.0736575792223544,
+     "measured_ms": 436.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.0413331758290305,
+     "measured_ms": 238.20000000000002
+    },
+    "bus_leaves": {
+     "ratio": 0.9596100609323317,
+     "measured_ms": 100.0
+    },
+    "gkr_leaves": {
+     "ratio": 0.9835221683138702,
+     "measured_ms": 203.0
+    },
+    "ood_words": {
+     "ratio": 1.0133244503664225,
+     "measured_ms": 11.700000000000001
+    },
+    "decompose_words": {
+     "ratio": 1.034321372854914,
+     "measured_ms": 5.1
+    },
+    "air_join": {
+     "ratio": 0.8895378987797307,
+     "measured_ms": 101.5
+    },
+    "air_eval_words": {
+     "ratio": 1.0789986930732884,
+     "measured_ms": 10.400000000000002
+    },
+    "keccak_witness": {
+     "ratio": 1.0391407384756515,
+     "measured_ms": 39.4
+    },
+    "keccak_outputs": {
+     "ratio": 1.068825910931174,
+     "measured_ms": 2.64
+    },
+    "keccak_product": {
+     "ratio": 1.0206133839475315,
+     "measured_ms": 787.1
+    },
+    "keccak_skip": {
+     "ratio": 1.0083446465743506,
+     "measured_ms": 484.3999999999999
+    },
+    "keccak_tables": {
+     "ratio": 1.0380257345880546,
+     "measured_ms": 188.0
+    },
+    "keccak_tail": {
+     "ratio": 0.9955223880597015,
+     "measured_ms": 40.02
+    },
+    "keccak_openings": {
+     "ratio": 1.0432748538011696,
+     "measured_ms": 22.3
+    },
+    "project_words": {
+     "ratio": 1.1875363162611234,
+     "measured_ms": 305.96000000000004
+    },
+    "induce_words": {
+     "ratio": 1.0021061925266672,
+     "measured_ms": 48.778299999999994
+    },
+    "dense_fold": {
+     "ratio": 1.0318309145578102,
+     "measured_ms": 7.02633
+    },
+    "keccak_positions": {
+     "ratio": 0.9766497461928934,
+     "measured_ms": 0.962
+    },
+    "lanes_mults": {
+     "ratio": 1.0094684901701765,
+     "measured_ms": 63.37
+    },
+    "grind_perms": {
+     "ratio": 1.1527498102880191,
+     "measured_ms": 121.152
+    }
+   }
+  },
+  "sphincs250-r1": {
+   "prove_measured_s": 6.84,
+   "prove_predicted_s": 6.686865107266968,
+   "prove_ratio": 1.0229008496921244,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 0.4789681457414776,
+     "measured_ms": 73.2
+    },
+    "fill_words": {
+     "ratio": 0.9282388754588591,
+     "measured_ms": 63.8
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 0.9841665184130938,
+     "measured_ms": 46.1
+    },
+    "keccak_perms": {
+     "ratio": 1.0339542137597557,
+     "measured_ms": 269.5
+    },
+    "commit_bf": {
+     "ratio": 1.0267707357441298,
+     "measured_ms": 856.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.0286617492096943,
+     "measured_ms": 488.1
+    },
+    "bus_leaves": {
+     "ratio": 0.8818606728608381,
+     "measured_ms": 177.0
+    },
+    "gkr_leaves": {
+     "ratio": 0.9860662596482181,
+     "measured_ms": 392.0
+    },
+    "ood_words": {
+     "ratio": 1.0046635576282479,
+     "measured_ms": 23.2
+    },
+    "decompose_words": {
+     "ratio": 1.0218408736349454,
+     "measured_ms": 6.550000000000001
+    },
+    "air_join": {
+     "ratio": 0.9316047156678361,
+     "measured_ms": 212.60000000000002
+    },
+    "air_eval_words": {
+     "ratio": 1.0530612244897959,
+     "measured_ms": 20.3
+    },
+    "keccak_witness": {
+     "ratio": 1.1054721977052073,
+     "measured_ms": 83.5
+    },
+    "keccak_outputs": {
+     "ratio": 1.0364372469635628,
+     "measured_ms": 5.12
+    },
+    "keccak_product": {
+     "ratio": 1.0238663484486872,
+     "measured_ms": 1573.0
+    },
+    "keccak_skip": {
+     "ratio": 0.9994775339602926,
+     "measured_ms": 956.5
+    },
+    "keccak_tables": {
+     "ratio": 1.0407427937915743,
+     "measured_ms": 375.5
+    },
+    "keccak_tail": {
+     "ratio": 1.007587064676617,
+     "measured_ms": 81.01
+    },
+    "keccak_openings": {
+     "ratio": 1.03859649122807,
+     "measured_ms": 44.4
+    },
+    "project_words": {
+     "ratio": 1.1799288800607317,
+     "measured_ms": 608.0
+    },
+    "induce_words": {
+     "ratio": 0.994814064817474,
+     "measured_ms": 96.84670000000001
+    },
+    "dense_fold": {
+     "ratio": 1.0232106996398453,
+     "measured_ms": 13.93526
+    },
+    "keccak_positions": {
+     "ratio": 0.9739086294416244,
+     "measured_ms": 0.9592999999999999
+    },
+    "lanes_mults": {
+     "ratio": 1.0014239645660115,
+     "measured_ms": 125.73
+    },
+    "grind_perms": {
+     "ratio": 1.1292935430726128,
+     "measured_ms": 185.027
+    }
+   }
+  },
+  "sphincs500-r1": {
+   "prove_measured_s": 13.6,
+   "prove_predicted_s": 13.337418543155303,
+   "prove_ratio": 1.0196875771720797,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 0.46078919251837036,
+     "measured_ms": 140.0
+    },
+    "fill_words": {
+     "ratio": 0.9307176278256947,
+     "measured_ms": 127.0
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 1.0117843095464145,
+     "measured_ms": 94.6
+    },
+    "keccak_perms": {
+     "ratio": 1.0356800306924994,
+     "measured_ms": 539.9000000000001
+    },
+    "commit_bf": {
+     "ratio": 1.0198004224485684,
+     "measured_ms": 1720.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.0274470080309783,
+     "measured_ms": 1010.0
+    },
+    "bus_leaves": {
+     "ratio": 0.8940347991137029,
+     "measured_ms": 352.0
+    },
+    "gkr_leaves": {
+     "ratio": 0.9848414132967055,
+     "measured_ms": 768.0
+    },
+    "ood_words": {
+     "ratio": 1.0051317139924736,
+     "measured_ms": 45.2
+    },
+    "decompose_words": {
+     "ratio": 1.0108383282699729,
+     "measured_ms": 9.47
+    },
+    "air_join": {
+     "ratio": 0.9721378465235626,
+     "measured_ms": 443.7
+    },
+    "air_eval_words": {
+     "ratio": 0.9934050467477631,
+     "measured_ms": 38.3
+    },
+    "keccak_witness": {
+     "ratio": 1.193886378929155,
+     "measured_ms": 180.0
+    },
+    "keccak_outputs": {
+     "ratio": 1.0101214574898785,
+     "measured_ms": 9.98
+    },
+    "keccak_product": {
+     "ratio": 1.0265459958883716,
+     "measured_ms": 3148.0
+    },
+    "keccak_skip": {
+     "ratio": 1.0030271992716513,
+     "measured_ms": 1916.0
+    },
+    "keccak_tables": {
+     "ratio": 1.0428036706109634,
+     "measured_ms": 751.0
+    },
+    "keccak_tail": {
+     "ratio": 1.0223880597014927,
+     "measured_ms": 164.4
+    },
+    "keccak_openings": {
+     "ratio": 1.0538011695906433,
+     "measured_ms": 90.1
+    },
+    "project_words": {
+     "ratio": 1.1848775949359864,
+     "measured_ms": 1221.1000000000001
+    },
+    "induce_words": {
+     "ratio": 0.9975500251151831,
+     "measured_ms": 194.2261
+    },
+    "dense_fold": {
+     "ratio": 1.0091782526809676,
+     "measured_ms": 27.4883
+    },
+    "keccak_positions": {
+     "ratio": 1.0147208121827411,
+     "measured_ms": 0.9994999999999999
+    },
+    "lanes_mults": {
+     "ratio": 1.0028576423964566,
+     "measured_ms": 251.82
+    },
+    "grind_perms": {
+     "ratio": 1.1839261662378684,
+     "measured_ms": 333.07738000000006
+    }
+   }
+  },
+  "xmss1300-r2": {
+   "prove_measured_s": 6.74,
+   "prove_predicted_s": 6.392054285646253,
+   "prove_ratio": 1.054434098774017,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 1.0476688819540483,
+     "measured_ms": 80.3
+    },
+    "fill_words": {
+     "ratio": 1.1174990733511565,
+     "measured_ms": 54.5
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 0.9536448140900197,
+     "measured_ms": 45.2
+    },
+    "keccak_perms": {
+     "ratio": 1.0184161263173548,
+     "measured_ms": 265.45000000000005
+    },
+    "commit_bf": {
+     "ratio": 1.0889810536070867,
+     "measured_ms": 1230.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.0367429162378445,
+     "measured_ms": 474.3
+    },
+    "bus_leaves": {
+     "ratio": 0.9358123686837335,
+     "measured_ms": 137.0
+    },
+    "gkr_leaves": {
+     "ratio": 0.9725471037153995,
+     "measured_ms": 282.0
+    },
+    "ood_words": {
+     "ratio": 0.9933256616800921,
+     "measured_ms": 16.6
+    },
+    "decompose_words": {
+     "ratio": 1.014040561622465,
+     "measured_ms": 6.500000000000001
+    },
+    "air_join": {
+     "ratio": 0.8803049290435534,
+     "measured_ms": 139.2
+    },
+    "air_eval_words": {
+     "ratio": 1.05656122025046,
+     "measured_ms": 13.8
+    },
+    "keccak_witness": {
+     "ratio": 0.9930787317961166,
+     "measured_ms": 75.9
+    },
+    "keccak_outputs": {
+     "ratio": 1.034412955465587,
+     "measured_ms": 5.110000000000001
+    },
+    "keccak_product": {
+     "ratio": 1.0183006414081146,
+     "measured_ms": 1583.0000000000002
+    },
+    "keccak_skip": {
+     "ratio": 1.0029454022988507,
+     "measured_ms": 971.2
+    },
+    "keccak_tables": {
+     "ratio": 1.028272675304878,
+     "measured_ms": 375.40000000000003
+    },
+    "keccak_tail": {
+     "ratio": 1.0145522388059702,
+     "measured_ms": 81.57000000000001
+    },
+    "keccak_openings": {
+     "ratio": 1.0269005847953216,
+     "measured_ms": 43.9
+    },
+    "project_words": {
+     "ratio": 1.231147108683368,
+     "measured_ms": 448.56
+    },
+    "induce_words": {
+     "ratio": 1.0165389975686923,
+     "measured_ms": 24.981700000000004
+    },
+    "dense_fold": {
+     "ratio": 1.026410605654538,
+     "measured_ms": 6.98942
+    },
+    "keccak_positions": {
+     "ratio": 0.9797969543147208,
+     "measured_ms": 0.9651
+    },
+    "lanes_mults": {
+     "ratio": 0.9907168944195909,
+     "measured_ms": 87.07
+    },
+    "grind_perms": {
+     "ratio": 1.3533438146654446,
+     "measured_ms": 221.73610000000002
+    }
+   }
+  },
+  "xmss1400-r1": {
+   "prove_measured_s": 7.0,
+   "prove_predicted_s": 6.928028688433311,
+   "prove_ratio": 1.0103884257417768,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 0.9854368932038836,
+     "measured_ms": 81.2
+    },
+    "fill_words": {
+     "ratio": 0.9817351598173515,
+     "measured_ms": 64.5
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 0.9706457925636008,
+     "measured_ms": 49.60000000000001
+    },
+    "keccak_perms": {
+     "ratio": 1.0238256826861907,
+     "measured_ms": 266.86
+    },
+    "commit_bf": {
+     "ratio": 1.0059171597633136,
+     "measured_ms": 850.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.0143308746048472,
+     "measured_ms": 481.30000000000007
+    },
+    "bus_leaves": {
+     "ratio": 1.0,
+     "measured_ms": 155.0
+    },
+    "gkr_leaves": {
+     "ratio": 1.003257328990228,
+     "measured_ms": 308.0
+    },
+    "ood_words": {
+     "ratio": 0.9957805907172997,
+     "measured_ms": 23.6
+    },
+    "decompose_words": {
+     "ratio": 1.0046801872074884,
+     "measured_ms": 6.44
+    },
+    "air_join": {
+     "ratio": 0.9859268194611982,
+     "measured_ms": 245.2
+    },
+    "air_eval_words": {
+     "ratio": 1.0246305418719213,
+     "measured_ms": 20.800000000000004
+    },
+    "keccak_witness": {
+     "ratio": 0.9975728155339807,
+     "measured_ms": 82.2
+    },
+    "keccak_outputs": {
+     "ratio": 1.008097165991903,
+     "measured_ms": 9.960000000000003
+    },
+    "keccak_product": {
+     "ratio": 1.0167064439140812,
+     "measured_ms": 1704.0000000000002
+    },
+    "keccak_skip": {
+     "ratio": 1.003352490421456,
+     "measured_ms": 1047.5
+    },
+    "keccak_tables": {
+     "ratio": 1.044969512195122,
+     "measured_ms": 411.3
+    },
+    "keccak_tail": {
+     "ratio": 1.0192786069651742,
+     "measured_ms": 163.9
+    },
+    "keccak_openings": {
+     "ratio": 1.0023391812865496,
+     "measured_ms": 85.7
+    },
+    "project_words": {
+     "ratio": 1.0013185157280093,
+     "measured_ms": 531.6
+    },
+    "induce_words": {
+     "ratio": 0.9919265917944368,
+     "measured_ms": 96.56560000000002
+    },
+    "dense_fold": {
+     "ratio": 1.0160054041551785,
+     "measured_ms": 13.83713
+    },
+    "keccak_positions": {
+     "ratio": 1.0088324873096446,
+     "measured_ms": 0.9936999999999999
+    },
+    "lanes_mults": {
+     "ratio": 1.0030305385033802,
+     "measured_ms": 129.08
+    },
+    "grind_perms": {
+     "ratio": 0.7070421138736713,
+     "measured_ms": 115.84400000000002
+    }
+   }
+  },
+  "xmss1400-r2": {
+   "prove_measured_s": 8.69,
+   "prove_predicted_s": 8.459977789930273,
+   "prove_ratio": 1.0271894579136505,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 1.0,
+     "measured_ms": 82.4
+    },
+    "fill_words": {
+     "ratio": 1.0,
+     "measured_ms": 65.7
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 1.0,
+     "measured_ms": 51.1
+    },
+    "keccak_perms": {
+     "ratio": 1.0,
+     "measured_ms": 521.3000000000001
+    },
+    "commit_bf": {
+     "ratio": 1.0,
+     "measured_ms": 1690.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.0,
+     "measured_ms": 949.0000000000001
+    },
+    "bus_leaves": {
+     "ratio": 1.0,
+     "measured_ms": 155.0
+    },
+    "gkr_leaves": {
+     "ratio": 1.0,
+     "measured_ms": 307.0
+    },
+    "ood_words": {
+     "ratio": 1.0,
+     "measured_ms": 23.7
+    },
+    "decompose_words": {
+     "ratio": 1.0,
+     "measured_ms": 6.41
+    },
+    "air_join": {
+     "ratio": 1.0,
+     "measured_ms": 248.70000000000002
+    },
+    "air_eval_words": {
+     "ratio": 1.0,
+     "measured_ms": 20.3
+    },
+    "keccak_witness": {
+     "ratio": 1.0,
+     "measured_ms": 82.4
+    },
+    "keccak_outputs": {
+     "ratio": 1.0,
+     "measured_ms": 9.88
+    },
+    "keccak_product": {
+     "ratio": 1.0,
+     "measured_ms": 1676.0000000000002
+    },
+    "keccak_skip": {
+     "ratio": 1.0,
+     "measured_ms": 1044.0
+    },
+    "keccak_tables": {
+     "ratio": 1.0,
+     "measured_ms": 393.6
+    },
+    "keccak_tail": {
+     "ratio": 1.0,
+     "measured_ms": 160.8
+    },
+    "keccak_openings": {
+     "ratio": 1.0,
+     "measured_ms": 85.5
+    },
+    "project_words": {
+     "ratio": 1.0,
+     "measured_ms": 530.9
+    },
+    "induce_words": {
+     "ratio": 1.0,
+     "measured_ms": 49.150499999999994
+    },
+    "dense_fold": {
+     "ratio": 1.0,
+     "measured_ms": 13.61915
+    },
+    "keccak_positions": {
+     "ratio": 1.0,
+     "measured_ms": 0.985
+    },
+    "lanes_mults": {
+     "ratio": 1.0,
+     "measured_ms": 128.69
+    },
+    "grind_perms": {
+     "ratio": 1.5487044505371805,
+     "measured_ms": 253.7446
+    }
+   }
+  },
+  "xmss1400-r3": {
+   "prove_measured_s": 11.9,
+   "prove_predicted_s": 11.604263009419286,
+   "prove_ratio": 1.0254852023209626,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 0.9842233009708736,
+     "measured_ms": 81.1
+    },
+    "fill_words": {
+     "ratio": 0.9726027397260273,
+     "measured_ms": 63.9
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 0.9960861056751468,
+     "measured_ms": 50.9
+    },
+    "keccak_perms": {
+     "ratio": 1.0354878840160426,
+     "measured_ms": 1079.6000000000001
+    },
+    "commit_bf": {
+     "ratio": 1.0266272189349113,
+     "measured_ms": 3470.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.0233930453108535,
+     "measured_ms": 1942.4
+    },
+    "bus_leaves": {
+     "ratio": 1.0774193548387097,
+     "measured_ms": 167.0
+    },
+    "gkr_leaves": {
+     "ratio": 1.006514657980456,
+     "measured_ms": 309.0
+    },
+    "ood_words": {
+     "ratio": 1.0,
+     "measured_ms": 23.7
+    },
+    "decompose_words": {
+     "ratio": 1.029641185647426,
+     "measured_ms": 6.6
+    },
+    "air_join": {
+     "ratio": 0.9754724567752312,
+     "measured_ms": 242.60000000000002
+    },
+    "air_eval_words": {
+     "ratio": 1.0147783251231526,
+     "measured_ms": 20.6
+    },
+    "keccak_witness": {
+     "ratio": 1.0266990291262135,
+     "measured_ms": 84.6
+    },
+    "keccak_outputs": {
+     "ratio": 0.9939271255060728,
+     "measured_ms": 9.82
+    },
+    "keccak_product": {
+     "ratio": 1.0220763723150357,
+     "measured_ms": 1713.0
+    },
+    "keccak_skip": {
+     "ratio": 1.0103448275862068,
+     "measured_ms": 1054.8
+    },
+    "keccak_tables": {
+     "ratio": 1.0403963414634145,
+     "measured_ms": 409.5
+    },
+    "keccak_tail": {
+     "ratio": 1.0149253731343284,
+     "measured_ms": 163.20000000000002
+    },
+    "keccak_openings": {
+     "ratio": 1.0046783625730993,
+     "measured_ms": 85.9
+    },
+    "project_words": {
+     "ratio": 1.0000000000000002,
+     "measured_ms": 530.9000000000001
+    },
+    "induce_words": {
+     "ratio": 1.0315071281131891,
+     "measured_ms": 34.1794
+    },
+    "dense_fold": {
+     "ratio": 1.0224617542210785,
+     "measured_ms": 13.925060000000002
+    },
+    "keccak_positions": {
+     "ratio": 1.0108629441624366,
+     "measured_ms": 0.9956999999999999
+    },
+    "lanes_mults": {
+     "ratio": 1.0155412230942575,
+     "measured_ms": 130.69
+    },
+    "grind_perms": {
+     "ratio": 0.7885224859275843,
+     "measured_ms": 129.19400000000002
+    }
+   }
+  },
+  "xmss1400-r4": {
+   "prove_measured_s": 19.2,
+   "prove_predicted_s": 17.91681405068738,
+   "prove_ratio": 1.0716190917471398,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 1.0521844660194175,
+     "measured_ms": 86.7
+    },
+    "fill_words": {
+     "ratio": 0.9665144596651445,
+     "measured_ms": 63.5
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 1.0215264187866928,
+     "measured_ms": 52.2
+    },
+    "keccak_perms": {
+     "ratio": 1.0668516082132884,
+     "measured_ms": 2224.6
+    },
+    "commit_bf": {
+     "ratio": 1.106508875739645,
+     "measured_ms": 7480.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.0310853530031612,
+     "measured_ms": 3914.0
+    },
+    "bus_leaves": {
+     "ratio": 1.6451612903225807,
+     "measured_ms": 255.0
+    },
+    "gkr_leaves": {
+     "ratio": 1.0553745928338762,
+     "measured_ms": 324.0
+    },
+    "ood_words": {
+     "ratio": 1.0,
+     "measured_ms": 23.7
+    },
+    "decompose_words": {
+     "ratio": 1.0265210608424338,
+     "measured_ms": 6.58
+    },
+    "air_join": {
+     "ratio": 0.8894250100522717,
+     "measured_ms": 221.2
+    },
+    "air_eval_words": {
+     "ratio": 0.9753694581280788,
+     "measured_ms": 19.8
+    },
+    "keccak_witness": {
+     "ratio": 1.820388349514563,
+     "measured_ms": 150.0
+    },
+    "keccak_outputs": {
+     "ratio": 1.012145748987854,
+     "measured_ms": 10.0
+    },
+    "keccak_product": {
+     "ratio": 1.0268496420047732,
+     "measured_ms": 1721.0
+    },
+    "keccak_skip": {
+     "ratio": 1.0104406130268198,
+     "measured_ms": 1054.8999999999999
+    },
+    "keccak_tables": {
+     "ratio": 1.0492886178861789,
+     "measured_ms": 413.0
+    },
+    "keccak_tail": {
+     "ratio": 1.0310945273631842,
+     "measured_ms": 165.8
+    },
+    "keccak_openings": {
+     "ratio": 1.015204678362573,
+     "measured_ms": 86.8
+    },
+    "project_words": {
+     "ratio": 1.0028253908457339,
+     "measured_ms": 532.4
+    },
+    "induce_words": {
+     "ratio": 1.1137058270922233,
+     "measured_ms": 27.9382
+    },
+    "dense_fold": {
+     "ratio": 1.0803016340961074,
+     "measured_ms": 14.71279
+    },
+    "keccak_positions": {
+     "ratio": 1.0253807106598984,
+     "measured_ms": 1.01
+    },
+    "lanes_mults": {
+     "ratio": 1.0017095345403684,
+     "measured_ms": 128.91
+    },
+    "grind_perms": {
+     "ratio": 0.24179773420394532,
+     "measured_ms": 39.616899999999994
+    }
+   }
+  },
+  "xmss350-r2": {
+   "prove_measured_s": 2.24,
+   "prove_predicted_s": 2.1670308653934693,
+   "prove_ratio": 1.033672402074108,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 1.7489045777150327,
+     "measured_ms": 38.4
+    },
+    "fill_words": {
+     "ratio": 1.1581162145223383,
+     "measured_ms": 19.9
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 1.0262230919765167,
+     "measured_ms": 13.3
+    },
+    "keccak_perms": {
+     "ratio": 1.006639111098306,
+     "measured_ms": 131.19
+    },
+    "commit_bf": {
+     "ratio": 1.1080917622822337,
+     "measured_ms": 455.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.0111674930573922,
+     "measured_ms": 222.70000000000002
+    },
+    "bus_leaves": {
+     "ratio": 1.1276377166428284,
+     "measured_ms": 50.2
+    },
+    "gkr_leaves": {
+     "ratio": 0.9844165902976116,
+     "measured_ms": 86.8
+    },
+    "ood_words": {
+     "ratio": 1.005001543686323,
+     "measured_ms": 6.26
+    },
+    "decompose_words": {
+     "ratio": 1.0355143617509406,
+     "measured_ms": 4.34
+    },
+    "air_join": {
+     "ratio": 0.7163650985122637,
+     "measured_ms": 44.54
+    },
+    "air_eval_words": {
+     "ratio": 0.9339901477832512,
+     "measured_ms": 4.74
+    },
+    "keccak_witness": {
+     "ratio": 1.0527045769764216,
+     "measured_ms": 22.0
+    },
+    "keccak_outputs": {
+     "ratio": 1.0566801619433197,
+     "measured_ms": 2.61
+    },
+    "keccak_product": {
+     "ratio": 1.0000647800886464,
+     "measured_ms": 425.1
+    },
+    "keccak_skip": {
+     "ratio": 0.9925123152709359,
+     "measured_ms": 262.79999999999995
+    },
+    "keccak_tables": {
+     "ratio": 1.0021428571428572,
+     "measured_ms": 100.04
+    },
+    "keccak_tail": {
+     "ratio": 0.9833333333333334,
+     "measured_ms": 39.53
+    },
+    "keccak_openings": {
+     "ratio": 0.9964912280701753,
+     "measured_ms": 21.3
+    },
+    "project_words": {
+     "ratio": 0.9847456543415113,
+     "measured_ms": 139.67
+    },
+    "induce_words": {
+     "ratio": 0.9984110029399499,
+     "measured_ms": 12.2681
+    },
+    "dense_fold": {
+     "ratio": 1.0383438026602247,
+     "measured_ms": 3.5353399999999997
+    },
+    "keccak_positions": {
+     "ratio": 0.959492385786802,
+     "measured_ms": 0.9450999999999999
+    },
+    "lanes_mults": {
+     "ratio": 0.9810411206634689,
+     "measured_ms": 33.872
+    },
+    "grind_perms": {
+     "ratio": 1.045508638657183,
+     "measured_ms": 79.17200000000001
+    }
+   }
+  },
+  "xmss700-r2": {
+   "prove_measured_s": 4.41,
+   "prove_predicted_s": 4.25195336465341,
+   "prove_ratio": 1.0371703595482573,
+   "runs": 5,
+   "by_constant": {
+    "exec_steps": {
+     "ratio": 1.1950363411050071,
+     "measured_ms": 50.3
+    },
+    "fill_words": {
+     "ratio": 1.0163276601632765,
+     "measured_ms": 33.9
+    },
+    "qkeccak_block_rounds": {
+     "ratio": 0.9597769924960227,
+     "measured_ms": 24.7
+    },
+    "keccak_perms": {
+     "ratio": 1.0113184814362581,
+     "measured_ms": 263.6
+    },
+    "commit_bf": {
+     "ratio": 1.079548670759015,
+     "measured_ms": 900.0
+    },
+    "open_commit_bf": {
+     "ratio": 1.0325898242267717,
+     "measured_ms": 472.40000000000003
+    },
+    "bus_leaves": {
+     "ratio": 1.0610357472916208,
+     "measured_ms": 86.3
+    },
+    "gkr_leaves": {
+     "ratio": 0.986982988363522,
+     "measured_ms": 159.0
+    },
+    "ood_words": {
+     "ratio": 1.0037974683544304,
+     "measured_ms": 12.2
+    },
+    "decompose_words": {
+     "ratio": 1.0302652106084245,
+     "measured_ms": 5.08
+    },
+    "air_join": {
+     "ratio": 0.837957378367511,
+     "measured_ms": 104.2
+    },
+    "air_eval_words": {
+     "ratio": 1.0049261083743841,
+     "measured_ms": 10.2
+    },
+    "keccak_witness": {
+     "ratio": 0.9807571418593282,
+     "measured_ms": 40.70000000000001
+    },
+    "keccak_outputs": {
+     "ratio": 1.0182186234817814,
+     "measured_ms": 5.03
+    },
+    "keccak_product": {
+     "ratio": 1.010932161192287,
+     "measured_ms": 853.3
+    },
+    "keccak_skip": {
+     "ratio": 1.0068800132307947,
+     "measured_ms": 529.4
+    },
+    "keccak_tables": {
+     "ratio": 1.0150026320407088,
+     "measured_ms": 201.2
+    },
+    "keccak_tail": {
+     "ratio": 0.9975124378109453,
+     "measured_ms": 80.2
+    },
+    "keccak_openings": {
+     "ratio": 1.0011695906432747,
+     "measured_ms": 42.8
+    },
+    "project_words": {
+     "ratio": 0.9974006404219251,
+     "measured_ms": 264.76
+    },
+    "induce_words": {
+     "ratio": 1.0166407259336123,
+     "measured_ms": 24.9842
+    },
+    "dense_fold": {
+     "ratio": 1.018997514529174,
+     "measured_ms": 6.9389400000000006
+    },
+    "keccak_positions": {
+     "ratio": 0.9793908629441624,
+     "measured_ms": 0.9647
+    },
+    "lanes_mults": {
+     "ratio": 0.9873339031781802,
+     "measured_ms": 63.53
+    },
+    "grind_perms": {
+     "ratio": 1.2564242187410224,
+     "measured_ms": 132.048
+    }
+   }
+  }
+ }
+}
