@@ -40,7 +40,7 @@ fn ring_target(s: &[E], f: &[E], g: &[E]) -> E {
 }
 
 /// The same map as a Frobenius sum, `Phi(v) = sum_k c_k v^(2^k)` for k < 64: `c_(8p+b) = f_p g_b^(2^(8p))`.
-fn ring_coefficients(f: &[E], g: &[E]) -> Vec<E> {
+pub fn ring_coefficients(f: &[E], g: &[E]) -> Vec<E> {
     let mut coefficients = Vec::with_capacity(K_BITS);
     let mut powers = g.to_vec();
     for &f_p in f {
@@ -52,7 +52,7 @@ fn ring_coefficients(f: &[E], g: &[E]) -> Vec<E> {
 
 /// The weight `W(u) = Phi(eq(r, u))`, extended and evaluated by the opening at
 /// `r_prime`: `sum_k c_k prod_n (1 + r_n^(2^k) + r'_n)`.
-fn ring_weight(r: &[E], r_prime: &[E], coefficients: &[E]) -> E {
+pub fn ring_weight(r: &[E], r_prime: &[E], coefficients: &[E]) -> E {
     assert_eq!(r.len(), r_prime.len());
     let mut total = E::ZERO;
     let mut frobenius = r.to_vec();

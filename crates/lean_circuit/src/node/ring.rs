@@ -8,6 +8,11 @@
 //! and adds `Phi` to the target by Horner in `x`: the rows go from the last slice to the first.
 //! The sixteen challenges ride beside the state.
 //! The row hands its slice to the openings' row, which checks the slices against the reduction's last claim.
+//!
+//! The same 64 rows hold the map's coefficients as a sum of Frobenius powers, `Phi(v) = sum_k c_k v^(2^k)` with
+//! `c_(8p+b) = f_p g_b^(2^(8p))`: row `8p + b` squares eight times what row `8(p-1) + b` holds.
+//! The claim's weight at the point WHIR ends on is `sum_k c_k A_k`, the `A_k` the products the weight's rows hand
+//! over (`ring_weight`), a row a `k`.
 
 use verifier::circuit::{Count, Direction, Expr, Structure, TableBuilder, TableKind, gpow};
 use verifier::layout::K_BITS;
@@ -40,6 +45,16 @@ pub struct Ring {
     psi: Ext,
     powers: Vec<Ext>,
     phi: Ext,
+    /// `g_b^(2^(8(p-1)))` from the row eight before, its eight squares, and the row's own `g_b^(2^(8p))`.
+    lifted_in: Ext,
+    lifts: Vec<Ext>,
+    lifted: Ext,
+    /// The row's `f_p`, its coefficient, the product it weighs, and the weight before and after.
+    scale: Ext,
+    coefficient: Ext,
+    product: Ext,
+    weight: Ext,
+    weight_next: Ext,
 }
 
 impl Ring {
@@ -92,14 +107,69 @@ impl Ring {
         let index = t.structure("slice index", by_place(&|place| (K_BITS - 1 - place) as u64));
         let not_end = t.structure("not end", by_place(&|place| u64::from(place + 1 < K_BITS)));
         let end = t.structure("end", by_place(&|place| u64::from(place + 1 == K_BITS)));
-        let state = |id: Expr, sid: Expr, target: &Ext| {
+
+        // The coefficient of the row's own power, `k = 8p + b` its place: `f_p g_b^(2^(8p))`.
+        // The first eight rows hold `g_b`; a later row squares eight times what the row eight before holds.
+        let k = t.structure("power index", by_place(&|place| place as u64));
+        let first_rows = t.structure("first eight", by_place(&|place| u64::from(place < MAP)));
+        let later_rows = t.structure("past the first eight", by_place(&|place| u64::from(place >= MAP)));
+        let hands_on = t.structure(
+            "before the last eight",
+            by_place(&|place| u64::from(place + MAP < K_BITS)),
+        );
+        let [lifted_in, lifted, weight, product] =
+            ["lifted in", "lifted", "weight", "product"].map(|name| Ext::committed(&mut t, name));
+        for limb in lifted_in.coords() {
+            t.constrain(&(&first_rows * &limb));
+        }
+        let mut lifts = Vec::with_capacity(MAP);
+        let mut power = lifted_in.clone();
+        for step in 0..MAP {
+            power = define(&mut t, &format!("lift {step}"), &power.times(&power));
+            lifts.push(power.clone());
+        }
+        let mut own = power.times_base(&later_rows);
+        let mut picked = Ext::zero();
+        for j in 0..MAP {
+            let is_b = t.structure(format!("g {j}"), by_place(&|place| u64::from(place == j)));
+            let is_p = t.structure(format!("f {j}"), by_place(&|place| u64::from(place / MAP == j)));
+            own = own.plus(&g[j].times_base(&is_b));
+            picked = picked.plus(&f[j].times_base(&is_p));
+        }
+        for limb in lifted.plus(&own).coords() {
+            t.constrain(&limb);
+        }
+        let scale = define(&mut t, "scale", &picked);
+        let coefficient = define(&mut t, "coefficient", &scale.times(&lifted));
+        let weight_next = define(&mut t, "weight'", &weight.plus(&coefficient.times(&product)));
+
+        let state = |id: Expr, sid: Expr, target: &Ext, weight: &Ext| {
             [
                 vec![c(bus.ring_wire), id, ret.clone(), sid, act.clone()],
                 target.coords().to_vec(),
+                weight.coords().to_vec(),
             ]
             .concat()
         };
-        t.pull("ring switch: state", state(id.clone(), sid.clone(), &target));
+        t.pull("ring switch: state", state(id.clone(), sid.clone(), &target, &weight));
+        // The row eight on takes the row's lifted challenge, by its identifier.
+        let eight_on = t.structure("id eight on", row_ids(MAP as u64, 1));
+        t.flush(
+            Direction::Pull,
+            "ring switch: lifted".into(),
+            [vec![c(bus.ring_g), id.clone()], lifted_in.coords().to_vec()].concat(),
+            Some(&later_rows),
+        );
+        t.flush(
+            Direction::Push,
+            "ring switch: lifted on".into(),
+            [vec![c(bus.ring_g), eight_on], lifted.coords().to_vec()].concat(),
+            Some(&hands_on),
+        );
+        t.pull(
+            "ring switch: weight's product",
+            super::ring_weight::RingWeight::product(bus, &ret, k, &product),
+        );
         for tuple in Self::side(bus, &id, &challenges) {
             t.pull("ring switch: map", tuple);
         }
@@ -111,7 +181,7 @@ impl Ring {
         t.flush(
             Direction::Push,
             "ring switch: next state".into(),
-            state(next_id.clone(), &sid * g_inv(), &target_next),
+            state(next_id.clone(), &sid * g_inv(), &target_next, &weight_next),
             Some(&not_end),
         );
         for tuple in Self::side(bus, &next_id, &challenges) {
@@ -120,7 +190,7 @@ impl Ring {
         t.flush(
             Direction::Push,
             "ring switch: return".into(),
-            Self::returned(bus, &ret, &target_next),
+            Self::returned(bus, &ret, &target_next, &weight_next),
             Some(&end),
         );
         let table = tables.len();
@@ -137,6 +207,14 @@ impl Ring {
             psi,
             powers,
             phi,
+            lifted_in,
+            lifts,
+            lifted,
+            scale,
+            coefficient,
+            product,
+            weight,
+            weight_next,
         }
     }
 
@@ -166,14 +244,17 @@ impl Ring {
             Expr::one(),
             Expr::zero(),
             Expr::zero(),
+            Expr::zero(),
+            Expr::zero(),
         ]
     }
 
-    /// The tuple the rows return to the caller `ret`: the target.
-    pub fn returned(bus: &Bus, ret: &Expr, target: &Ext) -> Vec<Expr> {
+    /// The tuple the rows return to the caller `ret`: the target, and the claim's weight at the point WHIR ends on.
+    pub fn returned(bus: &Bus, ret: &Expr, target: &Ext, weight: &Ext) -> Vec<Expr> {
         [
             vec![Expr::constant(bus.ring_ret), ret.clone()],
             target.coords().to_vec(),
+            weight.coords().to_vec(),
         ]
         .concat()
     }
@@ -187,9 +268,20 @@ impl Ring {
         .concat()
     }
 
-    /// Walk a child's rows for the caller `ret`: `slices` are the 64 slices, the first read at the scalar `sid`, and
-    /// `f` and `g` the map's challenges. Returns the target.
-    pub fn walk(&self, trace: &mut Trace, ret: u64, slices: &[E], sid: u64, f: &[E], g: &[E]) -> E {
+    /// Walk a child's rows for the caller `ret`: `slices` are the 64 slices, the first read at the scalar `sid`, `f`
+    /// and `g` the map's challenges, and `products` what the weight's rows hand over, a power each.
+    /// Returns the target and the weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn walk(
+        &self,
+        trace: &mut Trace,
+        ret: u64,
+        slices: &[E],
+        sid: u64,
+        f: &[E],
+        g: &[E],
+        products: &[E],
+    ) -> (E, E) {
         assert_eq!(slices.len(), K_BITS, "a slice a bit of a word");
         assert_eq!(
             trace.len(self.table) % K_BITS,
@@ -197,8 +289,31 @@ impl Ring {
             "a child's rows start at a multiple of 64"
         );
         let mut target = E::ZERO;
-        for (i, &slice) in slices.iter().enumerate().rev() {
+        let mut weight = E::ZERO;
+        let mut lifted = vec![E::ZERO; K_BITS];
+        for (place, (i, &slice)) in slices.iter().enumerate().rev().enumerate() {
             let mut row = trace.row(self.table);
+            // The coefficient of the power the row's place is.
+            let (p, b) = (place / MAP, place % MAP);
+            if p == 0 {
+                lifted[place] = g[b];
+            } else {
+                let mut power = lifted[place - MAP];
+                row.set_ext(&self.lifted_in, power);
+                for column in &self.lifts {
+                    power = power.square();
+                    row.set_ext(column, power);
+                }
+                lifted[place] = power;
+            }
+            let coefficient = f[p] * lifted[place];
+            row.set_ext(&self.lifted, lifted[place]);
+            row.set_ext(&self.scale, f[p]);
+            row.set_ext(&self.coefficient, coefficient);
+            row.set_ext(&self.product, products[place]);
+            row.set_ext(&self.weight, weight);
+            weight += coefficient * products[place];
+            row.set_ext(&self.weight_next, weight);
             row.set(&self.ret, ret);
             row.set(&self.sid, (K(sid) * gpow(i as u64)).0);
             row.set(&self.act, 1);
@@ -228,6 +343,6 @@ impl Ring {
             target = target * K(2) + phi;
             trace.push(self.table, row);
         }
-        target
+        (target, weight)
     }
 }

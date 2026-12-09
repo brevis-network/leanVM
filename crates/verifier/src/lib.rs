@@ -49,6 +49,7 @@ use keccak::{KeccakShape, verify_keccak};
 use layout::{GLOBAL_COLUMN_BASES, KECCAK_OUT, MEMORY_0, MEMORY_1, N_TABLES, OP_KECCAK, QKECCAK, build_layout};
 use multilinear::{dot, multilinear_eval};
 use ring_switch::ring_switch;
+pub use ring_switch::{ring_coefficients, ring_weight};
 use std::ops::Range;
 use transcript::Transcript;
 use whir::verify_whir;

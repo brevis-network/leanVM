@@ -12,12 +12,14 @@
 //!
 //! The node is one kind of circuit: its parameters are its tables' rows, and one key takes children of every size.
 
+mod copy;
 mod eq;
 mod ext;
 mod gkr;
 mod keccak;
 mod openings;
 mod ring;
+mod ring_weight;
 mod rounds;
 mod skip;
 mod transcript;
@@ -32,12 +34,14 @@ use verifier::circuit::{
 };
 use verifier::{E, K};
 
+use self::copy::Copy;
 use self::eq::EqProducts;
 use self::ext::{Ext, Row, assert_eq};
 use self::gkr::{Layers, Rounds};
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
 use self::openings::KeccakOpenings;
 use self::ring::Ring;
+use self::ring_weight::RingWeight;
 use self::rounds::Plain;
 use self::skip::{Script, Skip};
 use self::transcript::{Grind, Sponge, Tr};
@@ -178,6 +182,17 @@ pub struct Bus {
     ring_ret: K,
     ring_side: [K; 3],
     ring_slice: K,
+    /// The ring switch's weight: the point it weighs its claim at, a coordinate a tuple; the loop that copies a run
+    /// of it; the weight's rows' states, a coordinate's and a row's; the products they hand on and hand over; and
+    /// the lifted challenges the ring switch's rows hand on.
+    rp: K,
+    cp_wire: K,
+    cp_ret: K,
+    rw_head: K,
+    rw_wire: K,
+    rw_prod: K,
+    ring_a: K,
+    ring_g: K,
     /// A value rows read as often as they ask: a reader takes the tuple under a count and puts it back under the
     /// next, and the row the value is of puts it under no count and takes it back under the last.
     relay: K,
@@ -335,7 +350,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 16],
+    entries: [Expr; 17],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -368,6 +383,7 @@ struct Child {
     ring_map: Vec<Ext>,
     gamma: Ext,
     ring_target: Ext,
+    ring_weight: Ext,
     sid_openings: Expr,
     cid_openings: Expr,
     keccak_committed: Ext,
@@ -424,6 +440,8 @@ pub struct Node {
     openings: KeccakOpenings,
     products: EqProducts,
     ring: Ring,
+    copy: Copy,
+    ring_weight: RingWeight,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -496,6 +514,14 @@ impl Node {
             ring_ret: fresh(),
             ring_side: [fresh(), fresh(), fresh()],
             ring_slice: fresh(),
+            rp: fresh(),
+            cp_wire: fresh(),
+            cp_ret: fresh(),
+            rw_head: fresh(),
+            rw_wire: fresh(),
+            rw_prod: fresh(),
+            ring_a: fresh(),
+            ring_g: fresh(),
             relay: fresh(),
             eq_wire: fresh(),
             eq_ret: fresh(),
@@ -549,6 +575,8 @@ impl Node {
         let openings = KeccakOpenings::build(&mut tables, &bus, rows(20));
         let products = EqProducts::build(&mut tables, &bus, rows(21));
         let ring = Ring::build(&mut tables, &bus, rows(22));
+        let copy = Copy::build(&mut tables, &bus, rows(23));
+        let ring_weight = RingWeight::build(&mut tables, &bus, rows(24));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -556,7 +584,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 23,
+            params: 25,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -584,6 +612,8 @@ impl Node {
             openings,
             products,
             ring,
+            copy,
+            ring_weight,
         }
     }
 
@@ -624,6 +654,8 @@ impl Node {
             self.openings.table,
             self.products.table,
             self.ring.table,
+            self.copy.table,
+            self.ring_weight.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -907,20 +939,22 @@ impl Node {
         row.set(&c.sid_layers, sponge.sid());
         row.set(&c.cid_layers, sponge.cid());
         row.set(&c.keccak_point, gpow(keccak_end.point_exponent).0);
-        // The last claim's point but its last coordinate, which the openings read, goes to the sink.
+        // The last claim's point but its last coordinate, which the openings read, is the middle run of the point
+        // the ring switch weighs its claim at.
         let short = keccak_end.point.len() - 1;
         assert!(short > 0, "a pack's coordinate before the segment's");
-        row.set(&c.entries[11], gpow(trace.len(self.sink.at.table) as u64).0);
-        self.sink.walk(
+        row.set(&c.entries[11], gpow(trace.len(self.copy.table) as u64).0);
+        self.copy.walk(
             trace,
-            keccak_end.point_exponent,
+            id,
             &keccak_end.point[..short],
-            gpow(KECCAK_SINK_RET + z as u64).0,
+            keccak_end.point_exponent,
+            PACK_BITS,
         );
 
         // The two openings, a row.
         row.set(&c.entries[14], gpow(trace.len(self.openings.table) as u64).0);
-        let (first_value, slices, slices_id) = self.openings.walk(
+        let opened = self.openings.walk(
             &self.plain,
             tr,
             grind,
@@ -936,7 +970,7 @@ impl Node {
             out_id,
             &outputs,
         );
-        assert_eq!(first_value, first.first_value, "the first claim's value");
+        assert_eq!(opened.first_value, first.first_value, "the first claim's value");
         row.set(&c.sid_openings, sponge.sid());
         row.set(&c.cid_openings, sponge.cid());
 
@@ -951,11 +985,24 @@ impl Node {
             row.set_ext(column, challenge);
         }
         row.set_ext(&c.gamma, gamma);
-        row.set(&c.entries[12], gpow(trace.len(self.ring.table) as u64).0);
+        // Its weight at the point WHIR ends on: the products over the coordinates of the inputs' point, a power
+        // each, which the ring switch's rows then weigh by the map's coefficients.
         let (f, g) = map.split_at(ring::MAP);
-        let ring_target = self.ring.walk(trace, id, &slices, slices_id, f, g);
+        let inputs = [&opened.low[..], &keccak_end.point[..short], &opened.slot[..]].concat();
+        row.set(&c.entries[16], gpow(trace.len(self.ring_weight.table) as u64).0);
+        let products = self.ring_weight.walk(trace, &mut relay, id, &inputs);
+        row.set(&c.entries[12], gpow(trace.len(self.ring.table) as u64).0);
+        let (ring_target, ring_weight) = self
+            .ring
+            .walk(trace, id, &opened.slices, opened.slices_id, f, g, &products);
         assert_eq!(ring_target, read.ring_target, "the ring switch's target");
+        assert_eq!(
+            ring_weight,
+            verifier::ring_weight(&inputs, &rotated[..inputs.len()], &verifier::ring_coefficients(f, g)),
+            "the ring switch's weight"
+        );
         row.set_ext(&c.ring_target, ring_target);
+        row.set_ext(&c.ring_weight, ring_weight);
         row.set(&c.sid_head, sponge.sid());
         row.set(&c.cid_head, sponge.cid());
 
@@ -1223,7 +1270,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 16] = t.committed_array("entry");
+        let entries: [Expr; 17] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -1260,7 +1307,8 @@ impl Child {
         let ring_map: Vec<Ext> = (0..2 * ring::MAP)
             .map(|j| Ext::committed(&mut t, &format!("ring map {j}")))
             .collect();
-        let [gamma, ring_target] = ["gamma", "ring target"].map(|name| Ext::committed(&mut t, name));
+        let [gamma, ring_target, ring_weight] =
+            ["gamma", "ring target", "ring weight"].map(|name| Ext::committed(&mut t, name));
         let keccak_end = Ext::committed(&mut t, "keccak end");
         // The coordinates of the Keccak table's point that say which instance of a pack: the first claim's instance
         // weights are their kernel.
@@ -1604,20 +1652,14 @@ impl Child {
             ]
             .concat(),
         );
-        // The last claim's point: its last coordinate, its segment's, is the openings' to read, and a sink takes the
-        // others off until the stacked claims read them.
+        // The last claim's point: its last coordinate, its segment's, is the openings' to read; the others are the
+        // middle run of the point the ring switch weighs its claim at, past the pack's coordinates.
+        let pack = gpow(PACK_BITS as u64);
         t.push(
             "child: keccak last point",
-            vec![
-                c(bus.zs_wire),
-                entries[11].clone(),
-                keccak_point.clone(),
-                short.clone(),
-                point_loop.clone(),
-                Expr::one(),
-            ],
+            Copy::call(bus, &entries[11], keccak_point.clone(), c(pack), short.clone(), &id),
         );
-        t.pull("child: keccak last point return", vec![c(bus.zs_ret), point_loop]);
+        t.pull("child: keccak last point return", vec![c(bus.cp_ret), id.clone()]);
         // The two openings: the outputs' from the scalar the first claim added, the inputs' from the last claim.
         t.push(
             "child: keccak openings",
@@ -1631,6 +1673,7 @@ impl Child {
                 &keccak_end,
                 &keccak_point * &short,
                 sid_out.clone(),
+                &short * pack,
             ),
         );
         t.pull(
@@ -1663,7 +1706,17 @@ impl Child {
         for tuple in Ring::side(bus, &entries[12], &ring_map) {
             t.push("child: ring map", tuple);
         }
-        t.pull("child: ring target", Ring::returned(bus, &id, &ring_target));
+        t.pull(
+            "child: ring target and weight",
+            Ring::returned(bus, &id, &ring_target, &ring_weight),
+        );
+        // The claim's weight at the point WHIR ends on, but for the Keccak states' place in the stack: over the
+        // coordinates of the point the inputs' opening left, the pack's, the last claim's own and the slots'.
+        let slots = gpow(PACK_BITS as u64 + 6);
+        t.push(
+            "child: ring weight",
+            RingWeight::call(bus, &entries[16], &id, base.clone(), &short * slots),
+        );
         // WHIR, from the commitment's root: as many levels as the row says.
         t.push(
             "child: whir",
@@ -1767,6 +1820,7 @@ impl Child {
             ring_map,
             gamma,
             ring_target,
+            ring_weight,
             sid_openings,
             cid_openings,
             keccak_committed,
