@@ -9,7 +9,9 @@
 //! A claim also carries a weight for each of a state's 1600 bit positions.
 //! The row does not hold them: it holds the two numbers a layer needs of them, their sum over the positions iota
 //! flips and their multilinear extension at the bit position's point.
-//! **Both are free values for now**, until the rows that derive them from the layer before exist.
+//! The weights' rows (`weights`) derive both, a row a layer: the layer hands them its last challenge, the segment's
+//! coordinate of its claim's point and where its bit position's point is on the point channel, and takes the two
+//! numbers back in the same tuple.
 //!
 //! They need not be derived from 1600 weights (`BitWeights`).
 //! A layer's weights are the transpose of Keccak's linear layer on a vector of rank one, a weight a lane times the
@@ -29,7 +31,7 @@ use super::ext::{Ext, assert_eq, define};
 use super::gkr::Rounds;
 use super::rounds::Plain;
 use super::transcript::{Grind, Sponge, Tr};
-use super::{Bus, Sink, Trace, g_inv, next_ids, row_ids};
+use super::{Bus, Trace, g_inv, next_ids, row_ids};
 
 /// Instance weights one tuple beside a layer's state carries.
 const MU_SIDE: usize = 6;
@@ -41,8 +43,6 @@ const LOCAL_IDS: u64 = 1 << 49;
 const LOCAL_RANGE: u64 = 16;
 /// The exponent that sets a layer row's returns from the rounds' tables apart from other callers'.
 const RET: u64 = 1 << 45;
-/// The exponent that sets a layer row's return from the point sink apart from other callers'.
-const SINK_RET: u64 = 1 << 44;
 
 const _: () = assert!(LOCAL_BITS as u64 <= LOCAL_RANGE && PACK.div_ceil(MU_SIDE) == 3);
 
@@ -69,8 +69,9 @@ pub struct KeccakLayers {
     /// `s^2` to `s^(PRODUCT_BITS - 1)`.
     powers: Vec<Ext>,
     at_s: Ext,
-    entries: [Expr; 3],
+    entries: [Expr; 2],
     after_pack: Ext,
+    sigma: Ext,
     pack_counters: [Expr; 4],
     after_local: Ext,
     local_counters: [Expr; 2],
@@ -91,6 +92,21 @@ pub struct KeccakEnd {
     pub point: Vec<E>,
     /// The exponent of the identifier of the point's first coordinate.
     pub point_exponent: u64,
+    /// What each layer hands the weights' rows.
+    pub layers: Vec<LayerPoint>,
+}
+
+/// What a layer hands the weights' rows.
+#[derive(Clone, Debug)]
+pub struct LayerPoint {
+    /// The identifier of the first coordinate of the bit position's point.
+    pub point_id: u64,
+    /// The bit position's point: six coordinates for the bit, five for the lane.
+    pub local: Vec<E>,
+    /// The layer's last challenge.
+    pub beta: E,
+    /// The segment's coordinate of the layer's claim's point.
+    pub sigma: E,
 }
 
 /// Bits of a lane: the coordinates of a bit position's point that say which bit.
@@ -285,7 +301,8 @@ impl KeccakLayers {
             .collect();
         let [iota, s, after_pack, after_local, at_local, beta] =
             ["iota", "s", "after pack", "after local", "at local", "beta"].map(|name| Ext::committed(&mut t, name));
-        let entries: [Expr; 3] = t.committed_array("entry");
+        let entries: [Expr; 2] = t.committed_array("entry");
+        let sigma = Ext::committed(&mut t, "sigma");
         let pack_counters: [Expr; 4] = t.committed_array("pack counter");
         let local_counters: [Expr; 2] = t.committed_array("local counter");
         let shifts: [Ext; SHIFTS] = std::array::from_fn(|k| Ext::committed(&mut t, &format!("t{k}")));
@@ -393,10 +410,10 @@ impl KeccakLayers {
         );
         t.pull(
             "keccak layer: pack sumcheck return",
-            Rounds::returned(bus, &caller, &after_pack, &pack_counters),
+            Rounds::returned(bus, &caller, &after_pack, &pack_counters, &sigma),
         );
-        // 4] The sumcheck over the bit position, of degree three. Its point goes to the point channel; a sink takes
-        // it off until the rows that read it exist.
+        // 4] The sumcheck over the bit position, of degree three. Its point goes to the point channel, where the
+        // weights' row of the layer reads it.
         t.push(
             "keccak layer: local sumcheck",
             Plain::call(
@@ -415,19 +432,19 @@ impl KeccakLayers {
             "keccak layer: local sumcheck return",
             Plain::returned(bus, &caller, &after_local, &local_counters[0], &local_counters[1]),
         );
-        let sink = &id * gpow(SINK_RET);
+        // The weights' row of the layer: what it needs of the layer, and the two numbers it derives, in one tuple
+        // named by the caller and the layers left.
         t.push(
-            "keccak layer: local point",
-            vec![
-                c(bus.zs_wire),
-                entries[2].clone(),
-                local_point,
-                c(gpow(LOCAL_BITS as u64)),
-                sink.clone(),
-                Expr::one(),
-            ],
+            "keccak layer: weights",
+            [
+                vec![c(bus.kw_pair), ret.clone(), cnt.clone(), local_point],
+                beta.coords().to_vec(),
+                sigma.coords().to_vec(),
+                iota.coords().to_vec(),
+                at_local.coords().to_vec(),
+            ]
+            .concat(),
         );
-        t.pull("keccak layer: local point return", vec![c(bus.zs_ret), sink]);
         for (k, shift) in shifts.iter().enumerate() {
             t.pull(
                 format!("keccak layer: t{k}"),
@@ -510,6 +527,7 @@ impl KeccakLayers {
             at_s,
             entries,
             after_pack,
+            sigma,
             pack_counters,
             after_local,
             local_counters,
@@ -534,7 +552,6 @@ impl KeccakLayers {
         &self,
         rounds: &Rounds,
         plain: &Plain,
-        sink: &Sink,
         tr: &Tr,
         grind: &Grind,
         trace: &mut Trace,
@@ -551,6 +568,7 @@ impl KeccakLayers {
         let len = point.len() as u64;
         let mut wr = rd + len;
         let grind_bits = verifier::grinding_bits(PRODUCT_BITS as u128 - 1);
+        let mut layers = Vec::with_capacity(derived.len());
         for (layer, native) in derived.iter().enumerate() {
             let left = derived.len() - layer;
             let z = trace.len(self.table) as u64;
@@ -591,6 +609,7 @@ impl KeccakLayers {
                 "layer {layer}: the product's projection"
             );
             let sigma = *point.last().expect("a point of a pack and a segment");
+            row.set_ext(&self.sigma, sigma);
             assert_eq!(
                 weights.iota(sigma, layer),
                 native.iota,
@@ -644,8 +663,6 @@ impl KeccakLayers {
             row.set_ext(&self.after_local, claim);
             row.set(&self.local_counters[0], sponge.sid());
             row.set(&self.local_counters[1], sponge.cid());
-            row.set(&self.entries[2], gpow(trace.len(sink.at.table) as u64).0);
-            sink.walk(trace, local_point, &local, gpow(SINK_RET + z).0);
 
             // The three values, the check, and the next claim.
             let mut read = |trace: &mut Trace, sponge: &mut Sponge| {
@@ -667,6 +684,12 @@ impl KeccakLayers {
             );
             let beta = tr.challenge(grind, trace, sponge);
             weights = BitWeights::next(&local, beta);
+            layers.push(LayerPoint {
+                point_id: gpow(local_point).0,
+                local,
+                beta,
+                sigma,
+            });
             let horner = shifts[1] + beta * shifts[2];
             value = shifts[0] + beta * horner;
             for (column, &shift) in self.shifts.iter().zip(&shifts) {
@@ -683,6 +706,7 @@ impl KeccakLayers {
             value,
             point,
             point_exponent: rd,
+            layers,
         }
     }
 }

@@ -152,7 +152,7 @@ impl Rounds {
         t.flush(
             Direction::Push,
             "eq round: return".into(),
-            Self::returned(bus, &ret, &claim_next, &after),
+            Self::returned(bus, &ret, &claim_next, &after, &eq),
             Some(&last),
         );
         let table = tables.len();
@@ -206,12 +206,14 @@ impl Rounds {
     }
 
     /// The tuple the table returns to the caller `ret`: the claim past the rounds, then the counters and the two
-    /// identifiers on the point channel past them, `after`.
-    pub fn returned(bus: &Bus, ret: &Expr, claim: &Ext, after: &[Expr; 4]) -> Vec<Expr> {
+    /// identifiers on the point channel past them, `after`, then the last `eq` factor the rounds read, `eq`: the
+    /// last coordinate of the point the sumcheck ran against.
+    pub fn returned(bus: &Bus, ret: &Expr, claim: &Ext, after: &[Expr; 4], eq: &Ext) -> Vec<Expr> {
         [
             vec![Expr::constant(bus.gr_ret), ret.clone()],
             claim.coords().to_vec(),
             after.to_vec(),
+            eq.coords().to_vec(),
         ]
         .concat()
     }
@@ -306,6 +308,7 @@ pub struct Layers {
     entry: Expr,
     wr_rounds: Expr,
     claim_ret: Ext,
+    eq_last: Ext,
     sid_children: Expr,
     cid_y: Expr,
     rd_next: Expr,
@@ -367,6 +370,7 @@ impl Layers {
         let wr_rounds = t.committed("wr rounds");
         t.constrain(&(&(&wr * &pick(&act, &two, 1, 2)) + &wr_rounds));
         let claim_ret = Ext::committed(&mut t, "claim returned");
+        let eq_last = Ext::committed(&mut t, "last eq");
         let [sid_children, cid_y, rd_next, wr_next] =
             ["sid children", "cid y", "rd'", "wr'"].map(|name| t.committed(name));
         let skip = idle(&has);
@@ -377,6 +381,9 @@ impl Layers {
         t.constrain(&(&skip * &(&cid_y + &cid_rounds)));
         t.constrain(&(&skip * &(&rd_next + &rd)));
         t.constrain(&(&skip * &(&wr_next + &wr_rounds)));
+        for limb in eq_last.coords() {
+            t.constrain(&(&skip * &limb));
+        }
 
         // The children: two or four a tree. Their product is the tree's value a layer up.
         let children: [[Ext; 4]; TREES] =
@@ -496,6 +503,7 @@ impl Layers {
                 &id,
                 &claim_ret,
                 &[sid_children.clone(), cid_y.clone(), rd_next.clone(), wr_next.clone()],
+                &eq_last,
             ),
             Some(&has),
         );
@@ -595,6 +603,7 @@ impl Layers {
             entry,
             wr_rounds,
             claim_ret,
+            eq_last,
             sid_children,
             cid_y,
             rd_next,
@@ -681,6 +690,7 @@ impl Layers {
                 tr, grind, trace, sponge, next, &mut claim, &point, false, rd, wr_rounds, id,
             );
             row.set_ext(&self.claim_ret, claim);
+            row.set_ext(&self.eq_last, point.last().copied().unwrap_or(E::ZERO));
             row.set(&self.sid_children, sponge.sid());
             row.set(&self.cid_y, sponge.cid());
             row.set(&self.rd_next, gpow(rd + len).0);

@@ -18,6 +18,7 @@ mod keccak;
 mod rounds;
 mod skip;
 mod transcript;
+mod weights;
 mod whir;
 
 use keccak256::STATE_LANES;
@@ -34,6 +35,7 @@ use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
 use self::rounds::Plain;
 use self::skip::{Script, Skip};
 use self::transcript::{Grind, Sponge, Tr};
+use self::weights::KeccakWeights;
 use self::whir::Whir;
 use crate::programs::common::{Requests, SharedChannels, bytes_of, lanes, one_block_expr, one_block_lanes, row_ids};
 use crate::witness::{CircuitWitness, KeccakCall};
@@ -99,6 +101,11 @@ pub struct Bus {
     kl_wire: K,
     kl_ret: K,
     kl_mu: [K; 3],
+    /// The Keccak claims' bit weights: the rows' state and the lane weights beside it, and the tuple a layer and its
+    /// weights' row share.
+    kw_wire: K,
+    kw_lanes: [K; 4],
+    kw_pair: K,
     /// The loop that puts a point no table derives yet on the point channel.
     ps_wire: K,
     ps_ret: K,
@@ -250,7 +257,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 13],
+    entries: [Expr; 14],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -269,6 +276,7 @@ struct Child {
     cid_keccak: Expr,
     keccak_value: Ext,
     keccak_mu: Vec<Ext>,
+    keccak_lanes: Vec<Ext>,
     keccak_len: Expr,
     keccak_end: Ext,
     sid_layers: Expr,
@@ -305,7 +313,8 @@ fn statement_seed() -> [u64; 4] {
 pub struct Node {
     /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round, sink and skip
     /// tables, then of WHIR's levels, bits, queries of 32 words, paths, leaves, folds, subspace values and queries
-    /// of 64 words, then of the plain sumcheck rounds, the Keccak reduction's layers and the point source.
+    /// of 64 words, then of the plain sumcheck rounds, the Keccak reduction's layers, the point source and the
+    /// Keccak claims' bit weights.
     pub kind: CircuitKind,
     /// The rate a child's proof must announce.
     pub log_inv_rate: usize,
@@ -322,6 +331,7 @@ pub struct Node {
     plain: Plain,
     keccak: KeccakLayers,
     source: Source,
+    weights: KeccakWeights,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -378,6 +388,9 @@ impl Node {
             kl_wire: fresh(),
             kl_ret: fresh(),
             kl_mu: [fresh(), fresh(), fresh()],
+            kw_wire: fresh(),
+            kw_lanes: [fresh(), fresh(), fresh(), fresh()],
+            kw_pair: fresh(),
             ps_wire: fresh(),
             ps_ret: fresh(),
             lv_wire: fresh(),
@@ -425,6 +438,7 @@ impl Node {
         let plain = Plain::build(&mut tables, &bus, rows(16));
         let keccak_layers = KeccakLayers::build(&mut tables, &bus, rows(17));
         let source = Source::build(&mut tables, &bus, rows(18));
+        let weights = KeccakWeights::build(&mut tables, &bus, rows(19));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -432,7 +446,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 19,
+            params: 20,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -456,6 +470,7 @@ impl Node {
             plain,
             keccak: keccak_layers,
             source,
+            weights,
         }
     }
 
@@ -492,6 +507,7 @@ impl Node {
             self.plain.table,
             self.keccak.table,
             self.source.at.table,
+            self.weights.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -662,6 +678,11 @@ impl Node {
         // weights and its point are the native verifier's, and a loop puts the point on the point channel.
         let first = &read.keccak;
         assert_eq!(first.layers.len(), script.keccak_layers, "a layer a round of a segment");
+        // The head ends with the challenges that weigh the output's lanes, then one scalar.
+        let lane_challenges = &head[head.len() - 1 - verifier::keccak::LANE_BITS..head.len() - 1];
+        for (column, &challenge) in c.keccak_lanes.iter().zip(lane_challenges) {
+            row.set_ext(column, challenge);
+        }
         row.set_ext(&c.keccak_value, first.first_value);
         for (column, &weight) in c.keccak_mu.iter().zip(&first.first_mu) {
             row.set_ext(column, weight);
@@ -678,7 +699,6 @@ impl Node {
         let keccak_end = self.keccak.walk(
             &self.rounds,
             &self.plain,
-            &self.sink,
             tr,
             grind,
             trace,
@@ -687,12 +707,18 @@ impl Node {
             first.first_value,
             first.first_point.clone(),
             first.first_mu.clone(),
-            // The head ends with the challenges that weigh the output's lanes, then one scalar.
-            BitWeights::first(&head[head.len() - 1 - verifier::keccak::LANE_BITS..head.len() - 1]),
+            BitWeights::first(lane_challenges),
             base + KECCAK_POINT,
             &first.layers,
             id,
         );
+        // The claims' bit weights, a row a layer: the two numbers each layer takes of them are the native verifier's.
+        row.set(&c.entries[13], gpow(trace.len(self.weights.table) as u64).0);
+        let derived = self.weights.walk(trace, id, lane_challenges, &keccak_end.layers);
+        for (layer, (&(iota, at), native)) in derived.iter().zip(&first.layers).enumerate() {
+            assert_eq!(iota, native.iota, "layer {layer}: the weights at iota's bits");
+            assert_eq!(at, native.at_local, "layer {layer}: the weights at the bit position");
+        }
         row.set_ext(&c.keccak_end, keccak_end.value);
         row.set(&c.sid_layers, sponge.sid());
         row.set(&c.cid_layers, sponge.cid());
@@ -974,7 +1000,11 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 13] = t.committed_array("entry");
+        let entries: [Expr; 14] = t.committed_array("entry");
+        // The challenges that weigh the Keccak reduction's output lanes: free until its first claim has its rows.
+        let keccak_lanes: Vec<Ext> = (0..verifier::keccak::LANE_BITS)
+            .map(|i| Ext::committed(&mut t, &format!("keccak lane {i}")))
+            .collect();
         let [
             sid_keccak,
             cid_keccak,
@@ -1259,6 +1289,10 @@ impl Child {
         for tuple in mu_tuples(bus, &entries[9], &keccak_mu) {
             t.push("child: keccak instance weights", tuple);
         }
+        t.push(
+            "child: keccak bit weights",
+            KeccakWeights::call(bus, &entries[13], &id, &keccak_lanes),
+        );
         t.pull(
             "child: keccak layers return",
             [
@@ -1374,6 +1408,7 @@ impl Child {
             cid_keccak,
             keccak_value,
             keccak_mu,
+            keccak_lanes,
             keccak_len,
             keccak_end,
             sid_layers,
