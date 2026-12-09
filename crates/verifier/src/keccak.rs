@@ -119,13 +119,41 @@ fn instance_weights(s: E) -> Vec<E> {
         .collect()
 }
 
+/// What a walk of the reduction derives on the way: what a prover needs to prove the walk in turn.
+#[derive(Clone, Debug, Default)]
+pub struct KeccakTrace {
+    /// The first claim's value.
+    pub first_value: E,
+    /// The first claim's point: a pack index, then a segment index.
+    pub first_point: Vec<E>,
+    /// The first claim's weight of each instance of a pack.
+    pub first_mu: Vec<E>,
+    /// What each layer derives.
+    pub layers: Vec<LayerTrace>,
+}
+
+/// What a walk of one layer derives.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LayerTrace {
+    /// The claim's bit weights at the positions iota flips, under the segments' weights.
+    pub iota: E,
+    /// The claim after the sumcheck over the pack and the segment.
+    pub after_pack: E,
+    /// The claim after the sumcheck over the bit position.
+    pub after_local: E,
+    /// The claim's bit weights' multilinear extension at the bit position's point.
+    pub at_local: E,
+}
+
 /// A claim on the states `step` layers below the committed outputs becomes one on the states a layer further down.
 fn verify_layer(
     transcript: &mut Transcript,
     shape: KeccakShape,
     step: usize,
     claim: &Claim,
+    trace: Option<&mut Vec<LayerTrace>>,
 ) -> Result<Claim, VerifierError> {
+    let mut derived = LayerTrace::default();
     // 1] The product polynomial: the claim's weighted sum of the packs' unprojected chi.
     let product = transcript.next_scalars(PRODUCT_BITS)?;
     if transcript.checked() {
@@ -149,6 +177,7 @@ fn verify_layer(
                     .map(|z| claim.weights[z])
                     .sum::<E>();
         }
+        derived.iota = iota;
         require(
             projected + iota * claim.mu.iter().sum::<E>() == claim.value,
             VerifierError::KeccakProduct,
@@ -166,9 +195,11 @@ fn verify_layer(
     // 3] The pack and the segment.
     let equalities: Vec<_> = claim.point.iter().copied().map(Some).collect();
     let (point, value) = sumcheck(transcript, value, 3, &equalities)?;
+    derived.after_pack = value;
 
     // 4] The bit position: `sum_j w[j] (kappa T[j] + (kappa + T[j + 1]) T[j + 2])`, the weights one more multilinear factor.
     let (local, value) = sumcheck(transcript, value, 4, &[None; LOCAL_BITS])?;
+    derived.after_local = value;
     let t = transcript.next_scalars(3)?;
     // Position `j = 64 lane + z` splits the point in two, so `eq(local, j) = eq_z[z] * eq_lane[lane]`.
     let (eq_z, eq_lane) = (eq_kernel(&local[..6]), eq_kernel(&local[6..]));
@@ -179,6 +210,7 @@ fn verify_layer(
             .zip(&eq_lane)
             .map(|(lane, &e)| e * dot(&eq_z, lane))
             .sum::<E>();
+        derived.at_local = at_local;
         require(
             at_local * (kappa * t[0] + (kappa + t[1]) * t[2]) == value,
             VerifierError::KeccakLayer,
@@ -195,6 +227,9 @@ fn verify_layer(
         eq_lane[lane] + beta * (shifted(4) + beta * shifted(3))
     });
     let weights: Vec<E> = (0..BITS).map(|j| lane_weights[j / 64] * eq_z[j % 64]).collect();
+    if let Some(trace) = trace {
+        trace.push(derived);
+    }
     Ok(Claim {
         value: t[0] + beta * (t[1] + beta * t[2]),
         mu,
@@ -246,6 +281,17 @@ pub(crate) fn verify_keccak(
     instance: &[E],
     output: &[E],
 ) -> Result<KeccakOpenings, VerifierError> {
+    verify_keccak_traced(transcript, shape, instance, output, None)
+}
+
+/// `verify_keccak`, leaving in `trace` what the walk derives on the way.
+pub(crate) fn verify_keccak_traced(
+    transcript: &mut Transcript,
+    shape: KeccakShape,
+    instance: &[E],
+    output: &[E],
+    mut trace: Option<&mut KeccakTrace>,
+) -> Result<KeccakOpenings, VerifierError> {
     // `replay_unchecked` reaches this with a child's announced shape, where the contract is an error and
     // never a panic. The pack bound is what keeps `pack_bits` below from underflowing.
     require(
@@ -272,9 +318,15 @@ pub(crate) fn verify_keccak(
         point,
         weights,
     };
-    let mut claim = verify_layer(transcript, shape, 0, &first)?;
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.first_value = first.value;
+        trace.first_point.clone_from(&first.point);
+        trace.first_mu.clone_from(&first.mu);
+    }
+    let mut layers = trace.map(|trace| &mut trace.layers);
+    let mut claim = verify_layer(transcript, shape, 0, &first, layers.as_deref_mut())?;
     for step in 1..shape.depth {
-        claim = verify_layer(transcript, shape, step, &claim)?;
+        claim = verify_layer(transcript, shape, step, &claim, layers.as_deref_mut())?;
     }
 
     // The committed outputs, whose instance weights are an eq already: slice 0 holds the slot's weight, the others x^z times it.

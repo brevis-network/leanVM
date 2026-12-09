@@ -21,6 +21,8 @@ use super::{Bus, Trace, g_inv, next_ids, row_ids};
 const TREES: usize = 3;
 /// Coefficients a round's message sends: a polynomial of degree four, less the constant the claim gives.
 const TAIL: usize = 4;
+/// Coefficients a round of degree two sends.
+const SHORT_TAIL: usize = 2;
 
 const _: () = assert!(verifier::N_BUS_TREES == TREES);
 
@@ -48,6 +50,9 @@ pub struct Rounds {
     cnt: Expr,
     ret: Expr,
     act: Expr,
+    sid_next: Expr,
+    short: Expr,
+    long: Expr,
     cont: Expr,
     last: Expr,
 }
@@ -55,14 +60,23 @@ pub struct Rounds {
 impl Rounds {
     /// The table, of `rows` rounds.
     pub fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
-        let mut t = TableBuilder::new("node gkr rounds", rows);
+        let mut t = TableBuilder::new("node eq rounds", rows);
         let claim = Ext::committed(&mut t, "claim");
         let eq = Ext::committed(&mut t, "eq");
         let tail: [Ext; TAIL] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("c{}", i + 1)));
         let r = Ext::committed(&mut t, "r");
-        let [sid, cid, rd, wr, cnt, ret, act] =
-            ["sid", "cid", "rd", "wr", "cnt", "ret", "act"].map(|name| t.committed(name));
-        let [cont, last] = ["cont", "last"].map(|name| t.boolean(name));
+        let [sid, cid, rd, wr, cnt, ret, act, sid_next] =
+            ["sid", "cid", "rd", "wr", "cnt", "ret", "act", "sid'"].map(|name| t.committed(name));
+        let [short, long, cont, last] = ["short", "long", "cont", "last"].map(|name| t.boolean(name));
+        // A message is of degree four, four coefficients read, or of degree two, two read and the others zero.
+        t.constrain(&(&(&short + &long) + &act));
+        for coefficient in &tail[SHORT_TAIL..] {
+            for limb in coefficient.coords() {
+                t.constrain(&(&short * &limb));
+            }
+        }
+        let [few, many] = [SHORT_TAIL, TAIL].map(|read| gpow(read as u64));
+        t.constrain(&(&(&sid * &(&(&act * many) + &(&short * (few + many)))) + &sid_next));
 
         // The message is `[claim + eq * sum(tail), tail...]`, and the next claim its value at the challenge.
         let sum = tail.iter().fold(Ext::zero(), |acc, c| acc.plus(c));
@@ -79,7 +93,7 @@ impl Rounds {
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
         t.pull(
-            "gkr round: state",
+            "eq round: state",
             [
                 vec![c(bus.gr_wire), id],
                 claim.coords().to_vec(),
@@ -89,6 +103,7 @@ impl Rounds {
                     rd.clone(),
                     wr.clone(),
                     cnt.clone(),
+                    short.clone(),
                     ret.clone(),
                     act.clone(),
                 ],
@@ -96,22 +111,20 @@ impl Rounds {
             .concat(),
         );
         t.pull(
-            "gkr round: eq",
+            "eq round: eq",
             [vec![c(bus.point), rd.clone()], eq.coords().to_vec()].concat(),
         );
         for (i, coefficient) in tail.iter().enumerate() {
-            t.pull(
-                format!("gkr round: c{}", i + 1),
-                [
-                    vec![c(bus.scalar), &sid * gpow(i as u64)],
-                    coefficient.coords().to_vec(),
-                ]
-                .concat(),
-            );
+            let tuple = [
+                vec![c(bus.scalar), &sid * gpow(i as u64)],
+                coefficient.coords().to_vec(),
+            ]
+            .concat();
+            let gate = (i >= SHORT_TAIL).then_some(&long);
+            t.flush(Direction::Pull, format!("eq round: c{}", i + 1), tuple, gate);
         }
-        let sid_next = &sid * gpow(TAIL as u64);
         t.pull(
-            "gkr round: challenge",
+            "eq round: challenge",
             [
                 vec![c(bus.challenge), cid.clone(), sid_next.clone()],
                 r.coords().to_vec(),
@@ -120,26 +133,26 @@ impl Rounds {
             .concat(),
         );
         t.push(
-            "gkr round: x",
+            "eq round: x",
             [vec![c(bus.point), wr.clone()], r.coords().to_vec()].concat(),
         );
-        let after = vec![sid_next, &cid * gpow(1), &rd * gpow(1), &wr * gpow(1)];
+        let after = [sid_next.clone(), &cid * gpow(1), &rd * gpow(1), &wr * gpow(1)];
         t.flush(
             Direction::Push,
-            "gkr round: next state".into(),
+            "eq round: next state".into(),
             [
                 vec![c(bus.gr_wire), next_id],
                 claim_next.coords().to_vec(),
-                after.clone(),
-                vec![&cnt * g_inv(), ret.clone(), act.clone()],
+                after.to_vec(),
+                vec![&cnt * g_inv(), short.clone(), ret.clone(), act.clone()],
             ]
             .concat(),
             Some(&cont),
         );
         t.flush(
             Direction::Push,
-            "gkr round: return".into(),
-            [vec![c(bus.gr_ret), ret.clone()], claim_next.coords().to_vec(), after].concat(),
+            "eq round: return".into(),
+            Self::returned(bus, &ret, &claim_next, &after),
             Some(&last),
         );
         let table = tables.len();
@@ -160,9 +173,110 @@ impl Rounds {
             cnt,
             ret,
             act,
+            sid_next,
+            short,
+            long,
             cont,
             last,
         }
+    }
+
+    /// The tuple that calls the table at row `entry` for `rounds` rounds from `claim`, the counters at `sid` and
+    /// `cid`: the rounds read their `eq` factors from the point channel at `rd` on and write their challenges at `wr`
+    /// on. `short` is 1 for messages of degree two.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call(
+        bus: &Bus,
+        entry: &Expr,
+        claim: &Ext,
+        sid: Expr,
+        cid: Expr,
+        rd: Expr,
+        wr: Expr,
+        rounds: Expr,
+        short: Expr,
+        ret: &Expr,
+    ) -> Vec<Expr> {
+        [
+            vec![Expr::constant(bus.gr_wire), entry.clone()],
+            claim.coords().to_vec(),
+            vec![sid, cid, rd, wr, rounds, short, ret.clone(), Expr::one()],
+        ]
+        .concat()
+    }
+
+    /// The tuple the table returns to the caller `ret`: the claim past the rounds, then the counters and the two
+    /// identifiers on the point channel past them, `after`.
+    pub fn returned(bus: &Bus, ret: &Expr, claim: &Ext, after: &[Expr; 4]) -> Vec<Expr> {
+        [
+            vec![Expr::constant(bus.gr_ret), ret.clone()],
+            claim.coords().to_vec(),
+            after.to_vec(),
+        ]
+        .concat()
+    }
+
+    /// Walk a sumcheck from `claim` for the caller `ret`, a round per `eq` factor in `eqs`, over the scalars `next`
+    /// gives: the claim past it, and its challenges. The factors are on the point channel from exponent `rd` on, and
+    /// the challenges go there from exponent `wr` on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn walk(
+        &self,
+        tr: &Tr,
+        grind: &Grind,
+        trace: &mut Trace,
+        sponge: &mut Sponge,
+        next: &mut dyn FnMut() -> E,
+        claim: &mut E,
+        eqs: &[E],
+        short: bool,
+        rd: u64,
+        wr: u64,
+        ret: u64,
+    ) -> Vec<E> {
+        let read = if short { SHORT_TAIL } else { TAIL };
+        let mut challenges = Vec::with_capacity(eqs.len());
+        for (j, &eq) in eqs.iter().enumerate() {
+            let left = eqs.len() - j;
+            let mut row = trace.row(self.table);
+            row.set_ext(&self.claim, *claim);
+            row.set_ext(&self.eq, eq);
+            row.set(&self.sid, sponge.sid());
+            row.set(&self.cid, sponge.cid());
+            row.set(&self.rd, gpow(rd + j as u64).0);
+            row.set(&self.wr, gpow(wr + j as u64).0);
+            row.set(&self.cnt, gpow(left as u64).0);
+            row.set(&self.ret, ret);
+            row.set(&self.act, 1);
+            row.set(&self.short, u64::from(short));
+            row.set(&self.long, u64::from(!short));
+            row.set(&self.cont, u64::from(left > 1));
+            row.set(&self.last, u64::from(left == 1));
+            let mut tail = [E::ZERO; TAIL];
+            for coefficient in &mut tail[..read] {
+                *coefficient = next();
+                tr.absorb(grind, trace, sponge, *coefficient, false);
+            }
+            row.set(&self.sid_next, sponge.sid());
+            let sum = tail.iter().fold(E::ZERO, |acc, &c| acc + c);
+            let constant = *claim + eq * sum;
+            let r = tr.challenge(grind, trace, sponge);
+            let mut acc = tail[TAIL - 1];
+            for (i, column) in self.horner.iter().enumerate() {
+                acc = acc * r + tail[TAIL - 2 - i];
+                row.set_ext(column, acc);
+            }
+            *claim = acc * r + constant;
+            for (column, &value) in self.tail.iter().zip(&tail) {
+                row.set_ext(column, value);
+            }
+            row.set_ext(&self.r, r);
+            row.set_ext(&self.constant, constant);
+            row.set_ext(&self.claim_next, *claim);
+            trace.push(self.table, row);
+            challenges.push(r);
+        }
+        challenges
     }
 }
 
@@ -360,31 +474,29 @@ impl Layers {
         t.flush(
             Direction::Push,
             "gkr layer: rounds".into(),
-            [
-                vec![c(bus.gr_wire), entry.clone()],
-                claim.coords().to_vec(),
-                vec![
-                    sid.clone(),
-                    cid_rounds,
-                    rd.clone(),
-                    wr_rounds.clone(),
-                    len.clone(),
-                    id.clone(),
-                    act.clone(),
-                ],
-            ]
-            .concat(),
+            Rounds::call(
+                bus,
+                &entry,
+                &claim,
+                sid.clone(),
+                cid_rounds,
+                rd.clone(),
+                wr_rounds.clone(),
+                len.clone(),
+                Expr::zero(),
+                &id,
+            ),
             Some(&has),
         );
         t.flush(
             Direction::Pull,
             "gkr layer: rounds return".into(),
-            [
-                vec![c(bus.gr_ret), id],
-                claim_ret.coords().to_vec(),
-                vec![sid_children.clone(), cid_y.clone(), rd_next.clone(), wr_next.clone()],
-            ]
-            .concat(),
+            Rounds::returned(
+                bus,
+                &id,
+                &claim_ret,
+                &[sid_children.clone(), cid_y.clone(), rd_next.clone(), wr_next.clone()],
+            ),
             Some(&has),
         );
         for (i, tree) in children.iter().enumerate() {
@@ -565,44 +677,9 @@ impl Layers {
             row.set(&self.entry, gpow(trace.len(rounds.table) as u64).0);
 
             // The sumcheck: a round per coordinate of the point before.
-            let mut x = Vec::with_capacity(point.len());
-            for (j, &eq) in point.iter().enumerate() {
-                let mut round = trace.row(rounds.table);
-                round.set_ext(&rounds.claim, claim);
-                round.set_ext(&rounds.eq, eq);
-                round.set(&rounds.sid, sponge.sid());
-                round.set(&rounds.cid, sponge.cid());
-                round.set(&rounds.rd, gpow(rd + j as u64).0);
-                round.set(&rounds.wr, gpow(wr_rounds + j as u64).0);
-                round.set(&rounds.cnt, gpow(len - j as u64).0);
-                round.set(&rounds.ret, id);
-                round.set(&rounds.act, 1);
-                let end = j + 1 == point.len();
-                round.set(&rounds.cont, u64::from(!end));
-                round.set(&rounds.last, u64::from(end));
-                let tail: [E; TAIL] = std::array::from_fn(|_| {
-                    let value = next();
-                    tr.absorb(grind, trace, sponge, value, false);
-                    value
-                });
-                let sum = tail.iter().fold(E::ZERO, |acc, &c| acc + c);
-                let constant = claim + eq * sum;
-                let r = tr.challenge(grind, trace, sponge);
-                let mut acc = tail[TAIL - 1];
-                for (i, column) in rounds.horner.iter().enumerate() {
-                    acc = acc * r + tail[TAIL - 2 - i];
-                    round.set_ext(column, acc);
-                }
-                claim = acc * r + constant;
-                for (column, &value) in rounds.tail.iter().zip(&tail) {
-                    round.set_ext(column, value);
-                }
-                round.set_ext(&rounds.r, r);
-                round.set_ext(&rounds.constant, constant);
-                round.set_ext(&rounds.claim_next, claim);
-                trace.push(rounds.table, round);
-                x.push(r);
-            }
+            let x = rounds.walk(
+                tr, grind, trace, sponge, next, &mut claim, &point, false, rd, wr_rounds, id,
+            );
             row.set_ext(&self.claim_ret, claim);
             row.set(&self.sid_children, sponge.sid());
             row.set(&self.cid_y, sponge.cid());

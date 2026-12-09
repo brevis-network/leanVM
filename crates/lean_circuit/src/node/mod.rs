@@ -14,6 +14,7 @@
 
 mod ext;
 mod gkr;
+mod keccak;
 mod rounds;
 mod skip;
 mod transcript;
@@ -29,6 +30,7 @@ use verifier::{E, K};
 
 use self::ext::{Ext, Row, assert_eq};
 use self::gkr::{Layers, Rounds};
+use self::keccak::{KeccakLayers, mu_tuples};
 use self::rounds::Plain;
 use self::skip::{Script, Skip};
 use self::transcript::{Grind, Sponge, Tr};
@@ -44,6 +46,11 @@ const TABLE_POINT: u64 = 1 << 31;
 /// The exponent that sets a child row's return from the sink of the table sumcheck's point apart from its return
 /// from the sink of the GKR's.
 const TABLE_SINK_RET: u64 = 1 << 46;
+/// The exponent, past a child's base, its Keccak reduction's points start from: the first claim's, then each layer's.
+const KECCAK_POINT: u64 = 1 << 30;
+/// The exponent that sets a child row's return from the sink of the Keccak reduction's last point apart from its
+/// other returns from the sink.
+const KECCAK_SINK_RET: u64 = 1 << 43;
 /// Challenges the bus draws after its grind's: the rest of its weights, then `beta`.
 const BUS_SAMPLES: u64 = 1 << verifier::layout::BUS_BITS;
 
@@ -88,6 +95,13 @@ pub struct Bus {
     /// The rounds of a sumcheck with no `eq` factor.
     pr_wire: K,
     pr_ret: K,
+    /// The Keccak reduction's layers: their state, their return, and the instance weights beside the state.
+    kl_wire: K,
+    kl_ret: K,
+    kl_mu: [K; 3],
+    /// The loop that puts a point no table derives yet on the point channel.
+    ps_wire: K,
+    ps_ret: K,
     /// WHIR: the levels, the bit rows and their bits, the queries, the paths and the leaves.
     lv_wire: K,
     lv_ret: K,
@@ -207,6 +221,15 @@ struct Sink {
     value: Ext,
 }
 
+/// The loop that puts a point's coordinates on the point channel: a point no table derives yet.
+/// Nothing binds the coordinates: it stands in for the rows that will.
+#[derive(Clone, Debug)]
+struct Source {
+    at: Loop,
+    wr: Expr,
+    value: Ext,
+}
+
 /// A child's row: its first permutation, what it reads before the GKR, and the calls of the loops.
 #[derive(Clone, Debug)]
 struct Child {
@@ -227,7 +250,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 9],
+    entries: [Expr; 13],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -242,6 +265,16 @@ struct Child {
     sid_table: Expr,
     cid_table: Expr,
     skipped: Expr,
+    sid_keccak: Expr,
+    cid_keccak: Expr,
+    keccak_value: Ext,
+    keccak_mu: Vec<Ext>,
+    keccak_len: Expr,
+    keccak_end: Ext,
+    sid_layers: Expr,
+    cid_layers: Expr,
+    keccak_point: Expr,
+    skipped_tail: Expr,
     sid_head: Expr,
     cid_head: Expr,
     levels: Expr,
@@ -272,7 +305,7 @@ fn statement_seed() -> [u64; 4] {
 pub struct Node {
     /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round, sink and skip
     /// tables, then of WHIR's levels, bits, queries of 32 words, paths, leaves, folds, subspace values and queries
-    /// of 64 words, then of the plain sumcheck rounds.
+    /// of 64 words, then of the plain sumcheck rounds, the Keccak reduction's layers and the point source.
     pub kind: CircuitKind,
     /// The rate a child's proof must announce.
     pub log_inv_rate: usize,
@@ -287,6 +320,8 @@ pub struct Node {
     skip: Skip,
     whir: Whir,
     plain: Plain,
+    keccak: KeccakLayers,
+    source: Source,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -340,6 +375,11 @@ impl Node {
             sk_ret: fresh(),
             pr_wire: fresh(),
             pr_ret: fresh(),
+            kl_wire: fresh(),
+            kl_ret: fresh(),
+            kl_mu: [fresh(), fresh(), fresh()],
+            ps_wire: fresh(),
+            ps_ret: fresh(),
             lv_wire: fresh(),
             lv_ret: fresh(),
             fd_wire: fresh(),
@@ -383,6 +423,8 @@ impl Node {
             [8, 9, 10, 11, 12, 13, 14, 15].map(rows),
         );
         let plain = Plain::build(&mut tables, &bus, rows(16));
+        let keccak_layers = KeccakLayers::build(&mut tables, &bus, rows(17));
+        let source = Source::build(&mut tables, &bus, rows(18));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -390,7 +432,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 17,
+            params: 19,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -412,6 +454,8 @@ impl Node {
             skip,
             whir,
             plain,
+            keccak: keccak_layers,
+            source,
         }
     }
 
@@ -446,6 +490,8 @@ impl Node {
             self.whir.subspace.table,
             self.whir.queries[1].table,
             self.plain.table,
+            self.keccak.table,
+            self.source.at.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -603,11 +649,64 @@ impl Node {
             gpow(TABLE_SINK_RET + z as u64).0,
         );
 
-        // From the tables' evaluations to the batching challenge: no table checks it yet.
+        // From the tables' evaluations to the Keccak reduction's first claim: no table checks it yet.
         row.set(&c.entries[5], gpow(trace.len(self.skip.table) as u64).0);
         row.set(&c.skipped, gpow(script.head.len() as u64).0);
         self.skip
             .walk(tr, grind, trace, &mut sponge, &mut next, &script.head, id, 1);
+        row.set(&c.sid_keccak, sponge.sid());
+        row.set(&c.cid_keccak, sponge.cid());
+
+        // The Keccak reduction's layers, from its first claim, which no table derives yet: its value, its instance
+        // weights and its point are the native verifier's, and a loop puts the point on the point channel.
+        let first = &read.keccak;
+        assert_eq!(first.layers.len(), script.keccak_layers, "a layer a round of a segment");
+        row.set_ext(&c.keccak_value, first.first_value);
+        for (column, &weight) in c.keccak_mu.iter().zip(&first.first_mu) {
+            row.set_ext(column, weight);
+        }
+        row.set(&c.keccak_len, gpow(first.first_point.len() as u64).0);
+        row.set(&c.entries[10], gpow(trace.len(self.source.at.table) as u64).0);
+        self.source.walk(
+            trace,
+            base + KECCAK_POINT,
+            &first.first_point,
+            gpow(KECCAK_SINK_RET + z as u64).0,
+        );
+        row.set(&c.entries[9], gpow(trace.len(self.keccak.table) as u64).0);
+        let keccak_end = self.keccak.walk(
+            &self.rounds,
+            &self.plain,
+            &self.sink,
+            tr,
+            grind,
+            trace,
+            &mut sponge,
+            &mut next,
+            first.first_value,
+            first.first_point.clone(),
+            first.first_mu.clone(),
+            base + KECCAK_POINT,
+            &first.layers,
+            id,
+        );
+        row.set_ext(&c.keccak_end, keccak_end.value);
+        row.set(&c.sid_layers, sponge.sid());
+        row.set(&c.cid_layers, sponge.cid());
+        row.set(&c.keccak_point, gpow(keccak_end.point_exponent).0);
+        row.set(&c.entries[11], gpow(trace.len(self.sink.at.table) as u64).0);
+        self.sink.walk(
+            trace,
+            keccak_end.point_exponent,
+            &keccak_end.point,
+            gpow(KECCAK_SINK_RET + z as u64).0,
+        );
+
+        // From the Keccak reduction's openings to the batching challenge: no table checks it yet.
+        row.set(&c.entries[12], gpow(trace.len(self.skip.table) as u64).0);
+        row.set(&c.skipped_tail, gpow(script.tail.len() as u64).0);
+        self.skip
+            .walk(tr, grind, trace, &mut sponge, &mut next, &script.tail, id, 5);
         row.set(&c.sid_head, sponge.sid());
         row.set(&c.cid_head, sponge.cid());
 
@@ -796,6 +895,61 @@ impl Sink {
     }
 }
 
+impl Source {
+    fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
+        let mut t = TableBuilder::new("node point source", rows);
+        let (cnt, ret, act, cont, last) = Loop::columns(&mut t);
+        let wr = t.committed("wr");
+        let value = Ext::committed(&mut t, "value");
+        let c = |channel: K| Expr::constant(channel);
+        let id = t.structure("id", row_ids(0, 1));
+        let next_id = t.structure("next id", next_ids());
+        let state = |id: Expr, wr: Expr, cnt: Expr| vec![c(bus.ps_wire), id, wr, cnt, ret.clone(), act.clone()];
+        t.pull("source: state", state(id, wr.clone(), cnt.clone()));
+        t.push(
+            "source: coordinate",
+            [vec![c(bus.point), wr.clone()], value.coords().to_vec()].concat(),
+        );
+        t.flush(
+            Direction::Push,
+            "source: next state".into(),
+            state(next_id, &wr * gpow(1), &cnt * g_inv()),
+            Some(&cont),
+        );
+        t.flush(
+            Direction::Push,
+            "source: return".into(),
+            vec![c(bus.ps_ret), ret.clone()],
+            Some(&last),
+        );
+        let table = tables.len();
+        tables.push(t.build());
+        Self {
+            at: Loop {
+                table,
+                cnt,
+                ret,
+                act,
+                cont,
+                last,
+            },
+            wr,
+            value,
+        }
+    }
+
+    /// Put the coordinates of `point` on the point channel, their identifiers from exponent `from` on.
+    fn walk(&self, trace: &mut Trace, from: u64, point: &[E], ret: u64) {
+        for (k, &value) in point.iter().enumerate() {
+            let mut row = trace.row(self.at.table);
+            self.at.fill(&mut row, (point.len() - k) as u64, ret);
+            row.set(&self.wr, gpow(from + k as u64).0);
+            row.set_ext(&self.value, value);
+            trace.push(self.at.table, row);
+        }
+    }
+}
+
 impl Child {
     #[allow(clippy::too_many_lines)]
     fn build(
@@ -817,7 +971,30 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 9] = t.committed_array("entry");
+        let entries: [Expr; 13] = t.committed_array("entry");
+        let [
+            sid_keccak,
+            cid_keccak,
+            keccak_len,
+            sid_layers,
+            cid_layers,
+            keccak_point,
+            skipped_tail,
+        ] = [
+            "sid keccak",
+            "cid keccak",
+            "keccak len",
+            "sid layers",
+            "cid layers",
+            "keccak point",
+            "skipped tail",
+        ]
+        .map(|name| t.committed(name));
+        let keccak_value = Ext::committed(&mut t, "keccak value");
+        let keccak_end = Ext::committed(&mut t, "keccak end");
+        let keccak_mu: Vec<Ext> = (0..verifier::keccak::PACK)
+            .map(|i| Ext::committed(&mut t, &format!("keccak mu {i}")))
+            .collect();
         let [xi_bits, sid_xi, table_rounds, sid_table, cid_table] =
             ["xi bits", "sid xi", "table rounds", "sid table", "cid table"].map(|name| t.committed(name));
         let xi_ground = t.boolean("xi ground");
@@ -1034,7 +1211,89 @@ impl Child {
                 1,
             ),
         );
-        t.pull("child: skip return", Skip::returned(bus, &id, 1, &sid_head, &cid_head));
+        t.pull(
+            "child: skip return",
+            Skip::returned(bus, &id, 1, &sid_keccak, &cid_keccak),
+        );
+        // The Keccak reduction's layers, from its first claim. The claim's value, instance weights and point are free
+        // values until the rows that derive them exist: a loop puts the point on the point channel, the layers read
+        // it there and write each its own past it, and a sink takes the last one off.
+        let first_point = &base * gpow(KECCAK_POINT);
+        let point_loop = &id * gpow(KECCAK_SINK_RET);
+        t.push(
+            "child: keccak first point",
+            vec![
+                c(bus.ps_wire),
+                entries[10].clone(),
+                first_point.clone(),
+                keccak_len.clone(),
+                point_loop.clone(),
+                Expr::one(),
+            ],
+        );
+        t.pull(
+            "child: keccak first point return",
+            vec![c(bus.ps_ret), point_loop.clone()],
+        );
+        t.push(
+            "child: keccak layers",
+            [
+                vec![c(bus.kl_wire), entries[9].clone()],
+                keccak_value.coords().to_vec(),
+                vec![
+                    sid_keccak.clone(),
+                    cid_keccak.clone(),
+                    first_point.clone(),
+                    &first_point * &keccak_len,
+                    c(gpow(verifier::layout::KECCAK_DEPTH as u64)),
+                    keccak_len.clone(),
+                    id.clone(),
+                    Expr::one(),
+                ],
+            ]
+            .concat(),
+        );
+        for tuple in mu_tuples(bus, &entries[9], &keccak_mu) {
+            t.push("child: keccak instance weights", tuple);
+        }
+        t.pull(
+            "child: keccak layers return",
+            [
+                vec![c(bus.kl_ret), id.clone()],
+                keccak_end.coords().to_vec(),
+                vec![sid_layers.clone(), cid_layers.clone(), keccak_point.clone()],
+            ]
+            .concat(),
+        );
+        t.push(
+            "child: keccak last point",
+            vec![
+                c(bus.zs_wire),
+                entries[11].clone(),
+                keccak_point.clone(),
+                keccak_len.clone(),
+                point_loop.clone(),
+                Expr::one(),
+            ],
+        );
+        t.pull("child: keccak last point return", vec![c(bus.zs_ret), point_loop]);
+        // From the Keccak reduction's openings to the batching challenge: unchecked for now.
+        t.push(
+            "child: skip tail",
+            Skip::call(
+                bus,
+                &entries[12],
+                sid_layers.clone(),
+                cid_layers.clone(),
+                skipped_tail.clone(),
+                &id,
+                5,
+            ),
+        );
+        t.pull(
+            "child: skip tail return",
+            Skip::returned(bus, &id, 5, &sid_head, &cid_head),
+        );
         // WHIR, from the commitment's root: as many levels as the row says.
         t.push(
             "child: whir",
@@ -1108,6 +1367,16 @@ impl Child {
             sid_table,
             cid_table,
             skipped,
+            sid_keccak,
+            cid_keccak,
+            keccak_value,
+            keccak_mu,
+            keccak_len,
+            keccak_end,
+            sid_layers,
+            cid_layers,
+            keccak_point,
+            skipped_tail,
             sid_head,
             cid_head,
             levels,

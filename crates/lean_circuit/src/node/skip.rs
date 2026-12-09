@@ -7,7 +7,7 @@
 //! Nothing here is sound: the number of events and each grind's bits are free values.
 
 use verifier::circuit::{Circuit, CircuitLayout, Count, Direction, Expr, TableBuilder, TableKind, gpow};
-use verifier::keccak::{LANE_BITS, LOCAL_BITS, PACK, PRODUCT_BITS};
+use verifier::keccak::{LANE_BITS, PACK};
 use verifier::{E, K};
 
 use super::ext::Ext;
@@ -55,8 +55,12 @@ pub struct Script {
     pub xi_bits: u32,
     /// The rounds of the table sumcheck.
     pub table_rounds: usize,
-    /// From the tables' evaluations to the batching challenge.
+    /// From the tables' evaluations to the Keccak reduction's first claim.
     pub head: Vec<Event>,
+    /// The Keccak reduction's layers.
+    pub keccak_layers: usize,
+    /// From the Keccak reduction's openings to the batching challenge.
+    pub tail: Vec<Event>,
     /// WHIR, level by level.
     pub levels: Vec<LevelScript>,
 }
@@ -113,14 +117,11 @@ impl Script {
         );
         challenges(s, 0, LANE_BITS);
         scalars(s, usize::from(segments > 1));
-        for _ in 0..shape.depth {
-            scalars(s, PRODUCT_BITS);
-            challenges(s, verifier::grinding_bits(PRODUCT_BITS as u128 - 1), 1);
-            sumcheck(s, shape.log_steps - pack_bits + segment_bits, 2);
-            sumcheck(s, LOCAL_BITS, 3);
-            scalars(s, 3);
-            challenges(s, verifier::grinding_bits(2), 1);
-        }
+        // The layers have their rows: the product, `s`, the two sumchecks, the three values and `beta`, a layer a
+        // round of a segment. The openings follow them.
+        assert_eq!(verifier::grinding_bits(2), 0, "a layer's last challenge takes no grind");
+        let mut tail = Vec::new();
+        let s = &mut tail;
         if segments > 1 {
             sumcheck(s, shape.slot_bits(), 2);
             scalars(s, 1);
@@ -166,6 +167,8 @@ impl Script {
             xi_bits,
             table_rounds,
             head,
+            keccak_layers: shape.depth,
+            tail,
             levels,
         }
     }

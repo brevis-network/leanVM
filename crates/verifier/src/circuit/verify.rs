@@ -8,7 +8,7 @@ use std::iter::Sum;
 
 use crate::field::{E, powers};
 use crate::hash::{Digest, STATE_LANES};
-use crate::keccak::verify_keccak;
+use crate::keccak::{KeccakTrace, verify_keccak_traced};
 use crate::layout::BUS_BITS;
 use crate::multilinear::{Placement, dot, eq_eval, eq_kernel, stack_offsets};
 use crate::ring_switch::ring_switch;
@@ -168,6 +168,8 @@ pub struct CircuitRead {
     /// The claim the table sumcheck starts from, and the one it ends in, which the terminal meets.
     pub table_target: E,
     pub table_terminal: E,
+    /// What the walk of the Keccak reduction derived.
+    pub keccak: KeccakTrace,
     /// The batched claim WHIR starts from.
     pub whir_target: E,
 }
@@ -307,7 +309,14 @@ pub fn read_circuit_with_iv(
             output[*l] = evaluations[k][c];
         }
     }
-    let openings = verify_keccak(&mut transcript, shape, &point[..table.log_height], &output)?;
+    let mut keccak = KeccakTrace::default();
+    let openings = verify_keccak_traced(
+        &mut transcript,
+        shape,
+        &point[..table.log_height],
+        &output,
+        Some(&mut keccak),
+    )?;
     let keccak_outputs = (openings.outputs).map(|(point, value)| (q.stack_point(&point, layout.stack_log), value));
     let (input_point, slices) = openings.inputs;
     let batch_bits = crate::batch_grinding_bits(stacked_claims(&layout));
@@ -346,6 +355,7 @@ pub fn read_circuit_with_iv(
         openings: read.openings,
         table_target,
         table_terminal,
+        keccak,
         whir_target,
     })
 }
