@@ -15,6 +15,10 @@
 use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
 use verifier::{K, MAX_TABLE_LOG};
 
+use verifier::E;
+
+use super::ext::Ext;
+use super::interp::Constraints;
 use super::{Bus, Trace, g_inv, next_ids, row_ids};
 
 /// Bits of a table's rows, less one, and of a height in unary: heights are at most that.
@@ -53,6 +57,10 @@ pub struct Shape {
     /// The least height and the greatest before, packed.
     least_word: Expr,
     before_word: Expr,
+    /// The table's index among the child's, and its constraints at the table sumcheck's point, batched: what the
+    /// rows that evaluate the child's constraints hand out.
+    index: Expr,
+    constraints: Ext,
 }
 
 /// A number in unary, packed: bit `j` at `x^j`.
@@ -71,8 +79,9 @@ impl Shape {
     /// The table, of `rows` rows: one a table of a child.
     pub fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
         let mut t = TableBuilder::new("node shape", rows);
-        let [ret, cnt, act, least_word, before_word] =
-            ["ret", "cnt", "act", "least word", "greatest before word"].map(|name| t.committed(name));
+        let [ret, cnt, act, least_word, before_word, index] =
+            ["ret", "cnt", "act", "least word", "greatest before word", "index"].map(|name| t.committed(name));
+        let constraints = Ext::committed(&mut t, "constraints");
         let [cont, last, keccak] = ["cont", "last", "keccak"].map(|name| t.boolean(name));
         let bits = |t: &mut TableBuilder, name: &str| -> Vec<Expr> {
             (0..BITS).map(|j| t.boolean(format!("{name} {j}"))).collect()
@@ -117,13 +126,22 @@ impl Shape {
         let c = |channel: K| Expr::constant(channel);
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
-        let state = |id: Expr, cnt: Expr, word: Expr| vec![c(bus.sh_wire), id, ret.clone(), cnt, act.clone(), word];
-        t.pull("shape: state", state(id, cnt.clone(), before_word.clone()));
+        let state = |id: Expr, cnt: Expr, word: Expr, index: Expr| {
+            vec![c(bus.sh_wire), id, ret.clone(), cnt, act.clone(), word, index]
+        };
+        t.pull(
+            "shape: state",
+            state(id, cnt.clone(), before_word.clone(), index.clone()),
+        );
         t.flush(
             Direction::Push,
             "shape: next state".into(),
-            state(next_id, &cnt * g_inv(), packed(&greatest)),
+            state(next_id, &cnt * g_inv(), packed(&greatest), &index * gpow(1)),
             Some(&cont),
+        );
+        t.pull(
+            "shape: table's constraints",
+            Constraints::table_sum(bus, &ret, index.clone(), &constraints),
         );
         t.flush(
             Direction::Push,
@@ -155,6 +173,8 @@ impl Shape {
             greatest,
             least_word,
             before_word,
+            index,
+            constraints,
         }
     }
 
@@ -167,6 +187,7 @@ impl Shape {
             count,
             Expr::one(),
             Expr::zero(),
+            Expr::one(),
         ]
     }
 
@@ -180,12 +201,14 @@ impl Shape {
         vec![Expr::constant(bus.sh_keccak), ret.clone(), height.clone()]
     }
 
-    /// Walk a child's tables for the caller `ret`. Returns the greatest height.
+    /// Walk a child's tables for the caller `ret`: `constraints` holds each table's constraints at the table
+    /// sumcheck's point, batched. Returns the greatest height.
     ///
     /// # Panics
     ///
     /// If a table's height is not the one its rows and its least height give.
-    pub fn walk(&self, trace: &mut Trace, ret: u64, tables: &[TableShape]) -> usize {
+    pub fn walk(&self, trace: &mut Trace, ret: u64, tables: &[TableShape], constraints: &[E]) -> usize {
+        assert_eq!(tables.len(), constraints.len(), "a sum a table");
         let unary = |n: usize| -> Vec<u64> { (0..BITS).map(|j| u64::from(n > j)).collect() };
         let word = |n: usize| -> u64 { (1u64 << n) - 1 };
         let set = |row: &mut super::ext::Row, columns: &[Expr], values: &[u64]| {
@@ -215,6 +238,8 @@ impl Shape {
             set(&mut row, &self.before, &unary(greatest));
             row.set(&self.least_word, word(table.least));
             row.set(&self.before_word, word(greatest));
+            row.set(&self.index, gpow(i as u64).0);
+            row.set_ext(&self.constraints, constraints[i]);
             greatest = greatest.max(height);
             set(&mut row, &self.greatest, &unary(greatest));
             trace.push(self.table, row);

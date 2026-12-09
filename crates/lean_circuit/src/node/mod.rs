@@ -16,6 +16,7 @@ mod eq;
 mod evals;
 mod ext;
 mod gkr;
+mod interp;
 mod keccak;
 mod openings;
 mod ring;
@@ -40,6 +41,7 @@ use self::eq::EqProducts;
 use self::evals::Evals;
 use self::ext::{Ext, Row, assert_eq};
 use self::gkr::{Layers, Rounds};
+use self::interp::Constraints;
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
 use self::openings::KeccakOpenings;
 use self::ring::Ring;
@@ -203,6 +205,10 @@ pub struct Bus {
     sh_wire: K,
     sh_ret: K,
     sh_keccak: K,
+    /// The rows that evaluate a child's constraints: their state, their return, and each table's sum.
+    cn_wire: K,
+    cn_ret: K,
+    cn_sum: K,
     /// A value rows read as often as they ask: a reader takes the tuple under a count and puts it back under the
     /// next, and the row the value is of puts it under no count and takes it back under the last.
     relay: K,
@@ -360,7 +366,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 17],
+    entries: [Expr; 18],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -396,6 +402,11 @@ struct Child {
     /// How many tables the child has, and `g` to its Keccak table's height.
     tables: Expr,
     keccak_height: Expr,
+    /// How many steps the program of the child's constraints has, and how often its rows read `xi` and the constant
+    /// one.
+    program: Expr,
+    xi_reads: Expr,
+    one_reads: Expr,
     sid_openings: Expr,
     cid_openings: Expr,
     keccak_committed: Ext,
@@ -455,6 +466,7 @@ pub struct Node {
     copy: Copy,
     ring_weight: RingWeight,
     shape: Shape,
+    constraints: Constraints,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -538,6 +550,9 @@ impl Node {
             sh_wire: fresh(),
             sh_ret: fresh(),
             sh_keccak: fresh(),
+            cn_wire: fresh(),
+            cn_ret: fresh(),
+            cn_sum: fresh(),
             relay: fresh(),
             eq_wire: fresh(),
             eq_ret: fresh(),
@@ -594,6 +609,7 @@ impl Node {
         let copy = Copy::build(&mut tables, &bus, rows(23));
         let ring_weight = RingWeight::build(&mut tables, &bus, rows(24));
         let shape = Shape::build(&mut tables, &bus, rows(25));
+        let constraints = Constraints::build(&mut tables, &bus, rows(26));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -601,7 +617,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 26,
+            params: 27,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -632,6 +648,7 @@ impl Node {
             copy,
             ring_weight,
             shape,
+            constraints,
         }
     }
 
@@ -675,6 +692,7 @@ impl Node {
             self.copy.table,
             self.ring_weight.table,
             self.shape.table,
+            self.constraints.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -839,9 +857,6 @@ impl Node {
             .collect();
         row.set(&c.tables, gpow(shapes.len() as u64).0);
         row.set(&c.keccak_height, gpow(shapes[keccak_table].log_height as u64).0);
-        row.set(&c.entries[16], gpow(trace.len(self.shape.table) as u64).0);
-        let greatest = self.shape.walk(trace, id, &shapes);
-        assert_eq!(greatest, script.table_rounds, "the table sumcheck's rounds");
         row.set_ext(&c.table_claim, read.table_target);
         row.set(&c.entries[7], gpow(trace.len(self.plain.table) as u64).0);
         let mut table_claim = read.table_target;
@@ -890,6 +905,29 @@ impl Node {
             id,
         );
         row.set(&c.outputs_at, evaluations.id(script.outputs_at));
+
+        // The child's constraints at the point, a row a term, and each table's sum to its row of the shape.
+        let steps = interp::program(child.circuit);
+        let mut specials = Relay::new(base + EVALS - 2, vec![xi, E::ONE]);
+        row.set(&c.program, gpow(steps.len() as u64).0);
+        row.set(&c.entries[17], gpow(trace.len(self.constraints.table) as u64).0);
+        let sums = self
+            .constraints
+            .walk(trace, id, &steps, &mut evaluations, &mut specials);
+        row.set(&c.xi_reads, specials.left(0));
+        row.set(&c.one_reads, specials.left(1));
+        // The native sums: each table's constraints on its evaluations, under the powers of `xi`.
+        let mut offset = 0;
+        for (t, table) in child.circuit.tables.iter().enumerate() {
+            let column = |c: usize| evaluations.values[offset + c];
+            let native =
+                (table.constraints.iter().rev()).fold(E::ZERO, |sum, constraint| sum * xi + constraint.eval(column));
+            assert_eq!(sums[t], native, "table {t}: its constraints at the point");
+            offset += table.width();
+        }
+        row.set(&c.entries[16], gpow(trace.len(self.shape.table) as u64).0);
+        let greatest = self.shape.walk(trace, id, &shapes, &sums);
+        assert_eq!(greatest, script.table_rounds, "the table sumcheck's rounds");
         row.set(&c.sid_keccak, sponge.sid());
         row.set(&c.cid_keccak, sponge.cid());
 
@@ -1326,7 +1364,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 17] = t.committed_array("entry");
+        let entries: [Expr; 18] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -1365,7 +1403,8 @@ impl Child {
             .collect();
         let [gamma, ring_target, ring_weight] =
             ["gamma", "ring target", "ring weight"].map(|name| Ext::committed(&mut t, name));
-        let [tables_count, keccak_height] = ["tables", "keccak height"].map(|name| t.committed(name));
+        let [tables_count, keccak_height, program_steps, xi_reads, one_reads] =
+            ["tables", "keccak height", "program", "xi reads", "one reads"].map(|name| t.committed(name));
         let keccak_end = Ext::committed(&mut t, "keccak end");
         // The coordinates of the Keccak table's point that say which instance of a pack: the first claim's instance
         // weights are their kernel.
@@ -1612,6 +1651,23 @@ impl Child {
             ),
         );
         t.pull("child: evaluations return", Evals::returned(bus, &id, &sid_keccak));
+        // The child's constraints at the table sumcheck's point, a row a term of the kind's program: how long the
+        // program is is the kind's, a free value for now. The rows read `xi` and the constant one beside the
+        // evaluations, where this row puts them.
+        let before = |back: u64| &base * gpow(EVALS - back);
+        let one = Ext(act.clone(), Expr::zero());
+        for (at, value, reads) in [(before(2), &xi, &xi_reads), (before(1), &one, &one_reads)] {
+            t.push("child: a program's value", Relay::at(bus, &at, Expr::one(), value));
+            t.pull(
+                "child: a program's value back",
+                Relay::at(bus, &at, reads.clone(), value),
+            );
+        }
+        t.push(
+            "child: constraints",
+            Constraints::call(bus, &entries[17], &id, program_steps.clone()),
+        );
+        t.pull("child: constraints return", vec![c(bus.cn_ret), id.clone()]);
         // The evaluations are scalars: no challenge is drawn among them.
         t.constrain(&(&cid_table + &cid_keccak));
         // The Keccak reduction's first claim. Its challenges: the segment's under a grind, whose nonce counts as a
@@ -1888,6 +1944,9 @@ impl Child {
             ring_weight,
             tables: tables_count,
             keccak_height,
+            program: program_steps,
+            xi_reads,
+            one_reads,
             sid_openings,
             cid_openings,
             keccak_committed,
