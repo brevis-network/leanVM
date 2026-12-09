@@ -99,6 +99,9 @@ impl Program for Sphincs {
         let statement = native_statement([empty_list_digest(), list_digest(&claims)], [0; 4]);
         (SphincsCircuit::new(claims.len()).circuit, statement)
     }
+    fn kind(&self) -> Option<(&CircuitKind, Vec<u64>)> {
+        Some((&self.circuit.kind, vec![self.circuit.signatures as u64]))
+    }
 }
 
 struct Da {

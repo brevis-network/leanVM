@@ -20,7 +20,7 @@ use lean_sphincs::internals::{
 use lean_sphincs::{LeanSphincsPublicKey, LeanSphincsSignature, Message};
 use verifier::K;
 use verifier::circuit::{
-    CallOutput, Channels, Circuit, CircuitKind, Expr, TableBuilder, gpow, keccak_call, keccak_component_kind,
+    CallOutput, Channels, Circuit, CircuitKind, Count, Expr, TableBuilder, gpow, keccak_call, keccak_component_kind,
     keccak_outputs,
 };
 
@@ -146,6 +146,8 @@ struct LayerColumns {
 /// The leanSPHINCS circuit for `n` signatures, and what its witness needs to fill it.
 #[derive(Clone, Debug)]
 pub struct SphincsCircuit {
+    /// The kind, which reads no number of signatures.
+    pub kind: CircuitKind,
     /// The circuit.
     pub circuit: Circuit,
     /// The number of signatures it verifies.
@@ -193,20 +195,30 @@ fn layer_ranges(layer: usize) -> (std::ops::Range<usize>, std::ops::Range<usize>
 }
 
 impl SphincsCircuit {
+    /// The kind of every leanSPHINCS aggregation, its parameter the number of signatures.
+    pub fn kind() -> CircuitKind {
+        Self::build(1).kind
+    }
+
     /// The circuit of `n` signatures.
     ///
     /// # Panics
     ///
-    /// If `n` is zero.
+    /// If `n` is zero, or more than a circuit's tables hold.
     pub fn new(n: usize) -> Self {
         assert!(n > 0, "at least one signature");
+        Self::build(n)
+    }
+
+    /// The kind, in which nothing reads `n`, then its instance at `n`.
+    fn build(n: usize) -> Self {
         let mut channels = Channels::default();
         let shared = SharedChannels::new(&mut channels);
         let [claim_ch, fors_key_ch, fors_bits_ch, root_ch, final_ch] = std::array::from_fn(|_| channels.fresh());
         let key_ch: [K; LAYERS] = std::array::from_fn(|_| channels.fresh());
         let message_ch: [K; LAYERS] = std::array::from_fn(|_| channels.fresh());
         let mut requests = Requests::default();
-        let n64 = n as u64;
+        let groups = Count::Param(0);
         let req = [
             requests.take(),
             requests.take(),
@@ -218,7 +230,7 @@ impl SphincsCircuit {
         let mut tables = Vec::new();
         let k = &shared.keccak;
         let c = |v: u64| Expr::constant(K(v));
-        let layers3 = LAYERS as u64 * n64;
+        let layers3 = groups.clone() * LAYERS as u64;
 
         let chains = Chains::build::<SphincsChains>(
             "sphincs chains",
@@ -226,7 +238,7 @@ impl SphincsCircuit {
             &shared,
             &mut channels,
             &mut requests,
-            &layers3.into(),
+            &layers3,
         );
         let leaves = Sponge::build(
             &mut tables,
@@ -235,7 +247,7 @@ impl SphincsCircuit {
             &mut requests,
             &SpongeShape {
                 name: "sphincs leaf",
-                groups: layers3.into(),
+                groups: layers3.clone(),
                 header: &[
                     HeaderLane::Pulled,
                     HeaderLane::Pulled,
@@ -260,7 +272,7 @@ impl SphincsCircuit {
             &mut requests,
             &SpongeShape {
                 name: "sphincs fors key",
-                groups: n64.into(),
+                groups: groups.clone(),
                 header: &[
                     HeaderLane::Pulled,
                     HeaderLane::Pulled,
@@ -281,7 +293,7 @@ impl SphincsCircuit {
 
         // The signature: one row each.
         let sig_slot = tables.len();
-        let mut t = TableBuilder::new("sphincs sig", n64);
+        let mut t = TableBuilder::new("sphincs sig", groups.clone());
         let claim: [Expr; CLAIM_LANES] = t.committed_array("claim");
         let randomizer: [Expr; 2] = t.committed_array("r");
         let bits: Vec<Expr> = (0..256).map(|b| t.boolean(format!("digest bit {b}"))).collect();
@@ -393,7 +405,7 @@ impl SphincsCircuit {
 
         // FORS: one row per tree, exactly packed.
         let fors_slot = tables.len();
-        let mut t = TableBuilder::new("sphincs fors", FORS_TREES as u64 * n64);
+        let mut t = TableBuilder::new("sphincs fors", groups.clone() * FORS_TREES as u64);
         let tree_bits: [Expr; 5] = std::array::from_fn(|b| t.boolean(format!("tree bit {b}")));
         let leaf_bits: [Expr; FORS_HEIGHT] = std::array::from_fn(|b| t.boolean(format!("leaf bit {b}")));
         let fseed: [Expr; 2] = t.committed_array("seed");
@@ -504,7 +516,7 @@ impl SphincsCircuit {
         let layer_columns: [LayerColumns; LAYERS] = std::array::from_fn(|layer| {
             layer_slots[layer] = tables.len();
             let height = LAYER_HEIGHTS[layer];
-            let mut t = TableBuilder::new(format!("sphincs layer {layer}"), n64);
+            let mut t = TableBuilder::new(format!("sphincs layer {layer}"), groups.clone());
             let lseed: [Expr; 2] = t.committed_array("seed");
             let a1 = t.committed("a1");
             let key_pair = t.committed("key pair");
@@ -672,27 +684,19 @@ impl SphincsCircuit {
         });
 
         // The claim list, the statement, and the Keccak component.
-        let claims = ClaimList::build(
-            &mut tables,
-            &shared,
-            &mut channels,
-            claim_ch,
-            &mut requests,
-            &n64.into(),
-        );
+        let claims = ClaimList::build(&mut tables, &shared, &mut channels, claim_ch, &mut requests, &groups);
         let parts = [
             Part::Constant(empty_list_digest()),
             Part::List(claims.final_request()),
             Part::Constant([0; 4]),
         ];
         let statement = Statement::build(&mut tables, &shared, &mut requests, parts);
-        let calls = CALLS_PER_SIGNATURE as u64 * n64 + ClaimList::blocks_of(n64) + 1;
+        let calls = groups * CALLS_PER_SIGNATURE as u64 + claims.blocks.clone() + 1;
         let keccak = tables.len();
-        tables.push(keccak_component_kind(k, calls.into()));
-        // Every count is a constant: the circuit is the one instance of a kind with no parameter.
+        tables.push(keccak_component_kind(k, calls));
         let kind = CircuitKind {
-            name: format!("leanSPHINCS aggregation, {n} signatures"),
-            params: 0,
+            name: "leanSPHINCS aggregation".into(),
+            params: 1,
             tables,
             keccak: verifier::circuit::KeccakSpec {
                 table: keccak,
@@ -701,7 +705,10 @@ impl SphincsCircuit {
             public_channel: shared.public,
         };
         Self {
-            circuit: kind.instantiate(&[]).expect("a circuit of constant counts"),
+            circuit: kind
+                .instantiate(&[n as u64])
+                .expect("an aggregation a circuit's tables hold"),
+            kind,
             signatures: n,
             slots: [
                 sig_slot,
@@ -750,7 +757,10 @@ impl SphincsCircuit {
         crate::stage!("Fill", || assemble(&mut w, &self.circuit, &self.slots, &fragments));
         let claims: Vec<[u64; CLAIM_LANES]> = signed.iter().map(|(pk, m, _)| claim_lanes(&pk.to_bytes(), m)).collect();
         let list = self.claims.fill(&mut w, &claims);
-        let public = self.statement.fill(&mut w, [empty_list_digest(), list, [0; 4]], &[]);
+        let params = [self.signatures as u64];
+        let public = self
+            .statement
+            .fill(&mut w, [empty_list_digest(), list, [0; 4]], &params);
         w.finish_keccak(&self.circuit);
         (w, public)
     }
