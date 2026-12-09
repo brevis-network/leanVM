@@ -5,10 +5,11 @@ use lean_circuit::node::{ChildProof, Node};
 use lean_circuit::programs::xmss::XmssCircuit;
 use lean_circuit::{check, prove_kind};
 use lean_vm_core::StableProver;
-use verifier::circuit::{CircuitLayout, bus_depth, instance_iv, verify_kind};
+use verifier::circuit::{Circuit, CircuitLayout, bus_depth, instance_iv, verify_kind};
 
 /// A leanXMSS leaf of `n` signatures at rate 1/4: its proof under the kind's key, and what a node needs of it.
 struct Leaf {
+    circuit: Circuit,
     iv: verifier::Digest,
     public: [u8; 32],
     proof: Vec<u8>,
@@ -25,6 +26,7 @@ fn leaf(n: usize) -> Leaf {
     let (proof, _) = prove_kind(kind_iv, &params, &xmss.circuit, &witness, &public, 2).expect("the leaf proves");
     verify_kind(&xmss.kind, kind_iv, &public, &proof).expect("the leaf verifies");
     Leaf {
+        circuit: xmss.circuit.clone(),
         iv: instance_iv(kind_iv, &params),
         public,
         // The node walks the instance's proof: past the parameters the proof leads with.
@@ -37,11 +39,10 @@ fn leaf(n: usize) -> Leaf {
 impl Leaf {
     fn child(&self) -> ChildProof<'_> {
         ChildProof {
+            circuit: &self.circuit,
             iv: self.iv,
             public_input: self.public,
             proof: &self.proof,
-            stack_log: self.stack_log,
-            bus_depth: self.bus_depth,
         }
     }
 }

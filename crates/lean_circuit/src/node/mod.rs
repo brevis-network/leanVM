@@ -1,9 +1,9 @@
 //! The recursion node as loop tables: the verifier of a child's proof, each table one kind of step of it, the
 //! child's shape a matter of how many rows each loop takes.
 //!
-//! This is the first chain of it (`DESIGN-NOTES.md`, section 9): a child's transcript, its commitment and
-//! out-of-domain sample, and the bus's GKR.
-//! The rest of the verifier comes after, phase by phase.
+//! This is the first chain of it: a child's whole transcript, its commitment and out-of-domain sample, and the
+//! bus's GKR.
+//! The phases after the GKR come table by table; until a phase has its tables, its reads pass through `skip`.
 //!
 //! **It is not a sound verifier yet.** The child's shape (its stack's variables, its bus's depth) and its
 //! Fiat-Shamir IV are free values of the child's row until the shape table binds them, and nothing after the GKR is
@@ -14,17 +14,20 @@
 
 mod ext;
 mod gkr;
+mod skip;
 mod transcript;
 
 use keccak256::STATE_LANES;
 use verifier::circuit::{
-    CallOutput, Channels, Circuit, CircuitKind, Count, Direction, Expr, KeccakSpec, Recipe, TableBuilder, TableKind,
-    gpow, keccak_call, keccak_component_kind, keccak_inputs, keccak_output_part,
+    CallOutput, Channels, Circuit, CircuitKind, CircuitLayout, Count, Direction, Expr, KeccakSpec, Recipe,
+    TableBuilder, TableKind, bus_depth, gpow, keccak_call, keccak_component_kind, keccak_inputs, keccak_output_part,
+    read_circuit_with_iv,
 };
 use verifier::{E, K};
 
 use self::ext::{Ext, Row, assert_eq};
 use self::gkr::{Layers, Rounds};
+use self::skip::{Script, Skip};
 use self::transcript::{Grind, Sponge, Tr};
 use crate::programs::common::{Requests, SharedChannels, bytes_of, lanes, one_block_expr, one_block_lanes, row_ids};
 use crate::witness::{CircuitWitness, KeccakCall};
@@ -70,6 +73,9 @@ pub struct Bus {
     /// The loop that takes the last point, until the phases after the GKR do.
     zs_wire: K,
     zs_ret: K,
+    /// The events no table checks yet.
+    sk_wire: K,
+    sk_ret: K,
     /// A child's IV and public input, from the statement.
     child: K,
 }
@@ -183,9 +189,12 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 5],
+    entries: [Expr; 6],
     cid_ood: Expr,
     cid_bus: Expr,
+    sid_gkr: Expr,
+    cid_gkr: Expr,
+    skipped: Expr,
     sid_end: Expr,
     cid_end: Expr,
     values: [Ext; 3],
@@ -210,7 +219,8 @@ fn statement_seed() -> [u64; 4] {
 /// The node: its kind, which reads no child's size, and its tables' columns.
 #[derive(Clone, Debug)]
 pub struct Node {
-    /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round and sink tables.
+    /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round, sink and skip
+    /// tables.
     pub kind: CircuitKind,
     /// The rate a child's proof must announce.
     pub log_inv_rate: usize,
@@ -222,21 +232,20 @@ pub struct Node {
     layers: Layers,
     rounds: Rounds,
     sink: Sink,
+    skip: Skip,
 }
 
-/// A child of the node: its proof, and what the proof names.
+/// A child of the node: a circuit, and a proof of it.
 #[derive(Clone, Copy, Debug)]
 pub struct ChildProof<'a> {
+    /// The child's circuit: the instance its proof is of.
+    pub circuit: &'a Circuit,
     /// The IV the child's transcript starts from.
     pub iv: verifier::Digest,
     /// The child's public input.
     pub public_input: [u8; 32],
     /// The child's proof, from its first scalar.
     pub proof: &'a [u8],
-    /// The variables of the child's stack.
-    pub stack_log: usize,
-    /// The depth of the child's bus.
-    pub bus_depth: usize,
 }
 
 /// A node's instance on its children: the circuit, its witness, its public input and its parameters.
@@ -273,6 +282,8 @@ impl Node {
             point: fresh(),
             zs_wire: fresh(),
             zs_ret: fresh(),
+            sk_wire: fresh(),
+            sk_ret: fresh(),
             child: fresh(),
         };
         let mut requests = Requests::default();
@@ -286,12 +297,13 @@ impl Node {
         let layers = Layers::build(&mut tables, &bus, rows(4));
         let rounds = Rounds::build(&mut tables, &bus, rows(5));
         let sink = Sink::build(&mut tables, &bus, rows(6));
+        let skip = Skip::build(&mut tables, &bus, rows(7));
         // The calls: the statement's, each child's first permutation, each transcript row's.
         let keccak = tables.len();
         tables.push(keccak_component_kind(&shared.keccak, rows(0) + rows(1) + 1));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 7,
+            params: 8,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -310,6 +322,7 @@ impl Node {
             layers,
             rounds,
             sink,
+            skip,
         }
     }
 
@@ -334,6 +347,7 @@ impl Node {
             self.layers.table,
             self.rounds.table,
             self.sink.at.table,
+            self.skip.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -363,14 +377,13 @@ impl Node {
     fn walk(&self, trace: &mut Trace, child: &ChildProof, z: usize, iv: [u64; 4], public: [u64; 4]) {
         let (tr, grind) = (&self.tr, &self.grind);
         let c = &self.child;
-        let mut scalars = child.proof.as_chunks::<16>().0.iter().map(|bytes| {
-            let (c0, c1) = bytes.split_at(8);
-            E::new(
-                u64::from_le_bytes(c0.try_into().expect("eight bytes")),
-                u64::from_le_bytes(c1.try_into().expect("eight bytes")),
-            )
-        });
-        let mut next = move || scalars.next().expect("the child's proof is not cut short");
+        // The native verifier first: the child's proof verifies, and what it read is what the rows hold.
+        let read = read_circuit_with_iv(child.circuit, child.iv, &child.public_input, child.proof)
+            .expect("the child's proof verifies");
+        let layout = CircuitLayout::new(child.circuit).expect("a verified circuit has a layout");
+        let (stack_log, depth) = (layout.stack_log, bus_depth(child.circuit));
+        let mut scalars = read.scalars.iter().copied();
+        let mut next = || scalars.next().expect("a scalar the native verifier read");
         let id = gpow(z as u64).0;
         let base = (z as u64) << CHILD_RANGE_LOG;
         let mut row = trace.row(c.table);
@@ -389,34 +402,31 @@ impl Node {
         row.set(&c.entries[0], gpow(sponge.first_row as u64).0);
 
         // The rate, the root, the out-of-domain point under its grind, and the value there.
-        let read = |trace: &mut Trace, sponge: &mut Sponge, next: &mut dyn FnMut() -> E| {
+        let read_scalar = |trace: &mut Trace, sponge: &mut Sponge, next: &mut dyn FnMut() -> E| {
             let value = next();
             tr.absorb(grind, trace, sponge, value, false);
             value
         };
-        let rate = read(trace, &mut sponge, &mut next);
+        let rate = read_scalar(trace, &mut sponge, &mut next);
         assert_eq!(rate, E::new(self.log_inv_rate as u64, 0), "the child's rate");
         row.set_ext(&c.rate, rate);
         for column in &c.root {
-            row.set_ext(column, read(trace, &mut sponge, &mut next));
+            row.set_ext(column, read_scalar(trace, &mut sponge, &mut next));
         }
-        assert!(
-            child.stack_log >= 2 && child.bus_depth > 3,
-            "a child of a circuit's size"
-        );
-        row.set(&c.stack, gpow(child.stack_log as u64 - 1).0);
-        row.set(&c.depth, gpow(child.bus_depth as u64).0);
+        assert!(stack_log >= 2 && depth > 3, "a child of a circuit's size");
+        row.set(&c.stack, gpow(stack_log as u64 - 1).0);
+        row.set(&c.depth, gpow(depth as u64).0);
         let nonce = next();
         let ood_first = tr.grind(grind, trace, &mut sponge, nonce, verifier::OOD_GRINDING_BITS);
         row.set_ext(&c.ood_first, ood_first);
         row.set(&c.entries[1], gpow(trace.len(self.samples.at.table) as u64).0);
         self.samples
-            .walk(tr, grind, trace, &mut sponge, child.stack_log as u64 - 1, id, 1);
+            .walk(tr, grind, trace, &mut sponge, stack_log as u64 - 1, id, 1);
         row.set(&c.cid_ood, sponge.cid());
-        row.set_ext(&c.ood_value, read(trace, &mut sponge, &mut next));
+        row.set_ext(&c.ood_value, read_scalar(trace, &mut sponge, &mut next));
 
         // The bus: its grind, its weights and `beta`, then the GKR from the trees' roots.
-        let bus_bits = child.bus_depth as u32 - 3;
+        let bus_bits = depth as u32 - 3;
         row.set(&c.bus_bits, gpow(u64::from(bus_bits)).0);
         let nonce = next();
         let weight_first = tr.grind(grind, trace, &mut sponge, nonce, bus_bits);
@@ -424,8 +434,8 @@ impl Node {
         row.set(&c.entries[2], gpow(trace.len(self.samples.at.table) as u64).0);
         self.samples.walk(tr, grind, trace, &mut sponge, BUS_SAMPLES, id, 2);
         row.set(&c.cid_bus, sponge.cid());
-        let shared = read(trace, &mut sponge, &mut next);
-        let count = read(trace, &mut sponge, &mut next);
+        let shared = read_scalar(trace, &mut sponge, &mut next);
+        let count = read_scalar(trace, &mut sponge, &mut next);
         row.set_ext(&c.shared, shared);
         row.set_ext(&c.count, count);
         assert_ne!(count, E::ZERO, "the child's bus count");
@@ -437,19 +447,36 @@ impl Node {
             trace,
             &mut sponge,
             &mut next,
-            child.bus_depth,
+            depth,
             [shared, shared, count],
             base,
             id,
         );
         row.set(&c.entries[3], end.entry);
-        row.set(&c.sid_end, sponge.sid());
-        row.set(&c.cid_end, sponge.cid());
+        row.set(&c.sid_gkr, sponge.sid());
+        row.set(&c.cid_gkr, sponge.cid());
         for (column, &value) in c.values.iter().zip(&end.values) {
             row.set_ext(column, value);
         }
         row.set(&c.point, gpow(end.point_exponent).0);
+
+        // The rest of the transcript, to its end: no table checks it yet.
+        let script = Script::after_gkr(child.circuit, &layout, self.log_inv_rate);
+        row.set(&c.entries[5], gpow(trace.len(self.skip.table) as u64).0);
+        row.set(&c.skipped, gpow(script.events.len() as u64).0);
+        let challenges = self
+            .skip
+            .walk(tr, grind, trace, &mut sponge, &mut next, &script.events, id);
+        row.set(&c.sid_end, sponge.sid());
+        row.set(&c.cid_end, sponge.cid());
         tr.finish(trace, &sponge);
+        assert!(scalars.next().is_none(), "every scalar the native verifier read");
+        // The walk drew the native verifier's challenges: each level's queries are the ones it opened.
+        assert_eq!(script.queries.len(), read.openings.len(), "an opening a level");
+        for (run, opened) in script.queries.iter().zip(&read.openings) {
+            let positions: Vec<u64> = opened.iter().map(|path| path.leaf_index).collect();
+            assert_eq!(Script::queries_of(run, &challenges), positions, "a level's queries");
+        }
 
         // The last point, taken off its channel.
         row.set(&c.entries[4], gpow(trace.len(self.sink.at.table) as u64).0);
@@ -624,11 +651,25 @@ impl Child {
         let iv: [Expr; 4] = t.committed_array("iv");
         let public: [Expr; 4] = t.committed_array("public");
         let init_out = Ext::committed(&mut t, "init out");
-        let [act, stack, depth, bus_bits, cid_ood, cid_bus, sid_end, cid_end, point] = [
-            "act", "stack", "depth", "bus bits", "cid ood", "cid bus", "sid end", "cid end", "point",
+        let [
+            act,
+            stack,
+            depth,
+            bus_bits,
+            cid_ood,
+            cid_bus,
+            sid_gkr,
+            cid_gkr,
+            skipped,
+            sid_end,
+            cid_end,
+            point,
+        ] = [
+            "act", "stack", "depth", "bus bits", "cid ood", "cid bus", "sid gkr", "cid gkr", "skipped", "sid end",
+            "cid end", "point",
         ]
         .map(|name| t.committed(name));
-        let entries: [Expr; 5] = t.committed_array("entry");
+        let entries: [Expr; 6] = t.committed_array("entry");
         let rate = Ext::committed(&mut t, "rate");
         let root: [Ext; 2] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("root {i}")));
         let ood_first = Ext::committed(&mut t, "ood first");
@@ -774,11 +815,28 @@ impl Child {
         t.pull(
             "child: gkr return",
             [
-                vec![c(bus.gl_ret), id.clone(), sid_end.clone(), cid_end.clone()],
+                vec![c(bus.gl_ret), id.clone(), sid_gkr.clone(), cid_gkr.clone()],
                 values.iter().flat_map(Ext::coords).collect(),
                 vec![point.clone()],
             ]
             .concat(),
+        );
+        // The rest of the transcript: as many events as the row says, unchecked for now.
+        t.push(
+            "child: skip",
+            vec![
+                c(bus.sk_wire),
+                entries[5].clone(),
+                sid_gkr.clone(),
+                cid_gkr.clone(),
+                skipped.clone(),
+                id.clone(),
+                Expr::one(),
+            ],
+        );
+        t.pull(
+            "child: skip return",
+            vec![c(bus.sk_ret), id.clone(), sid_end.clone(), cid_end.clone()],
         );
         t.pull(
             "child: transcript end",
@@ -819,6 +877,9 @@ impl Child {
             entries,
             cid_ood,
             cid_bus,
+            sid_gkr,
+            cid_gkr,
+            skipped,
             sid_end,
             cid_end,
             values,

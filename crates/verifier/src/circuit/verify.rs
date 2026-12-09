@@ -155,6 +155,22 @@ pub fn verify_circuit_with_iv(
     public_input: &[u8; 32],
     proof: &[u8],
 ) -> Result<(), VerifierError> {
+    read_circuit_with_iv(circuit, iv, public_input, proof).map(drop)
+}
+
+/// Verify as `verify_circuit_with_iv` does, and return what the walk read: the proof's scalars in transcript order,
+/// and every Merkle opening as one whole path per query.
+/// It is what a prover needs to prove this verification in turn.
+///
+/// # Errors
+///
+/// As `verify_circuit_with_iv`.
+pub fn read_circuit_with_iv(
+    circuit: &Circuit,
+    iv: Digest,
+    public_input: &[u8; 32],
+    proof: &[u8],
+) -> Result<crate::Read, VerifierError> {
     require(circuit.validate().is_ok(), VerifierError::CircuitShape)?;
     let layout = CircuitLayout::new(circuit)?;
     let mut transcript = Transcript::new(proof, iv, Digest(*public_input), true);
@@ -311,7 +327,7 @@ pub fn verify_circuit_with_iv(
         grind,
         &stack_claims,
     )?;
-    transcript.finish().map(drop)
+    transcript.finish()
 }
 
 #[cfg(test)]
