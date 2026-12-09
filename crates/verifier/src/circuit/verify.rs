@@ -165,6 +165,9 @@ pub struct CircuitRead {
     pub scalars: Vec<E>,
     /// Every Merkle opening as one whole path per query, a level of WHIR each.
     pub openings: Vec<Vec<MerklePath>>,
+    /// The claim the table sumcheck starts from, and the one it ends in, which the terminal meets.
+    pub table_target: E,
+    pub table_terminal: E,
     /// The batched claim WHIR starts from.
     pub whir_target: E,
 }
@@ -251,6 +254,7 @@ pub fn read_circuit_with_iv(
     let n_rounds = heights.iter().copied().max().unwrap_or(0);
     let target = dot(form_powers, &totals);
     let (challenges, claim) = sumcheck(&mut transcript, target, 4, &vec![None; n_rounds])?;
+    let (table_target, table_terminal) = (target, claim);
     let point: Vec<E> = challenges.into_iter().rev().collect();
     let weights_of_tables = crate::bus::table_weights(&heights, &point, &zeta);
     let mut evaluations = Vec::with_capacity(circuit.tables.len());
@@ -340,6 +344,8 @@ pub fn read_circuit_with_iv(
     Ok(CircuitRead {
         scalars: read.scalars,
         openings: read.openings,
+        table_target,
+        table_terminal,
         whir_target,
     })
 }

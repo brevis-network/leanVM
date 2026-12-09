@@ -51,7 +51,11 @@ pub struct LevelScript {
 /// The events of a circuit's proof after its bus's GKR, in order.
 #[derive(Clone, Debug, Default)]
 pub struct Script {
-    /// From the table sumcheck to the batching challenge.
+    /// The bits of the grind the table sumcheck's challenge is drawn under: none for no grind.
+    pub xi_bits: u32,
+    /// The rounds of the table sumcheck.
+    pub table_rounds: usize,
+    /// From the tables' evaluations to the batching challenge.
     pub head: Vec<Event>,
     /// WHIR, level by level.
     pub levels: Vec<LevelScript>,
@@ -89,12 +93,12 @@ impl Script {
     pub fn after_gkr(circuit: &Circuit, layout: &CircuitLayout, log_inv_rate: usize) -> Self {
         let mut head = Vec::new();
         let s = &mut head;
-        // The table sumcheck: a message of degree three a round, then every column's evaluation.
+        // The table sumcheck, its challenge and its rounds of degree three, has its rows. Every column's evaluation
+        // follows it.
         let constraints: usize = circuit.tables.iter().map(|t| t.constraints.len()).sum();
         let powers = constraints + verifier::N_BUS_TREES;
-        challenges(s, verifier::grinding_bits(powers as u128 - 1), 1);
-        let rounds = circuit.tables.iter().map(|t| t.log_height).max().unwrap_or(0);
-        sumcheck(s, rounds, 3);
+        let xi_bits = verifier::grinding_bits(powers as u128 - 1);
+        let table_rounds = circuit.tables.iter().map(|t| t.log_height).max().unwrap_or(0);
         scalars(s, circuit.tables.iter().map(|t| t.width()).sum());
 
         // The Keccak reduction: the segment and the lane, then a layer per round of a segment, then the openings.
@@ -158,7 +162,12 @@ impl Script {
             }
             levels.push(l);
         }
-        Self { head, levels }
+        Self {
+            xi_bits,
+            table_rounds,
+            head,
+            levels,
+        }
     }
 }
 

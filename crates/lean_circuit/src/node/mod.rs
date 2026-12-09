@@ -39,6 +39,11 @@ use crate::witness::{CircuitWitness, KeccakCall};
 /// The log of the identifiers a child keeps to itself on a channel: its scalars, its challenges, its points'
 /// coordinates.
 const CHILD_RANGE_LOG: u32 = 32;
+/// The exponent, past a child's base, its table sumcheck's point starts from: clear of its GKR's points.
+const TABLE_POINT: u64 = 1 << 31;
+/// The exponent that sets a child row's return from the sink of the table sumcheck's point apart from its return
+/// from the sink of the GKR's.
+const TABLE_SINK_RET: u64 = 1 << 46;
 /// Challenges the bus draws after its grind's: the rest of its weights, then `beta`.
 const BUS_SAMPLES: u64 = 1 << verifier::layout::BUS_BITS;
 
@@ -222,11 +227,20 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 7],
+    entries: [Expr; 9],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
     cid_gkr: Expr,
+    xi: Ext,
+    xi_ground: Expr,
+    xi_bits: Expr,
+    sid_xi: Expr,
+    table_rounds: Expr,
+    table_claim: Ext,
+    table_end: Ext,
+    sid_table: Expr,
+    cid_table: Expr,
     skipped: Expr,
     sid_head: Expr,
     cid_head: Expr,
@@ -544,8 +558,52 @@ impl Node {
         }
         row.set(&c.point, gpow(end.point_exponent).0);
 
-        // From the table sumcheck to the batching challenge: no table checks it yet.
+        // The table sumcheck: its challenge, under a grind if its batching needs one, then its rounds from the claim
+        // the bus leaves. The point goes to the point channel, and a sink takes it off for now.
         let script = Script::after_gkr(child.circuit, &layout, self.log_inv_rate);
+        let ground = script.xi_bits > 0;
+        row.set(&c.xi_ground, u64::from(ground));
+        row.set(&c.xi_bits, gpow(u64::from(script.xi_bits)).0);
+        let xi = if ground {
+            let nonce = next();
+            tr.grind(grind, trace, &mut sponge, nonce, script.xi_bits)
+        } else {
+            tr.challenge(grind, trace, &mut sponge)
+        };
+        row.set_ext(&c.xi, xi);
+        row.set(&c.sid_xi, sponge.sid());
+        row.set(&c.table_rounds, gpow(script.table_rounds as u64).0);
+        row.set_ext(&c.table_claim, read.table_target);
+        row.set(&c.entries[7], gpow(trace.len(self.plain.table) as u64).0);
+        let mut table_claim = read.table_target;
+        let table_point = self.plain.walk(
+            tr,
+            grind,
+            trace,
+            &mut sponge,
+            &mut next,
+            &mut table_claim,
+            script.table_rounds,
+            true,
+            base + TABLE_POINT,
+            id,
+        );
+        assert_eq!(
+            table_claim, read.table_terminal,
+            "the claim the native table sumcheck ends in"
+        );
+        row.set_ext(&c.table_end, table_claim);
+        row.set(&c.sid_table, sponge.sid());
+        row.set(&c.cid_table, sponge.cid());
+        row.set(&c.entries[8], gpow(trace.len(self.sink.at.table) as u64).0);
+        self.sink.walk(
+            trace,
+            base + TABLE_POINT,
+            &table_point,
+            gpow(TABLE_SINK_RET + z as u64).0,
+        );
+
+        // From the tables' evaluations to the batching challenge: no table checks it yet.
         row.set(&c.entries[5], gpow(trace.len(self.skip.table) as u64).0);
         row.set(&c.skipped, gpow(script.head.len() as u64).0);
         self.skip
@@ -759,7 +817,11 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 7] = t.committed_array("entry");
+        let entries: [Expr; 9] = t.committed_array("entry");
+        let [xi_bits, sid_xi, table_rounds, sid_table, cid_table] =
+            ["xi bits", "sid xi", "table rounds", "sid table", "cid table"].map(|name| t.committed(name));
+        let xi_ground = t.boolean("xi ground");
+        let [xi, table_claim, table_end] = ["xi", "table claim", "table end"].map(|name| Ext::committed(&mut t, name));
         // The batched claim WHIR starts from: free until the stacked claims have their tables.
         let target = Ext::committed(&mut t, "whir target");
         let rate = Ext::committed(&mut t, "rate");
@@ -913,14 +975,60 @@ impl Child {
             ]
             .concat(),
         );
-        // From the table sumcheck to the batching challenge: as many events as the row says, unchecked for now.
+        // The table sumcheck's challenge: under a grind, whose nonce is one more scalar, if the row says so. Whether
+        // it is, and of how many bits, is the child's kind's to say: free until the kind's description binds them,
+        // as are the sumcheck's rounds and the claim it starts from.
+        t.constrain(&(&(&act + &xi_ground) * &(&xi_bits + &act)));
+        t.constrain(&(&(&sid_gkr * &(&act + &(&xi_ground * (K(1) + gpow(1))))) + &sid_xi));
+        t.pull(
+            "child: xi",
+            [
+                vec![c(bus.challenge), cid_gkr.clone(), sid_xi.clone()],
+                xi.coords().to_vec(),
+                vec![xi_bits.clone()],
+            ]
+            .concat(),
+        );
+        let table_point = &base * gpow(TABLE_POINT);
+        t.push(
+            "child: table sumcheck",
+            Plain::call(
+                bus,
+                &entries[7],
+                &table_claim,
+                sid_xi.clone(),
+                &cid_gkr * gpow(1),
+                table_point.clone(),
+                table_rounds.clone(),
+                Expr::one(),
+                &id,
+            ),
+        );
+        t.pull(
+            "child: table sumcheck return",
+            Plain::returned(bus, &id, &table_end, &sid_table, &cid_table),
+        );
+        let table_sink = &id * gpow(TABLE_SINK_RET);
+        t.push(
+            "child: table point",
+            vec![
+                c(bus.zs_wire),
+                entries[8].clone(),
+                table_point,
+                table_rounds.clone(),
+                table_sink.clone(),
+                Expr::one(),
+            ],
+        );
+        t.pull("child: table point return", vec![c(bus.zs_ret), table_sink]);
+        // From the tables' evaluations to the batching challenge: as many events as the row says, unchecked for now.
         t.push(
             "child: skip",
             Skip::call(
                 bus,
                 &entries[5],
-                sid_gkr.clone(),
-                cid_gkr.clone(),
+                sid_table.clone(),
+                cid_table.clone(),
                 skipped.clone(),
                 &id,
                 1,
@@ -990,6 +1098,15 @@ impl Child {
             cid_bus,
             sid_gkr,
             cid_gkr,
+            xi,
+            xi_ground,
+            xi_bits,
+            sid_xi,
+            table_rounds,
+            table_claim,
+            table_end,
+            sid_table,
+            cid_table,
             skipped,
             sid_head,
             cid_head,
