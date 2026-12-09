@@ -21,6 +21,7 @@ mod interp;
 mod keccak;
 mod openings;
 mod order;
+mod power;
 mod ring;
 mod ring_weight;
 mod rounds;
@@ -43,13 +44,14 @@ use verifier::{E, K};
 use self::copy::Copy;
 use self::eq::EqProducts;
 use self::evals::Evals;
-use self::ext::{Ext, Row, assert_eq};
+use self::ext::{Ext, Row, assert_eq, define};
 use self::flushes::{FlushAt, Flushes};
 use self::gkr::{Layers, Rounds};
 use self::interp::Program;
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
 use self::openings::KeccakOpenings;
 use self::order::Order;
+use self::power::Power;
 use self::ring::Ring;
 use self::ring_weight::RingWeight;
 use self::rounds::Plain;
@@ -86,6 +88,8 @@ const WEIGHTS: u64 = 1 << 24;
 /// The exponent, past a child's base, its evaluations' identifiers on the relay channel start from: clear of the
 /// coordinates of the point WHIR ends on.
 const EVALS: u64 = 1 << 20;
+/// Bits of the number of a child's constraints.
+const POWER_BITS: usize = 20;
 /// Challenges the bus draws after its grind's: the rest of its weights, then `beta`.
 const BUS_SAMPLES: u64 = 1 << verifier::layout::BUS_BITS;
 
@@ -245,6 +249,10 @@ pub struct Bus {
     fl_ret: K,
     fl_forms: K,
     fl_first: K,
+    fl_owed: K,
+    /// The powers' rows' state and return.
+    pw_wire: K,
+    pw_ret: K,
     /// The order of a child's blocks: its rows' state and return, a table's nodes, and the public tuple's.
     od_wire: K,
     od_ret: K,
@@ -413,7 +421,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 22],
+    entries: [Expr; 23],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -461,6 +469,17 @@ struct Child {
     /// The public tuple's block in the push side's tree: its node, as a power of `g`, and its selector.
     public_node: Expr,
     public_selector: Ext,
+    /// What the table sumcheck starts from: the bus's weights of the public tuple's words, which the row reads, and
+    /// how often each was read before; the tuple's fingerprint; what the child's blocks owe the two trees; `xi`
+    /// squared and to the number of the child's constraints; and what the tables owe the three trees, under `xi`'s
+    /// powers.
+    public_weights: [Ext; 4],
+    public_reads: [Expr; 4],
+    public_fingerprint: Ext,
+    owed: [Ext; 2],
+    xi_squared: Ext,
+    xi_power: Ext,
+    owed_all: Ext,
     /// `beta`, where the row reads it to put one more than it beside the evaluations, and how often that is read.
     beta: Ext,
     beta_at: Expr,
@@ -530,6 +549,7 @@ pub struct Node {
     table_weights: TableWeights,
     order: Order,
     selectors: Selectors,
+    power: Power,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -629,6 +649,9 @@ impl Node {
             fl_ret: fresh(),
             fl_forms: fresh(),
             fl_first: fresh(),
+            fl_owed: fresh(),
+            pw_wire: fresh(),
+            pw_ret: fresh(),
             od_wire: fresh(),
             od_ret: fresh(),
             od_table: fresh(),
@@ -696,6 +719,7 @@ impl Node {
         let table_weights = TableWeights::build(&mut tables, &bus, rows(29));
         let order = Order::build(&mut tables, &bus, rows(30));
         let selectors = Selectors::build(&mut tables, &bus, rows(31));
+        let power = Power::build(&mut tables, &bus, rows(32));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -703,7 +727,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 32,
+            params: 33,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -740,6 +764,7 @@ impl Node {
             table_weights,
             order,
             selectors,
+            power,
         }
     }
 
@@ -789,6 +814,7 @@ impl Node {
             self.table_weights.table,
             self.order.table,
             self.selectors.table,
+            self.power.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -1034,6 +1060,7 @@ impl Node {
         let weights = [&[weight_first][..], &sampled[..sampled.len() - 1]].concat();
         let mut offset = 0;
         let mut native_leaves = Vec::new();
+        let mut paddings = Vec::new();
         for (t, table) in child.circuit.tables.iter().enumerate() {
             let column = |c: usize| evaluations.values[offset + c];
             for flush in &table.flushes {
@@ -1045,6 +1072,13 @@ impl Node {
                 };
                 let pull = flush.direction == verifier::circuit::Direction::Pull;
                 native_leaves.push((t, pull, flush.gate.is_some(), leaf));
+                paddings.push(verifier::circuit::padding_correction(
+                    table,
+                    flush,
+                    &weights,
+                    beta,
+                    &end.point[..table.log_height],
+                ));
             }
             offset += table.width();
         }
@@ -1152,15 +1186,48 @@ impl Node {
                     node: block_nodes[at],
                     level: zeta.below(heights[table]),
                     selector,
+                    padding: paddings[at],
                 }
             })
             .collect();
         row.set(&c.flushes, gpow(flushes.len() as u64).0);
         row.set(&c.entries[18], gpow(trace.len(self.flushes.table) as u64).0);
         let mut table_forms = vec![None; shapes.len()];
-        for (table, sums) in self.flushes.walk(trace, id, &flushes, beta, &table_nodes) {
+        let (per_table, owed) = self.flushes.walk(trace, id, &flushes, beta, &table_nodes);
+        for (table, sums) in per_table {
             table_forms[table] = Some(sums);
         }
+        // What the table sumcheck starts from: what the tables owe the trees, under `xi`'s powers from the number of
+        // the child's constraints on.
+        let words = child.circuit.public_tuple(&child.public_input).map(E::from);
+        let mut fingerprint = beta + weight_first * words[0];
+        for j in 0..4 {
+            let (_, reads, weight) = specials.read(1 + j);
+            row.set_ext(&c.public_weights[j], weight);
+            row.set(&c.public_reads[j], reads);
+            fingerprint += weight * words[1 + j];
+        }
+        row.set_ext(&c.public_fingerprint, fingerprint);
+        for (column, &sum) in c.owed.iter().zip(&owed) {
+            row.set_ext(column, sum);
+        }
+        let n_constraints: usize = child.circuit.tables.iter().map(|table| table.constraints.len()).sum();
+        row.set(&c.entries[22], gpow(trace.len(self.power.table) as u64).0);
+        let xi_power = self.power.walk(trace, id, xi, n_constraints as u64, POWER_BITS);
+        let owed_all = end.values[0]
+            + E::ONE
+            + owed[0]
+            + public_block.1 * (fingerprint + E::ONE)
+            + xi * (end.values[1] + E::ONE + owed[1])
+            + xi.square() * (end.values[2] + E::ONE);
+        row.set_ext(&c.xi_squared, xi.square());
+        row.set_ext(&c.xi_power, xi_power);
+        row.set_ext(&c.owed_all, owed_all);
+        assert_eq!(
+            xi_power * owed_all,
+            read.table_target,
+            "what the table sumcheck starts from"
+        );
         row.set(&c.entries[16], gpow(trace.len(self.shape.table) as u64).0);
         let (greatest, read_weights, terminal) = self.shape.walk(
             trace,
@@ -1669,7 +1736,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 22] = t.committed_array("entry");
+        let entries: [Expr; 23] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -1735,6 +1802,12 @@ impl Child {
         let beta = Ext::committed(&mut t, "beta");
         let public_node = t.committed("public node");
         let public_selector = Ext::committed(&mut t, "public selector");
+        let public_weights: [Ext; 4] =
+            std::array::from_fn(|j| Ext::committed(&mut t, &format!("public weight {}", j + 1)));
+        let public_reads: [Expr; 4] = t.committed_array("public weight reads");
+        let [owed_push, owed_pull, xi_power] =
+            ["owed push", "owed pull", "xi power"].map(|name| Ext::committed(&mut t, name));
+        let owed = [owed_push, owed_pull];
         let keccak_end = Ext::committed(&mut t, "keccak end");
         // The coordinates of the Keccak table's point that say which instance of a pack: the first claim's instance
         // weights are their kernel.
@@ -2047,7 +2120,44 @@ impl Child {
             "child: flushes",
             Flushes::call(bus, &entries[18], &id, flushes_count.clone(), &beta),
         );
-        t.pull("child: flushes return", vec![c(bus.fl_ret), id.clone()]);
+        t.push("child: flushes owe nothing", Flushes::owes_nothing(bus, &entries[18]));
+        t.pull("child: flushes return", Flushes::returned(bus, &id, &owed));
+        // What the table sumcheck starts from: what the tables owe the bus's three trees, the push side's, the pull
+        // side's and the count's under `xi^N`, `xi^(N+1)` and `xi^(N+2)`, `N` the child's constraints.
+        // A tree is owed its value at the bus's point and one, the blocks' selectors under one more than what their
+        // padding rows add, and on the push side the public tuple's selector under one more than its leaf: the
+        // tuple is the public channel and the public input's four words, under the bus's first five weights.
+        for (j, (weight, reads)) in public_weights.iter().zip(&public_reads).enumerate() {
+            let at = &base * gpow(EVALS - interp::SPECIALS as u64 + 1 + j as u64);
+            t.pull("child: public weight", Relay::at(bus, &at, reads.clone(), weight));
+            t.push(
+                "child: public weight back",
+                Relay::at(bus, &at, reads * gpow(1), weight),
+            );
+        }
+        let fingerprint = (public_weights.iter().zip(&public)).fold(
+            beta.plus(&weight_first.times_base(&(&act * shared.public))),
+            |sum, (weight, word)| sum.plus(&weight.times_base(word)),
+        );
+        let public_fingerprint = define(&mut t, "public fingerprint", &fingerprint);
+        let xi_squared = define(&mut t, "xi squared", &xi.times(&xi));
+        let one = Ext::base(&act);
+        let owed_all = define(
+            &mut t,
+            "owed",
+            &values[0]
+                .plus(&one)
+                .plus(&owed[0])
+                .plus(&public_selector.times(&public_fingerprint.plus(&one)))
+                .plus(&xi.times(&values[1].plus(&one).plus(&owed[1])))
+                .plus(&xi_squared.times(&values[2].plus(&one))),
+        );
+        t.push(
+            "child: xi's power",
+            Power::call(bus, &entries[22], &id, c(gpow(POWER_BITS as u64)), &xi),
+        );
+        t.pull("child: xi's power return", Power::returned(bus, &id, &xi_power));
+        assert_eq(&mut t, &table_claim, &xi_power.times(&owed_all));
         // The blocks of the bus's two trees: the rows that order them walk the heights from the bus's depth down and
         // the child's tables, and hand back the public tuple's node. A block's selector comes down its tree from the
         // root, whose selector is one and which splits on the bus's last variable; the public tuple's block is one
@@ -2361,6 +2471,13 @@ impl Child {
             leaf_program: leaf_steps,
             public_node,
             public_selector,
+            public_weights,
+            public_reads,
+            public_fingerprint,
+            owed,
+            xi_squared,
+            xi_power,
+            owed_all,
             beta,
             beta_at,
             one_beta_reads,

@@ -12,7 +12,11 @@
 //! gives the table's first row; the last row hands back the two nodes past the table's. A row takes its node's
 //! selector from the rows that walk the tree.
 //!
-//! Not sound yet: which table a flush is of, its side, and whether it is gated are the kind's, and free values here.
+//! The table sumcheck starts from what the tables owe the bus's trees: a side, each block's selector, once and once
+//! more under what the block's padding rows add. The rows sum those too, and the last hands the two sums back.
+//!
+//! Not sound yet: which table a flush is of, its side, and whether it is gated are the kind's, and free values here;
+//! so is what a block's padding rows add.
 
 use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
 use verifier::{E, K};
@@ -24,8 +28,8 @@ use super::selectors::Selectors;
 use super::{Bus, Trace, g_inv, next_ids, row_ids};
 
 /// A child's flush, as the flushes' rows take it: its table, whether it pulls, whether it is gated, its leaf at the
-/// point, its block's node in its side's tree, the relay's identifier of the variable below the block, and the
-/// block's selector.
+/// point, its block's node in its side's tree, the relay's identifier of the variable below the block, the block's
+/// selector, and what the block's padding rows add to what its table owes.
 #[derive(Clone, Copy, Debug)]
 pub struct FlushAt {
     pub table: usize,
@@ -35,6 +39,7 @@ pub struct FlushAt {
     pub node: u64,
     pub level: u64,
     pub selector: E,
+    pub padding: E,
 }
 
 /// The flushes' table.
@@ -71,6 +76,12 @@ pub struct Flushes {
     /// The table's sums so far, the push side's and the pull side's, before the row and after.
     sums: [Ext; 2],
     sums_next: [Ext; 2],
+    /// What the block's padding rows add, the selector under one more than it, and what the blocks so far owe the
+    /// two trees, before the row and after.
+    padding: Ext,
+    padded: Ext,
+    owed: [Ext; 2],
+    owed_next: [Ext; 2],
 }
 
 impl Flushes {
@@ -97,6 +108,14 @@ impl Flushes {
             define(&mut t, "pushed'", &sums[0].plus(&weighted.times_base(&(&act + &pull)))),
             define(&mut t, "pulled'", &sums[1].plus(&weighted.times_base(&pull))),
         ];
+        let [padding, owed_push, owed_pull] =
+            ["padding", "owed push", "owed pull"].map(|name| Ext::committed(&mut t, name));
+        let padded = define(&mut t, "padded", &selector.times(&padding.plus(&Ext::base(&act))));
+        let owed = [owed_push, owed_pull];
+        let owed_next = [
+            define(&mut t, "owed push'", &owed[0].plus(&padded.times_base(&(&act + &pull)))),
+            define(&mut t, "owed pull'", &owed[1].plus(&padded.times_base(&pull))),
+        ];
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
         t.constrain(&(&(&cont * &ends) + &reset));
         t.constrain(&(&(&keep + &cont) + &reset));
@@ -121,13 +140,29 @@ impl Flushes {
         t.pull(
             "flush: state",
             state(
-                id,
+                id.clone(),
                 cnt.clone(),
                 index.clone(),
                 [&sums[0], &sums[1]],
                 carried(&of),
                 [carried(&free[0]), carried(&free[1])],
             ),
+        );
+        // What the blocks owe the trees runs through every row, beside the state.
+        let owes = |id: Expr, owed: &[Ext; 2]| {
+            [
+                vec![c(bus.fl_owed), id],
+                owed[0].coords().to_vec(),
+                owed[1].coords().to_vec(),
+            ]
+            .concat()
+        };
+        t.pull("flush: owed", owes(id.clone(), &owed));
+        t.flush(
+            Direction::Push,
+            "flush: next owed".into(),
+            owes(next_id.clone(), &owed_next),
+            Some(&cont),
         );
         t.flush(
             Direction::Pull,
@@ -177,7 +212,7 @@ impl Flushes {
         t.flush(
             Direction::Push,
             "flush: return".into(),
-            vec![c(bus.fl_ret), ret.clone()],
+            Self::returned(bus, &ret, &owed_next),
             Some(&last),
         );
         let table = tables.len();
@@ -207,7 +242,26 @@ impl Flushes {
             weighted,
             sums,
             sums_next,
+            padding,
+            padded,
+            owed,
+            owed_next,
         }
+    }
+
+    /// The tuple that starts what the blocks owe at the row `entry`: nothing.
+    pub fn owes_nothing(bus: &Bus, entry: &Expr) -> Vec<Expr> {
+        [vec![Expr::constant(bus.fl_owed), entry.clone()], vec![Expr::zero(); 4]].concat()
+    }
+
+    /// The tuple that hands the caller `ret` what its blocks owe the two trees.
+    pub fn returned(bus: &Bus, ret: &Expr, owed: &[Ext; 2]) -> Vec<Expr> {
+        [
+            vec![Expr::constant(bus.fl_ret), ret.clone()],
+            owed[0].coords().to_vec(),
+            owed[1].coords().to_vec(),
+        ]
+        .concat()
     }
 
     /// The tuple that calls the table at row `entry` for the caller `ret`, over `count` flushes, with the bus's
@@ -253,7 +307,8 @@ impl Flushes {
     }
 
     /// Walk a child's flushes for the caller `ret`, a table's after another's, with the bus's `beta`: `nodes` holds
-    /// each table's nodes. Returns, a table that has flushes, its index and its two sums.
+    /// each table's nodes. Returns, a table that has flushes, its index and its two sums; and what the blocks owe
+    /// the two trees.
     ///
     /// # Panics
     ///
@@ -265,7 +320,8 @@ impl Flushes {
         flushes: &[FlushAt],
         beta: E,
         nodes: &[Nodes],
-    ) -> Vec<(usize, [E; 2])> {
+    ) -> (Vec<(usize, [E; 2])>, [E; 2]) {
+        let mut owed = [E::ZERO; 2];
         let mut forms = Vec::new();
         let mut sums = [E::ZERO; 2];
         let mut free = [0; 2];
@@ -313,6 +369,16 @@ impl Flushes {
             for (column, &sum) in self.sums_next.iter().zip(&sums) {
                 row.set_ext(column, sum);
             }
+            let padded = flush.selector * (E::ONE + flush.padding);
+            row.set_ext(&self.padding, flush.padding);
+            row.set_ext(&self.padded, padded);
+            for (column, &sum) in self.owed.iter().zip(&owed) {
+                row.set_ext(column, sum);
+            }
+            owed[side] += padded;
+            for (column, &sum) in self.owed_next.iter().zip(&owed) {
+                row.set_ext(column, sum);
+            }
             if ends {
                 assert_eq!(
                     free, nodes[flush.table][1],
@@ -324,6 +390,6 @@ impl Flushes {
             }
             trace.push(self.table, row);
         }
-        forms
+        (forms, owed)
     }
 }

@@ -34,7 +34,8 @@ pub use kind::{
 pub use layout::CircuitLayout;
 pub use structure::{G, Separable, Structure, gpow};
 pub use verify::{
-    CircuitRead, bus_depth, read_circuit_with_iv, stacked_claims, verify_circuit, verify_circuit_with_iv,
+    CircuitRead, bus_depth, padding_correction, read_circuit_with_iv, stacked_claims, verify_circuit,
+    verify_circuit_with_iv,
 };
 
 use crate::field::K;

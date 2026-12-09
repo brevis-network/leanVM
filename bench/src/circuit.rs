@@ -426,12 +426,13 @@ pub fn run_node(
     println!("                                leaves, Merkle paths and folds, the claim each level hands the next,");
     println!("                                the final polynomial, the last sumcheck, the weights WHIR's own");
     println!("                                claims leave and its last check");
-    println!("  computed, not yet bound     : the table sumcheck's last check, from the child's constraints, its");
-    println!("                                flushes' leaves, the tables' weights and the bus's blocks' selectors,");
-    println!("                                by programs and tables' rows that are free values still");
-    println!("  not checked yet             : the child's shape and IV, what the table sumcheck starts from, the");
-    println!("                                point the Keccak reduction starts at, the claim WHIR starts from and");
-    println!("                                the stacked claims' weight in its last check");
+    println!("  computed, not yet bound     : what the table sumcheck starts from and its last check, from the");
+    println!("                                child's constraints, its flushes' leaves, the tables' weights and");
+    println!("                                the bus's blocks' selectors, by programs, tables' rows, padding");
+    println!("                                rows' sums and a count of constraints that are free values still");
+    println!("  not checked yet             : the child's shape and IV, the point the Keccak reduction starts at,");
+    println!("                                the claim WHIR starts from and the stacked claims' weight in its");
+    println!("                                last check");
 }
 
 #[cfg(any())] // not ported to main's leanXMSS and proof format yet

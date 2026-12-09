@@ -87,7 +87,7 @@ fn padding_poly(table: &Table, e: &Expr) -> PaddingPoly {
 
 /// `sum_{z >= rows} eq(point, z) (leaf(z) + 1)` for a table's block: what its padding rows add to the sum its form
 /// owes against the identity their leaves hold.
-fn padding_correction(table: &Table, flush: &Flush, weights: &[E], beta: E, point: &[E]) -> E {
+pub fn padding_correction(table: &Table, flush: &Flush, weights: &[E], beta: E, point: &[E]) -> E {
     let mut poly = PaddingPoly::from([(Vec::new(), beta + E::ONE)]);
     for (coord, &w) in flush.coords.iter().zip(weights) {
         for (monomial, c) in padding_poly(table, coord) {
