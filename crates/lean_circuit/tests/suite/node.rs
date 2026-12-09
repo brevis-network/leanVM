@@ -297,3 +297,62 @@ fn node_over_node_cost() {
         stats.bus_leaves
     );
 }
+
+/// What a parent pays for a child's structure columns and padding rows: the columns, their separable terms and the
+/// factors that are not one, and the flushes by their gate, printed for a leaf and for a node.
+/// `cargo test --release -p lean_circuit structure_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, not a check"]
+fn structure_cost() {
+    use verifier::K;
+    use verifier::circuit::Column;
+    fn report(name: &str, circuit: &Circuit) {
+        println!("{name}:");
+        let mut sum = [0usize; 6];
+        for table in &circuit.tables {
+            let (mut columns, mut terms, mut factors) = (0, 0, 0);
+            for column in &table.columns {
+                if let Column::Structure(s) = column {
+                    columns += 1;
+                    terms += s.terms.len();
+                    factors += (s.terms.iter())
+                        .map(|t| {
+                            (t.factors.iter().take(table.log_height))
+                                .filter(|&&f| f != (K(1), K(1)))
+                                .count()
+                        })
+                        .sum::<usize>();
+                }
+            }
+            let is_structure = |c: usize| matches!(table.columns[c], Column::Structure(_));
+            let (mut open, mut by_structure, mut by_committed) = (0, 0, 0);
+            for flush in &table.flushes {
+                match flush.gate {
+                    None => open += 1,
+                    Some(gate) if is_structure(gate) => by_structure += 1,
+                    Some(_) => by_committed += 1,
+                }
+            }
+            println!(
+                "  {:<28} height {:>2}  structure columns {:>3}  terms {:>4}  factors {:>5}  flushes: no gate {:>3}, structure gate {:>2}, committed gate {:>3}",
+                table.name, table.log_height, columns, terms, factors, open, by_structure, by_committed
+            );
+            for (slot, value) in sum
+                .iter_mut()
+                .zip([columns, terms, factors, open, by_structure, by_committed])
+            {
+                *slot += value;
+            }
+        }
+        println!(
+            "  in all: structure columns {}, terms {}, factors {}; flushes with no gate {}, a structure gate {}, a committed gate {}",
+            sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]
+        );
+    }
+    let node = Node::new(2);
+    let leaf = leaf(1300);
+    let child = leaf.child();
+    report("leaf of 1300 signatures", child.circuit);
+    let instance = node.instance(&child);
+    report("node over that leaf", &instance.circuit);
+}
