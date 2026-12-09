@@ -429,11 +429,12 @@ pub fn run_node(
     println!("  computed, not yet bound     : what the table sumcheck starts from and its last check, from the");
     println!("                                child's constraints, its flushes' leaves, the tables' weights, the");
     println!("                                bus's blocks' selectors, the child's structure columns at the point");
-    println!("                                and what its padding rows add; and the claim WHIR starts from, from");
-    println!("                                the stacked columns' evaluations. By programs, tables' rows, a count");
-    println!("                                of constraints and a choice of columns that are free values still");
-    println!("  not checked yet             : the child's shape and IV, the point the Keccak reduction starts at,");
-    println!("                                and the stacked claims' weight in WHIR's last check");
+    println!("                                and what its padding rows add; the claim WHIR starts from and the");
+    println!("                                stacked claims' weight in its last check, from the stacked columns'");
+    println!("                                evaluations and places. By programs, tables' rows, a count of");
+    println!("                                constraints and a choice of columns that are free values still");
+    println!("  not checked yet             : the child's shape and IV, and the point the Keccak reduction starts");
+    println!("                                at");
 }
 
 #[cfg(any())] // not ported to main's leanXMSS and proof format yet

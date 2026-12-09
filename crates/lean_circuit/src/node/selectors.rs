@@ -7,6 +7,10 @@
 //! A row takes a node's selector, reads the node's variable of the bus's point on the relay channel, and hands the
 //! children theirs, where a block lies under them. The flushes' rows take their blocks', and the child's row the
 //! public tuple's. A node is handed out once, so a block's selector is the one its place gives.
+//!
+//! The child's stack is a third tree, over the point WHIR ends on: the rows that weigh the stacked columns take
+//! its nodes. A row can also show its own node's selector, to the child's row, which needs the Keccak states'
+//! block's while the columns in that block's slots take nodes under it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,9 +37,10 @@ pub struct Selectors {
     selector: Ext,
     /// The second child's selector; the first's is the node's less it.
     second: Ext,
-    /// Whether a block lies under each child.
+    /// Whether a block lies under each child, and whether the row shows its own selector.
     first_on: Expr,
     second_on: Expr,
+    shows: Expr,
 }
 
 impl Selectors {
@@ -44,7 +49,7 @@ impl Selectors {
         let mut t = TableBuilder::new("node selectors", rows);
         let [ret, side, node, square, level, reads] =
             ["ret", "side", "node", "square", "level", "reads"].map(|name| t.committed(name));
-        let [first_on, second_on] = ["first on", "second on"].map(|name| t.boolean(name));
+        let [first_on, second_on, shows] = ["first on", "second on", "shows"].map(|name| t.boolean(name));
         let [zeta, selector] = ["zeta", "selector"].map(|name| Ext::committed(&mut t, name));
         let second = define(&mut t, "second", &selector.times(&zeta));
         t.constrain(&(&square + &(&node * &node)));
@@ -68,6 +73,12 @@ impl Selectors {
             Self::node(bus, &ret, &side, &(&square * gpow(1)), &below, &second),
             Some(&second_on),
         );
+        t.flush(
+            Direction::Push,
+            "selector: shown".into(),
+            Self::shown(bus, &ret, &side, &node, &selector),
+            Some(&shows),
+        );
         let table = tables.len();
         tables.push(t.build());
         Self {
@@ -83,7 +94,17 @@ impl Selectors {
             second,
             first_on,
             second_on,
+            shows,
         }
+    }
+
+    /// The tuple that shows the caller `ret` the selector of the node `node` of the side `side`, a node above blocks.
+    pub fn shown(bus: &Bus, ret: &Expr, side: &Expr, node: &Expr, selector: &Ext) -> Vec<Expr> {
+        [
+            vec![Expr::constant(bus.sl_show), ret.clone(), side.clone(), node.clone()],
+            selector.coords().to_vec(),
+        ]
+        .concat()
     }
 
     /// The tuple of the caller `ret`'s node `node` of the side `side`: `level` is the relay's identifier of the
@@ -102,56 +123,70 @@ impl Selectors {
         .concat()
     }
 
-    /// Walk the nodes above a child's blocks for the caller `ret`: the bus is `depth` deep, `zeta` is its point on
-    /// the relay channel, and `blocks` each side's blocks' nodes. Returns each side's blocks' selectors, by node.
+    /// Walk the nodes above the blocks of one of a child's trees for the caller `ret`: the tree is the side `side`
+    /// and `depth` deep, `point` is its point on the relay channel, `blocks` its blocks' nodes, and `shown` the nodes
+    /// above blocks whose rows show their selectors.
+    /// Returns, by node, each block's and each shown node's selector, with the relay's identifier of the variable
+    /// below the node, which the selector comes with.
     ///
     /// # Panics
     ///
-    /// If a block lies under another.
+    /// If a block lies under another, or a shown node is above no block.
     pub fn walk(
         &self,
         trace: &mut Trace,
         ret: u64,
-        zeta: &mut Relay,
+        point: &mut Relay,
         depth: usize,
-        blocks: [&[u64]; 2],
-    ) -> [BTreeMap<u64, E>; 2] {
-        let mut out = [BTreeMap::new(), BTreeMap::new()];
-        for (side, blocks) in blocks.into_iter().enumerate() {
-            let blocks: BTreeSet<u64> = blocks.iter().copied().collect();
-            // The nodes above a block, the root first.
-            let mut above = BTreeSet::new();
-            for &block in &blocks {
-                let mut node = block >> 1;
-                while node > 0 && above.insert(node) {
-                    node >>= 1;
-                }
+        side: u64,
+        blocks: &[u64],
+        shown: &[u64],
+    ) -> BTreeMap<u64, (u64, E)> {
+        let blocks: BTreeSet<u64> = blocks.iter().copied().collect();
+        // The nodes above a block, the root first.
+        let mut above = BTreeSet::new();
+        for &block in &blocks {
+            let mut node = block >> 1;
+            while node > 0 && above.insert(node) {
+                node >>= 1;
             }
-            assert!(above.is_disjoint(&blocks), "a block under another");
-            let mut selectors = BTreeMap::from([(1u64, E::ONE)]);
-            for &node in &above {
-                let selector = selectors[&node];
-                let variable = depth - 1 - node.ilog2() as usize;
-                let (level, reads, coordinate) = zeta.read(variable);
-                let second = selector * coordinate;
-                let on = |child: u64| u64::from(above.contains(&child) || blocks.contains(&child));
-                let mut row = trace.row(self.table);
-                row.set(&self.ret, ret);
-                row.set(&self.side, side as u64);
-                row.set(&self.node, gpow(node).0);
-                row.set(&self.square, gpow(2 * node).0);
-                row.set(&self.level, level);
-                row.set(&self.reads, reads);
-                row.set_ext(&self.zeta, coordinate);
-                row.set_ext(&self.selector, selector);
-                row.set_ext(&self.second, second);
-                row.set(&self.first_on, on(2 * node));
-                row.set(&self.second_on, on(2 * node + 1));
-                trace.push(self.table, row);
-                selectors.insert(2 * node, selector + second);
-                selectors.insert(2 * node + 1, second);
+        }
+        assert!(above.is_disjoint(&blocks), "a block under another");
+        assert!(
+            shown.iter().all(|node| above.contains(node)),
+            "a shown node above no block"
+        );
+        let below = |point: &Relay, node: u64| point.below(depth - node.ilog2() as usize);
+        let mut selectors = BTreeMap::from([(1u64, E::ONE)]);
+        let mut out = BTreeMap::new();
+        for &node in &above {
+            let selector = selectors[&node];
+            let variable = depth - 1 - node.ilog2() as usize;
+            let (level, reads, coordinate) = point.read(variable);
+            let second = selector * coordinate;
+            let on = |child: u64| u64::from(above.contains(&child) || blocks.contains(&child));
+            let mut row = trace.row(self.table);
+            row.set(&self.ret, ret);
+            row.set(&self.side, side);
+            row.set(&self.node, gpow(node).0);
+            row.set(&self.square, gpow(2 * node).0);
+            row.set(&self.level, level);
+            row.set(&self.reads, reads);
+            row.set_ext(&self.zeta, coordinate);
+            row.set_ext(&self.selector, selector);
+            row.set_ext(&self.second, second);
+            row.set(&self.first_on, on(2 * node));
+            row.set(&self.second_on, on(2 * node + 1));
+            if shown.contains(&node) {
+                row.set(&self.shows, 1);
+                out.insert(node, (below(point, node), selector));
             }
-            out[side] = blocks.iter().map(|block| (*block, selectors[block])).collect();
+            trace.push(self.table, row);
+            selectors.insert(2 * node, selector + second);
+            selectors.insert(2 * node + 1, second);
+        }
+        for &block in &blocks {
+            out.insert(block, (below(point, block), selectors[&block]));
         }
         out
     }

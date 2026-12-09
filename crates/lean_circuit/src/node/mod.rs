@@ -11,6 +11,7 @@
 //!
 //! The node is one kind of circuit: its parameters are its tables' rows, and one key takes children of every size.
 
+mod columns;
 mod copy;
 mod eq;
 mod evals;
@@ -43,6 +44,7 @@ use verifier::circuit::{
 };
 use verifier::{E, K};
 
+use self::columns::{Columns, Run, STACK_SIDE};
 use self::copy::Copy;
 use self::eq::EqProducts;
 use self::evals::Evals;
@@ -102,6 +104,8 @@ const PUBLISHED: u64 = 1 << 26;
 const SLOT_BITS: usize = 6;
 const SHAPES: u64 = 1 << 27;
 const SUFFIXES: u64 = 1 << 28;
+/// Where `eq` of the table sumcheck's point and the point WHIR ends on is, by height.
+const SAMES: u64 = 1 << 29;
 /// Bits of the number of a child's constraints.
 const POWER_BITS: usize = 20;
 /// Challenges the bus draws after its grind's: the rest of its weights, then `beta`.
@@ -149,7 +153,7 @@ impl Relay {
 
     /// The identifier before coordinate `j`'s: the one before the point's first, for `j` zero.
     fn below(&self, j: usize) -> u64 {
-        gpow(self.from + j as u64 - 1).0
+        (gpow(self.from + j as u64) * g_inv()).0
     }
 
     /// The count coordinate `j` is left under: the one the row it is of takes it back under.
@@ -285,8 +289,14 @@ pub struct Bus {
     od_ret: K,
     od_table: K,
     od_public: K,
-    /// A node of a bus's tree, with its selector.
+    /// A node of a bus's tree, with its selector, and a node above blocks that shows its selector.
     sl_node: K,
+    sl_show: K,
+    /// The rows that weigh the stacked columns: their state, in two tuples, their return, and a run of columns.
+    cw_wire: K,
+    cw_more: K,
+    cw_ret: K,
+    cw_run: K,
     /// A value rows read as often as they ask: a reader takes the tuple under a count and puts it back under the
     /// next, and the row the value is of puts it under no count and takes it back under the last.
     relay: K,
@@ -448,7 +458,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 26],
+    entries: [Expr; 27],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -504,8 +514,28 @@ struct Child {
     /// The public tuple's block in the push side's tree: its node, as a power of `g`, and its selector.
     public_node: Expr,
     public_selector: Ext,
-    /// The Keccak states' block in the child's stack: its node, as a power of `g`.
+    /// The Keccak states' block in the child's stack: its node, as a power of `g`; that squared six times, the node
+    /// of its first slot; and its selector at the point WHIR ends on.
     states_node: Expr,
+    states_slots: [Expr; SLOT_BITS],
+    states_selector: Ext,
+    /// The stacked columns' claims: how many rows weigh them, the power of the batching challenge the claim past
+    /// them takes, and their batched weight at the point WHIR ends on.
+    weights_rows: Expr,
+    claims_power: Ext,
+    columns_weight: Ext,
+    /// The other claims' weights there. The word's: `eq` of its point and that point on the slots' variables, which
+    /// the openings' row hands back; `eq` on the Keccak table's, which the row reads, with how often it was read;
+    /// their product; and that under the states' selector. The ring switch's under the states' selector, the
+    /// out-of-domain claim's under the batching challenge, and the two claims past the columns under their power.
+    word_same: Ext,
+    keccak_same: Ext,
+    keccak_same_reads: Expr,
+    word_weight: Ext,
+    word_placed: Ext,
+    ring_placed: Ext,
+    ood_scaled: Ext,
+    claims_tail: Ext,
     /// What the table sumcheck starts from: the bus's weights of the public tuple's words, which the row reads, and
     /// how often each was read before; the tuple's fingerprint; what the child's blocks owe the two trees; `xi`
     /// squared and to the number of the child's constraints; and what the tables owe the three trees, under `xi`'s
@@ -589,6 +619,9 @@ pub struct Node {
     power: Power,
     tails: Tails,
     suffixes: Suffixes,
+    columns: Columns,
+    /// How many of the Keccak table's committed columns ride the spare slots of the Keccak states' block.
+    spare: usize,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -704,6 +737,11 @@ impl Node {
             od_table: fresh(),
             od_public: fresh(),
             sl_node: fresh(),
+            sl_show: fresh(),
+            cw_wire: fresh(),
+            cw_more: fresh(),
+            cw_ret: fresh(),
+            cw_run: fresh(),
             relay: fresh(),
             eq_wire: fresh(),
             eq_ret: fresh(),
@@ -735,7 +773,16 @@ impl Node {
         let mut tables = Vec::new();
         let rows = |param: usize| Count::Param(param);
         let statement = Statement::build(&mut tables, &shared, &bus, &mut requests);
-        let child = Child::build(&mut tables, &shared, &bus, &mut requests, rows(0), log_inv_rate);
+        // The Keccak component is every kind's: its committed columns ride the spare slots of the Keccak states'
+        // block, as many as it has.
+        let spare = (keccak_component_kind(&shared.keccak, Count::Const(1)).columns.iter())
+            .filter(|column| matches!(column, verifier::circuit::ColumnKind::Committed))
+            .count();
+        assert!(
+            spare <= verifier::layout::QKECCAK_SPARE,
+            "the Keccak component's columns fit the spare slots"
+        );
+        let child = Child::build(&mut tables, &shared, &bus, &mut requests, rows(0), log_inv_rate, spare);
         let tr = Tr::build(&mut tables, &shared, &bus, &mut requests, rows(1));
         let grind = Grind::build(&mut tables, &shared, &bus, rows(2));
         let samples = Samples::build(&mut tables, &bus, rows(3));
@@ -769,6 +816,7 @@ impl Node {
         let power = Power::build(&mut tables, &bus, rows(32));
         let tails = Tails::build(&mut tables, &bus, rows(33));
         let suffixes = Suffixes::build(&mut tables, &bus, rows(34));
+        let columns = Columns::build(&mut tables, &bus, rows(35));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -776,7 +824,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 35,
+            params: 36,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -816,6 +864,8 @@ impl Node {
             power,
             tails,
             suffixes,
+            columns,
+            spare,
         }
     }
 
@@ -868,6 +918,7 @@ impl Node {
             self.power.table,
             self.tails.table,
             self.suffixes.table,
+            self.columns.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -1073,9 +1124,15 @@ impl Node {
         let mut zeta = self.sink.walk(trace, end.point_exponent, &end.point, id, base + ZETA);
         let first_weight = trace.len(self.table_weights.table);
         row.set(&c.entries[20], gpow(first_weight as u64).0);
-        let mut by_height = self
-            .table_weights
-            .walk(trace, id, &mut zeta, &mut challenges, base + WEIGHTS);
+        let (mut by_height, mut sames) = self.table_weights.walk(
+            trace,
+            id,
+            &mut zeta,
+            &mut challenges,
+            &mut relay,
+            base + WEIGHTS,
+            base + SAMES,
+        );
 
         // The tables' evaluations: no table checks them yet. The walk goes round those of the Keccak table's output
         // lanes, which the first claim's value reads.
@@ -1312,21 +1369,26 @@ impl Node {
             assert_eq!(&walked, columns, "table {t}: its columns' nodes in the stack");
         }
         row.set(&c.states_node, gpow(states_node).0);
+        let slots_first = states_node << SLOT_BITS;
         assert_eq!(public_node, public_block.0, "the public tuple's node");
         let mut sides = [vec![public_node], Vec::new()];
         for (f, &(_, pull, _, _)) in native_leaves.iter().enumerate() {
             sides[usize::from(pull)].push(block_nodes[f]);
         }
-        let walked = self.selectors.walk(trace, id, &mut zeta, depth, [&sides[0], &sides[1]]);
-        assert_eq!(walked[0][&public_node], public_block.1, "the public tuple's selector");
+        let walked = [0, 1].map(|side| {
+            self.selectors
+                .walk(trace, id, &mut zeta, depth, side as u64, &sides[side], &[])
+        });
+        assert_eq!(walked[0][&public_node].1, public_block.1, "the public tuple's selector");
         row.set(&c.public_node, gpow(public_node).0);
         row.set_ext(&c.public_selector, public_block.1);
         let flushes: Vec<FlushAt> = (handed.iter().zip(&native_leaves).enumerate())
             .map(|(at, (&handed, &(table, pull, gated, native)))| {
                 let leaf = handed + if gated { E::ONE } else { beta };
                 assert_eq!(leaf, native, "flush {at}: its leaf at the point");
-                let selector = walked[usize::from(pull)][&block_nodes[at]];
+                let (level, selector) = walked[usize::from(pull)][&block_nodes[at]];
                 assert_eq!(selector, selectors[at], "flush {at}: its block's selector");
+                assert_eq!(level, zeta.below(heights[table]), "flush {at}: its block's level");
                 FlushAt {
                     table,
                     pull,
@@ -1518,6 +1580,8 @@ impl Node {
             gpow(keccak_end.point_exponent + short as u64).0,
             &mut evaluations,
             script.outputs_at,
+            &mut relay,
+            heights[child.circuit.keccak.table],
         );
         assert_eq!(opened.first_value, first.first_value, "the first claim's value");
         row.set(&c.sid_openings, sponge.sid());
@@ -1571,6 +1635,98 @@ impl Node {
         );
         row.set_ext(&c.keccak_word, opened.word);
         row.set_ext(&c.stacked, stacked);
+        // The stacked columns' weights at the point WHIR ends on, under the same powers: a run a table, then the
+        // two runs of the Keccak table's columns in the Keccak states' slots.
+        let keccak_table = child.circuit.keccak.table;
+        assert_eq!(keccak_table + 1, heights.len(), "the Keccak table is the child's last");
+        assert!(
+            own_columns[keccak_table].is_empty(),
+            "the Keccak table's columns ride the states' slots"
+        );
+        let lanes = STATE_LANES as u64;
+        let spare_from = verifier::layout::QKECCAK_SLOTS as u64;
+        for (j, cell) in c.states_slots.iter().enumerate() {
+            row.set(cell, gpow(states_node << (j + 1)).0);
+        }
+        let mut runs: Vec<Run> = (heights.iter().zip(&stack_nodes))
+            .map(|(&height, nodes)| Run {
+                height,
+                first: nodes[0][0],
+                past: nodes[1][0],
+            })
+            .collect();
+        for (first, past) in [(0, lanes), (spare_from, spare_from + self.spare as u64)] {
+            runs.push(Run {
+                height: heights[keccak_table],
+                first: slots_first + first,
+                past: slots_first + past,
+            });
+        }
+        let planned: Vec<(Run, Vec<columns::Step>, Vec<u64>)> = (runs.iter())
+            .map(|run| {
+                let (steps, taken) = columns::plan(run);
+                (*run, steps, taken)
+            })
+            .collect();
+        let taken: Vec<u64> = planned.iter().flat_map(|(_, _, taken)| taken.iter().copied()).collect();
+        let stack_selectors =
+            self.selectors
+                .walk(trace, id, &mut relay, stack_log, STACK_SIDE.0, &taken, &[states_node]);
+        row.set_ext(&c.states_selector, stack_selectors[&states_node].1);
+        let steps: Vec<(Run, Vec<columns::Step>)> = planned.into_iter().map(|(run, steps, _)| (run, steps)).collect();
+        row.set(&c.entries[26], gpow(trace.len(self.columns.table) as u64).0);
+        row.set(
+            &c.weights_rows,
+            gpow(steps.iter().map(|(_, steps)| steps.len() as u64).sum()).0,
+        );
+        let (claims_power, columns_weight) =
+            self.columns
+                .walk(trace, id, &steps, gamma, &mut relay, &mut sames, &|node| {
+                    stack_selectors[&node]
+                });
+        row.set_ext(&c.claims_power, claims_power);
+        row.set_ext(&c.columns_weight, columns_weight);
+        // The native weights, a claim a column in the stack: `eq` of the column's point in the stack and the point
+        // WHIR ends on, under the claim's power.
+        let table_point: Vec<E> = challenges.values.iter().rev().copied().collect();
+        let (mut power, mut native) = (gamma, E::ZERO);
+        for (t, columns) in layout.placements.iter().enumerate() {
+            for placement in columns.iter().flatten() {
+                let at = placement.stack_point(&table_point[..heights[t]], stack_log);
+                native += power * verifier::eq_eval(&at, &rotated);
+                power *= gamma;
+            }
+        }
+        assert_eq!(columns_weight, native, "the stacked columns' batched weight");
+        assert_eq!(claims_power, power, "the power of the claim past the columns");
+        // The whole batched weight: the ring switch's claim and the word's under the Keccak states' selector, the
+        // columns', and the out-of-domain claim's last.
+        let states_selector = stack_selectors[&states_node].1;
+        assert_eq!(
+            states_selector,
+            layout.keccak.0.eq_above(&rotated),
+            "the Keccak states' selector"
+        );
+        let (_, keccak_same_reads, keccak_same) = sames.read(heights[keccak_table]);
+        let ood_weight = E {
+            c0: row.get(&c.ood_weight.0),
+            c1: row.get(&c.ood_weight.1),
+        };
+        let word_weight = keccak_same * opened.word_same;
+        let claims_tail = claims_power * (states_selector * word_weight + gamma * ood_weight);
+        row.set_ext(&c.word_same, opened.word_same);
+        row.set_ext(&c.keccak_same, keccak_same);
+        row.set(&c.keccak_same_reads, keccak_same_reads);
+        row.set_ext(&c.word_weight, word_weight);
+        row.set_ext(&c.word_placed, states_selector * word_weight);
+        row.set_ext(&c.ring_placed, states_selector * ring_weight);
+        row.set_ext(&c.ood_scaled, gamma * ood_weight);
+        row.set_ext(&c.claims_tail, claims_tail);
+        assert_eq!(
+            states_selector * ring_weight + columns_weight + claims_tail,
+            read.whir_weight,
+            "the stacked claims' batched weight"
+        );
         assert_eq!(
             ring_target + gamma * stacked,
             read.whir_target,
@@ -1607,7 +1763,7 @@ impl Node {
         self.evals.close(trace, &evaluations, first_evaluation);
         self.sink.close(trace, &challenges, first_challenge);
         self.sink.close(trace, &zeta, first_zeta);
-        self.table_weights.close(trace, &by_height, first_weight);
+        self.table_weights.close(trace, &by_height, &sames, first_weight);
         row.set(&c.sid_end, sponge.sid());
         row.set(&c.cid_end, sponge.cid());
         tr.finish(trace, &sponge);
@@ -1881,6 +2037,7 @@ impl Child {
         requests: &mut Requests,
         rows: Count,
         log_inv_rate: usize,
+        spare: usize,
     ) -> Self {
         let base_req = requests.take();
         let mut t = TableBuilder::new("node child", rows);
@@ -1911,7 +2068,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 26] = t.committed_array("entry");
+        let entries: [Expr; 27] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -1980,6 +2137,17 @@ impl Child {
         let scans_count = t.committed("padding sums");
         let public_node = t.committed("public node");
         let states_node = t.committed("states node");
+        let states_slots: [Expr; SLOT_BITS] = t.committed_array("states slots");
+        let weights_rows = t.committed("column weights");
+        let [states_selector, claims_power, columns_weight, word_same, keccak_same] = [
+            "states selector",
+            "claims power",
+            "columns weight",
+            "word same",
+            "keccak same",
+        ]
+        .map(|name| Ext::committed(&mut t, name));
+        let keccak_same_reads = t.committed("keccak same reads");
         let public_selector = Ext::committed(&mut t, "public selector");
         let public_weights: [Ext; 4] =
             std::array::from_fn(|j| Ext::committed(&mut t, &format!("public weight {}", j + 1)));
@@ -2244,6 +2412,8 @@ impl Child {
                 &base * gpow(ZETA),
                 &(&base * &table_rounds) * gpow(TABLE_CHALLENGES - 1),
                 &base * gpow(WEIGHTS),
+                base.clone(),
+                &base * gpow(SAMES),
             ),
         );
         t.pull("child: table weights return", vec![c(bus.tw_ret), id.clone()]);
@@ -2404,6 +2574,90 @@ impl Child {
             "child: keccak states' node",
             Order::public(bus, &id, &Expr::one(), &states_node),
         );
+        // The stacked columns' weights at the point WHIR ends on, batched as their claims are. The stack's tree is
+        // walked from its root over that point, whose last coordinate is the root's variable. A table's columns are
+        // a run its row of the shape gives; the Keccak table's ride slots of the Keccak states' block, the states'
+        // lanes the first 25 and its committed columns from the 50th on, which are two runs after the tables'.
+        t.push(
+            "child: stack's root",
+            Selectors::node(
+                bus,
+                &id,
+                &c(STACK_SIDE),
+                &c(gpow(1)),
+                &(&base * &stack),
+                &Ext::base(&Expr::one()),
+            ),
+        );
+        t.pull(
+            "child: keccak states' selector",
+            Selectors::shown(bus, &id, &c(STACK_SIDE), &states_node, &states_selector),
+        );
+        for (j, slot) in states_slots.iter().enumerate() {
+            let before = if j == 0 { &states_node } else { &states_slots[j - 1] };
+            t.constrain(&(slot + &(before * before)));
+        }
+        let slots = &states_slots[SLOT_BITS - 1];
+        let lanes = STATE_LANES as u64;
+        let spare_from = verifier::layout::QKECCAK_SLOTS as u64;
+        for (number, (first, past)) in [(0, lanes), (spare_from, spare_from + spare as u64)]
+            .into_iter()
+            .enumerate()
+        {
+            t.push(
+                "child: a run of the keccak states' slots",
+                Columns::run(
+                    bus,
+                    &id,
+                    &tables_count * gpow(number as u64),
+                    keccak_height.clone(),
+                    &(slots * gpow(first)),
+                    &(slots * gpow(past)),
+                ),
+            );
+        }
+        let [weights_places, weights_values] = Columns::call(
+            bus,
+            &entries[26],
+            &id,
+            weights_rows.clone(),
+            &gamma,
+            base.clone(),
+            &base * gpow(SAMES),
+        );
+        t.push("child: column weights", weights_places);
+        t.push("child: column weights' values", weights_values);
+        t.pull(
+            "child: column weights return",
+            Columns::returned(bus, &id, &claims_power, &columns_weight),
+        );
+        // The stacked claims' batched weight at the point WHIR ends on, which its last check takes: the ring
+        // switch's under the Keccak states' selector; the columns'; then, under the power past the columns, the
+        // word's, `eq` of its point and that point under the states' selector, and the out-of-domain claim's under
+        // one power more.
+        let same_at = &(&base * &keccak_height) * gpow(SAMES);
+        t.pull(
+            "child: keccak table's eq",
+            Relay::at(bus, &same_at, keccak_same_reads.clone(), &keccak_same),
+        );
+        t.push(
+            "child: keccak table's eq back",
+            Relay::at(bus, &same_at, &keccak_same_reads * gpow(1), &keccak_same),
+        );
+        let word_weight = define(&mut t, "word weight", &keccak_same.times(&word_same));
+        let word_placed = define(&mut t, "word placed", &states_selector.times(&word_weight));
+        let ring_placed = define(&mut t, "ring placed", &states_selector.times(&ring_weight));
+        let ood_scaled = define(&mut t, "ood scaled", &gamma.times(&ood_weight));
+        let claims_tail = define(
+            &mut t,
+            "claims tail",
+            &claims_power.times(&word_placed.plus(&ood_scaled)),
+        );
+        assert_eq(
+            &mut t,
+            &whir_weight,
+            &ring_placed.plus(&columns_weight).plus(&claims_tail),
+        );
         let top = &(&base * &depth) * gpow(ZETA - 1);
         for side in [Expr::zero(), Expr::one()] {
             t.push(
@@ -2550,11 +2804,20 @@ impl Child {
                 &keccak_point * &short,
                 outputs_at.clone(),
                 &short * pack,
+                &base * &keccak_height,
             ),
         );
         t.pull(
             "child: keccak openings return",
-            KeccakOpenings::returned(bus, &id, &sid_openings, &cid_openings, &keccak_value, &keccak_word),
+            KeccakOpenings::returned(
+                bus,
+                &id,
+                &sid_openings,
+                &cid_openings,
+                &keccak_value,
+                &keccak_word,
+                &word_same,
+            ),
         );
         // The ring switch. Its map's challenges are drawn under the batching grind, whose nonce is a scalar and whose
         // bits the stacked claims' count sets: a free value until the child's shape has its rows. The batching
@@ -2712,6 +2975,19 @@ impl Child {
             public_node,
             public_selector,
             states_node,
+            states_slots,
+            states_selector,
+            weights_rows,
+            claims_power,
+            columns_weight,
+            word_same,
+            keccak_same,
+            keccak_same_reads,
+            word_weight,
+            word_placed,
+            ring_placed,
+            ood_scaled,
+            claims_tail,
             public_weights,
             public_reads,
             public_fingerprint,

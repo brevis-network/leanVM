@@ -8,6 +8,10 @@
 //! from it on comes back up them, and their product is the weight of a table as high as the row's index.
 //! The row puts it on the relay channel, by that height, where the shape's rows read their tables': the last row
 //! also puts the weight of a table as high as the sumcheck has rounds.
+//!
+//! The rows carry a second product down, for the child's one opening: a stacked column's claim weighs the point
+//! WHIR ends on, `x`, by `eq` of the sumcheck's point and `x` on the variables of the column's table, then by its
+//! block's selector. `prod_(v < h) (1 + p_v + x_v)` goes on the relay channel too, by the height `h`.
 
 use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
 use verifier::{E, K};
@@ -42,6 +46,17 @@ pub struct TableWeights {
     after_next: Ext,
     after: Ext,
     weight: Ext,
+    /// The point WHIR ends on: where the row's coordinate is on the relay channel, how often it was read, and its
+    /// value. Then `eq` of the two points up to the row's variable, with it, where the first goes on the channel,
+    /// and how often it, and on the last row the second, is read there.
+    end_id: Expr,
+    end_reads: Expr,
+    end: Ext,
+    same: Ext,
+    same_next: Ext,
+    same_id: Expr,
+    same_reads: Expr,
+    same_top_reads: Expr,
 }
 
 impl TableWeights {
@@ -75,6 +90,11 @@ impl TableWeights {
         let [cont, last, later] = ["cont", "last", "later"].map(|name| t.boolean(name));
         let [zeta, point, before, after_next] =
             ["zeta", "point", "before", "after next"].map(|name| Ext::committed(&mut t, name));
+        let [end_id, end_reads, same_id, same_reads, same_top_reads] =
+            ["end id", "end reads", "same id", "same reads", "same top reads"].map(|name| t.committed(name));
+        let [end, same] = ["end", "same"].map(|name| Ext::committed(&mut t, name));
+        let same_next = define(&mut t, "same'", &same.times(&Ext::base(&act).plus(&point).plus(&end)));
+        t.constrain(&(&cont * &same_top_reads));
         let factor = Ext::base(&act).plus(&zeta).plus(&point);
         let before_next = define(&mut t, "before'", &before.times(&factor));
         let after = define(&mut t, "after", &point.times(&after_next));
@@ -90,11 +110,12 @@ impl TableWeights {
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
         let previous_id = t.structure("previous id", row_ids(u64::MAX - 1, 1));
-        let state = |id: Expr, cnt: Expr, later: Expr, ids: [Expr; 3], before: &Ext| {
+        let state = |id: Expr, cnt: Expr, later: Expr, ids: [Expr; 5], before: &Ext, same: &Ext| {
             [
                 vec![c(bus.tw_wire), id, ret.clone(), cnt, act.clone(), later],
                 ids.to_vec(),
                 before.coords().to_vec(),
+                same.coords().to_vec(),
             ]
             .concat()
         };
@@ -104,8 +125,15 @@ impl TableWeights {
                 id.clone(),
                 cnt.clone(),
                 later.clone(),
-                [zeta_id.clone(), point_id.clone(), weight_id.clone()],
+                [
+                    zeta_id.clone(),
+                    point_id.clone(),
+                    weight_id.clone(),
+                    end_id.clone(),
+                    same_id.clone(),
+                ],
                 &before,
+                &same,
             ),
         );
         // The sumcheck's point is its challenges from the last to the first: the rows go down its identifiers.
@@ -116,14 +144,22 @@ impl TableWeights {
                 next_id,
                 &cnt * g_inv(),
                 Expr::one(),
-                [&zeta_id * gpow(1), &point_id * g_inv(), &weight_id * gpow(1)],
+                [
+                    &zeta_id * gpow(1),
+                    &point_id * g_inv(),
+                    &weight_id * gpow(1),
+                    &end_id * gpow(1),
+                    &same_id * gpow(1),
+                ],
                 &before_next,
+                &same_next,
             ),
             Some(&cont),
         );
         for (label, at, reads, value) in [
             ("zeta", &zeta_id, &zeta_reads, &zeta),
             ("point", &point_id, &point_reads, &point),
+            ("end", &end_id, &end_reads, &end),
         ] {
             t.pull(
                 format!("table weights: {label}"),
@@ -166,6 +202,25 @@ impl TableWeights {
             Relay::at(bus, &top_id, top_reads.clone(), &before_next),
             Some(&last),
         );
+        // The row is where `eq` of the two points up to its variable is from, and the last where the whole is.
+        t.push("table weights: same out", Relay::at(bus, &same_id, Expr::one(), &same));
+        t.pull(
+            "table weights: same back",
+            Relay::at(bus, &same_id, same_reads.clone(), &same),
+        );
+        let same_top = &same_id * gpow(1);
+        t.flush(
+            Direction::Push,
+            "table weights: same top out".into(),
+            Relay::at(bus, &same_top, Expr::one(), &same_next),
+            Some(&last),
+        );
+        t.flush(
+            Direction::Pull,
+            "table weights: same top back".into(),
+            Relay::at(bus, &same_top, same_top_reads.clone(), &same_next),
+            Some(&last),
+        );
         t.flush(
             Direction::Push,
             "table weights: return".into(),
@@ -196,12 +251,21 @@ impl TableWeights {
             after_next,
             after,
             weight,
+            end_id,
+            end_reads,
+            end,
+            same,
+            same_next,
+            same_id,
+            same_reads,
+            same_top_reads,
         }
     }
 
     /// The tuple that calls the table at row `entry` for the caller `ret`, over `rounds` variables: `zeta_id` is the
     /// relay identifier of the first coordinate of the bus's point, `point_id` that of the sumcheck's last challenge,
-    /// and `weight_id` that of the weight of a table of height zero.
+    /// `weight_id` that of the weight of a table of height zero, `end_id` that of the first coordinate of the point
+    /// WHIR ends on, and `same_id` that of `eq` of the two points on no variable.
     #[allow(clippy::too_many_arguments)]
     pub fn call(
         bus: &Bus,
@@ -211,6 +275,8 @@ impl TableWeights {
         zeta_id: Expr,
         point_id: Expr,
         weight_id: Expr,
+        end_id: Expr,
+        same_id: Expr,
     ) -> Vec<Expr> {
         vec![
             Expr::constant(bus.tw_wire),
@@ -222,22 +288,31 @@ impl TableWeights {
             zeta_id,
             point_id,
             weight_id,
+            end_id,
+            same_id,
+            Expr::one(),
+            Expr::zero(),
             Expr::one(),
             Expr::zero(),
         ]
     }
 
-    /// Walk a child's rows for the caller `ret`: `zeta` is the bus's point and `challenges` the table sumcheck's, in
-    /// the order drawn, both on the relay channel. Returns the weights by height, from zero to the rounds, on the
-    /// relay channel from the identifier of exponent `weights_at` on.
+    /// Walk a child's rows for the caller `ret`: `zeta` is the bus's point, `challenges` the table sumcheck's, in
+    /// the order drawn, and `end` the point WHIR ends on, all on the relay channel. Returns the weights by height,
+    /// from zero to the rounds, on the relay channel from the identifier of exponent `weights_at` on, and `eq` of
+    /// the sumcheck's point and WHIR's by height, from `same_at` on.
     pub fn walk(
         &self,
         trace: &mut Trace,
         ret: u64,
         zeta: &mut Relay,
         challenges: &mut Relay,
+        end: &mut Relay,
         weights_at: u64,
-    ) -> Relay {
+        same_at: u64,
+    ) -> (Relay, Relay) {
+        let mut same = E::ONE;
+        let mut sames = Vec::with_capacity(challenges.values.len() + 1);
         let rounds = challenges.values.len();
         // The point is the challenges from the last to the first.
         let point: Vec<E> = challenges.values.iter().rev().copied().collect();
@@ -273,23 +348,33 @@ impl TableWeights {
             row.set_ext(&self.weight, before * after[v]);
             before *= E::ONE + z + p;
             row.set_ext(&self.before_next, before);
+            let (end_id, end_reads, x) = end.read(v);
+            row.set(&self.end_id, end_id);
+            row.set(&self.end_reads, end_reads);
+            row.set_ext(&self.end, x);
+            row.set(&self.same_id, gpow(same_at + v as u64).0);
+            row.set_ext(&self.same, same);
+            sames.push(same);
+            same *= E::ONE + p + x;
+            row.set_ext(&self.same_next, same);
             trace.push(self.table, row);
         }
         weights.push(before);
-        Relay::new(weights_at, weights)
+        sames.push(same);
+        (Relay::new(weights_at, weights), Relay::new(same_at, sames))
     }
 
-    /// Close the weights once every reader has read: the rows, the first at `first_row`, take theirs back under the
-    /// counts their readers left.
-    pub fn close(&self, trace: &mut Trace, weights: &Relay, first_row: usize) {
+    /// Close the weights and the `eq`s once every reader has read: the rows, the first at `first_row`, take theirs
+    /// back under the counts their readers left.
+    pub fn close(&self, trace: &mut Trace, weights: &Relay, sames: &Relay, first_row: usize) {
         let rounds = weights.values.len() - 1;
         for v in 0..rounds {
-            trace
-                .row_mut(self.table, first_row + v)
-                .set(&self.weight_reads, weights.left(v));
+            let row = trace.row_mut(self.table, first_row + v);
+            row.set(&self.weight_reads, weights.left(v));
+            row.set(&self.same_reads, sames.left(v));
         }
-        trace
-            .row_mut(self.table, first_row + rounds - 1)
-            .set(&self.top_reads, weights.left(rounds));
+        let row = trace.row_mut(self.table, first_row + rounds - 1);
+        row.set(&self.top_reads, weights.left(rounds));
+        row.set(&self.same_top_reads, sames.left(rounds));
     }
 }

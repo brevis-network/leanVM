@@ -17,6 +17,7 @@ use verifier::{K, MAX_TABLE_LOG};
 
 use verifier::E;
 
+use super::columns::Columns;
 use super::ext::{Ext, assert_eq, define};
 use super::flushes::Flushes;
 use super::interp::Program;
@@ -249,6 +250,18 @@ impl Shape {
             "shape: table's forms".into(),
             Flushes::forms(bus, &ret, index.clone(), &pushed, &pulled, &nodes_past),
             Some(&flushed),
+        );
+        // The table's columns in the stack are a run of the rows that weigh the stacked claims.
+        t.push(
+            "shape: table's columns' run",
+            Columns::run(
+                bus,
+                &ret,
+                index.clone(),
+                power(&act, &height),
+                &stack_nodes[0],
+                &stack_nodes[1],
+            ),
         );
         // The table's rows less one and its height, on the relay channel by the table's index.
         let own = &shapes_id * &index;

@@ -50,8 +50,9 @@ const _: () = assert!(2 * LANES <= 1 << SLOT_BITS && 1 << PACK_BITS == verifier:
 #[derive(Clone, Debug)]
 pub struct Opened {
     pub first_value: E,
-    /// The committed outputs' word.
+    /// The committed outputs' word, and `eq` of the slots' coordinates its opening drew and the point WHIR ends on.
     pub word: E,
+    pub word_same: E,
     pub slices: Vec<E>,
     pub slices_id: u64,
     pub low: Vec<E>,
@@ -77,6 +78,13 @@ pub struct KeccakOpenings {
     counters: [[Expr; 2]; 3],
     slot_first: Vec<Ext>,
     word: Ext,
+    /// The word's claim in the child's one opening weighs the point WHIR ends on by `eq` of the word's point and
+    /// it. On the slots' variables: where that point's coordinates are on the relay channel, how often each was
+    /// read, the coordinates, and `eq` up to each.
+    end_at: Expr,
+    end_reads: Vec<Expr>,
+    end_coords: Vec<Ext>,
+    word_same: Vec<Ext>,
     kernel_first: Vec<Ext>,
     lanes_first: Vec<Ext>,
     sigma_first: Ext,
@@ -120,6 +128,15 @@ impl KeccakOpenings {
         let counters: [[Expr; 2]; 3] =
             std::array::from_fn(|k| [t.committed(format!("sid {k}")), t.committed(format!("cid {k}"))]);
         let slot_first = cells(&mut t, "first slot", SLOT_BITS);
+        let end_at = t.committed("end at");
+        let end_reads: Vec<Expr> = (0..SLOT_BITS).map(|j| t.committed(format!("end reads {j}"))).collect();
+        let end_coords = cells(&mut t, "end", SLOT_BITS);
+        let mut word_same: Vec<Ext> = Vec::with_capacity(SLOT_BITS);
+        for j in 0..SLOT_BITS {
+            let factor = Ext::base(&act).plus(&slot_first[j]).plus(&end_coords[j]);
+            let so_far = word_same.last().map_or(factor.clone(), |before| before.times(&factor));
+            word_same.push(define(&mut t, &format!("word same {j}"), &so_far));
+        }
         let lanes_first = cells(&mut t, "first lane", LANES);
         let low = cells(&mut t, "low", PACK_BITS);
         let slot = cells(&mut t, "slot", SLOT_BITS);
@@ -211,10 +228,27 @@ impl KeccakOpenings {
                 vec![c(bus.ko_wire), id.clone(), ret.clone(), sid.clone(), cid.clone()],
                 committed.coords().to_vec(),
                 value.coords().to_vec(),
-                vec![last_id.clone(), out_id.clone(), slot_index.clone(), act.clone()],
+                vec![
+                    last_id.clone(),
+                    out_id.clone(),
+                    slot_index.clone(),
+                    act.clone(),
+                    end_at.clone(),
+                ],
             ]
             .concat(),
         );
+        for (j, (reads, coordinate)) in end_reads.iter().zip(&end_coords).enumerate() {
+            let at = &end_at * gpow(j as u64);
+            t.pull(
+                format!("keccak openings: end {j}"),
+                super::Relay::at(bus, &at, reads.clone(), coordinate),
+            );
+            t.push(
+                format!("keccak openings: end {j} back"),
+                super::Relay::at(bus, &at, reads * gpow(1), coordinate),
+            );
+        }
         // The inputs' opening leaves the point the ring switch weighs its claim at: the pack's coordinates, the
         // last claim's own, the slots'. The row hands on the first and the last run, which it holds.
         for (i, coordinate) in low.iter().enumerate() {
@@ -334,6 +368,8 @@ impl KeccakOpenings {
                 first_value.1.clone(),
                 word.0.clone(),
                 word.1.clone(),
+                word_same[SLOT_BITS - 1].0.clone(),
+                word_same[SLOT_BITS - 1].1.clone(),
             ],
         );
         let table = tables.len();
@@ -354,6 +390,10 @@ impl KeccakOpenings {
             counters,
             slot_first,
             word,
+            end_at,
+            end_reads,
+            end_coords,
+            word_same,
             kernel_first,
             lanes_first,
             sigma_first,
@@ -383,7 +423,8 @@ impl KeccakOpenings {
 
     /// The tuple that calls a child's row at `entry`: the counters, the scalar the first claim added, the last
     /// claim's value, the identifier of the last coordinate of its point, the identifier of the first of the output
-    /// lanes' evaluations, and where the slots' coordinates start in the ring switch's point.
+    /// lanes' evaluations, where the slots' coordinates start in the ring switch's point, and where the slots'
+    /// variables of the point WHIR ends on are on the relay channel.
     #[allow(clippy::too_many_arguments)]
     pub fn call(
         bus: &Bus,
@@ -396,31 +437,43 @@ impl KeccakOpenings {
         last_id: Expr,
         out_id: Expr,
         slot_index: Expr,
+        end_at: Expr,
     ) -> Vec<Expr> {
         [
             vec![Expr::constant(bus.ko_wire), entry.clone(), ret.clone(), sid, cid],
             committed.coords().to_vec(),
             value.coords().to_vec(),
-            vec![last_id, out_id, slot_index, Expr::one()],
+            vec![last_id, out_id, slot_index, Expr::one(), end_at],
         ]
         .concat()
     }
 
-    /// The tuple the row returns to the caller `ret`: the counters past the openings, the first claim's value, and
-    /// the committed outputs' word, which is a claim of the child's one opening.
-    pub fn returned(bus: &Bus, ret: &Expr, sid: &Expr, cid: &Expr, first_value: &Ext, word: &Ext) -> Vec<Expr> {
+    /// The tuple the row returns to the caller `ret`: the counters past the openings, the first claim's value, the
+    /// committed outputs' word, which is a claim of the child's one opening, and `eq` of the word's point and the
+    /// point WHIR ends on, on the slots' variables.
+    pub fn returned(
+        bus: &Bus,
+        ret: &Expr,
+        sid: &Expr,
+        cid: &Expr,
+        first_value: &Ext,
+        word: &Ext,
+        word_same: &Ext,
+    ) -> Vec<Expr> {
         [
             vec![Expr::constant(bus.ko_ret), ret.clone(), sid.clone(), cid.clone()],
             first_value.coords().to_vec(),
             word.coords().to_vec(),
+            word_same.coords().to_vec(),
         ]
         .concat()
     }
 
     /// Walk a child's two openings for the caller `ret`, over the scalars `next` gives: `committed` is the scalar
     /// the first claim added, `first` its bit weights and `sigma_first` its segment's coordinate, `end` what the
-    /// layers left, `last_id` the identifier of the last coordinate of the last claim's point, and `evaluations` the
-    /// child's evaluations on the relay channel, the output lanes' from index `outputs_at` on.
+    /// layers left, `last_id` the identifier of the last coordinate of the last claim's point, `evaluations` the
+    /// child's evaluations on the relay channel, the output lanes' from index `outputs_at` on, and `whir` the point
+    /// WHIR ends on there, the slots' variables from `slots_at` on.
     /// Returns what the openings leave.
     ///
     /// # Panics
@@ -443,6 +496,8 @@ impl KeccakOpenings {
         last_id: u64,
         evaluations: &mut super::Relay,
         outputs_at: usize,
+        whir: &mut super::Relay,
+        slots_at: usize,
     ) -> Opened {
         let z = trace.len(self.table) as u64;
         let mut row = trace.row(self.table);
@@ -483,6 +538,16 @@ impl KeccakOpenings {
         let weight_first = (E::ONE + sigma_first) * dot_first;
         assert_eq!(weight_first * word, after, "the outputs' opening");
         set(&mut row, &self.slot_first, &slot);
+        // The word's claim in the child's one opening: `eq` of its slots and the point WHIR ends on.
+        row.set(&self.end_at, whir.id(slots_at));
+        let mut word_same = E::ONE;
+        for (j, &coordinate) in slot.iter().enumerate() {
+            let (_, reads, x) = whir.read(slots_at + j);
+            word_same *= E::ONE + coordinate + x;
+            row.set(&self.end_reads[j], reads);
+            row.set_ext(&self.end_coords[j], x);
+            row.set_ext(&self.word_same[j], word_same);
+        }
         set(&mut row, &self.kernel_first, &kernel_first);
         set(&mut row, &self.lanes_first, lanes_first);
         row.set_ext(&self.word, word);
@@ -567,6 +632,7 @@ impl KeccakOpenings {
         Opened {
             first_value,
             word,
+            word_same,
             slices,
             slices_id,
             low,
