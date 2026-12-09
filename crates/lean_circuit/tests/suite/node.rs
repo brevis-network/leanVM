@@ -159,6 +159,50 @@ fn node_cost() {
             "  committed cells {total}, Keccak calls {}",
             instance.witness.keccak.len()
         );
+        // What a parent that verifies this proof evaluates: every column's value, and every constraint's and flush
+        // coordinate's terms on them.
+        if n == 1300 {
+            use std::collections::BTreeSet;
+            use verifier::circuit::Monomial;
+            let (mut columns, mut constraints, mut terms, mut products, mut pairs, mut flush_terms) =
+                (0, 0, 0, 0, 0, 0);
+            for table in &instance.circuit.tables {
+                let mut distinct = BTreeSet::new();
+                let mut own = (0, 0);
+                for constraint in &table.constraints {
+                    for (monomial, _) in constraint.terms() {
+                        own.0 += 1;
+                        if let Monomial::Quadratic(a, b) = *monomial {
+                            own.1 += 1;
+                            distinct.insert((a.min(b), a.max(b)));
+                        }
+                    }
+                }
+                let in_flushes: usize = (table.flushes.iter())
+                    .flat_map(|flush| &flush.coords)
+                    .map(|coord| coord.terms().len())
+                    .sum();
+                println!(
+                    "  {:<28} columns {:>4}  constraints {:>4}  terms {:>6}  products {:>6}  distinct {:>6}  flush terms {:>5}",
+                    table.name,
+                    table.columns.len(),
+                    table.constraints.len(),
+                    own.0,
+                    own.1,
+                    distinct.len(),
+                    in_flushes
+                );
+                columns += table.columns.len();
+                constraints += table.constraints.len();
+                terms += own.0;
+                products += own.1;
+                pairs += distinct.len();
+                flush_terms += in_flushes;
+            }
+            println!(
+                "  the kind: {columns} columns, {constraints} constraints of {terms} terms, {products} of them products of {pairs} distinct pairs; {flush_terms} terms in flushes"
+            );
+        }
         let started = std::time::Instant::now();
         let (proof, stats) = prove_kind(
             iv,
