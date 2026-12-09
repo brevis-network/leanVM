@@ -20,10 +20,12 @@ mod gkr;
 mod interp;
 mod keccak;
 mod openings;
+mod order;
 mod ring;
 mod ring_weight;
 mod rounds;
 mod script;
+mod selectors;
 mod shape;
 mod table_weights;
 mod transcript;
@@ -47,10 +49,12 @@ use self::gkr::{Layers, Rounds};
 use self::interp::Program;
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
 use self::openings::KeccakOpenings;
+use self::order::Order;
 use self::ring::Ring;
 use self::ring_weight::RingWeight;
 use self::rounds::Plain;
 use self::script::Script;
+use self::selectors::Selectors;
 use self::shape::{Shape, TableShape};
 use self::table_weights::TableWeights;
 use self::transcript::{Grind, Sponge, Tr};
@@ -123,6 +127,11 @@ impl Relay {
     /// The identifier of coordinate `j`, or the one it would have past the point's last.
     fn id(&self, j: usize) -> u64 {
         gpow(self.from + j as u64).0
+    }
+
+    /// The identifier before coordinate `j`'s: the one before the point's first, for `j` zero.
+    fn below(&self, j: usize) -> u64 {
+        gpow(self.from + j as u64 - 1).0
     }
 
     /// The count coordinate `j` is left under: the one the row it is of takes it back under.
@@ -235,6 +244,14 @@ pub struct Bus {
     fl_wire: K,
     fl_ret: K,
     fl_forms: K,
+    fl_first: K,
+    /// The order of a child's blocks: its rows' state and return, a table's nodes, and the public tuple's.
+    od_wire: K,
+    od_ret: K,
+    od_table: K,
+    od_public: K,
+    /// A node of a bus's tree, with its selector.
+    sl_node: K,
     /// A value rows read as often as they ask: a reader takes the tuple under a count and puts it back under the
     /// next, and the row the value is of puts it under no count and takes it back under the last.
     relay: K,
@@ -396,7 +413,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 21],
+    entries: [Expr; 22],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -441,6 +458,9 @@ struct Child {
     /// How many flushes the child has, and how many steps the program of their leaves.
     flushes: Expr,
     leaf_program: Expr,
+    /// The public tuple's block in the push side's tree: its node, as a power of `g`, and its selector.
+    public_node: Expr,
+    public_selector: Ext,
     /// `beta`, where the row reads it to put one more than it beside the evaluations, and how often that is read.
     beta: Ext,
     beta_at: Expr,
@@ -508,6 +528,8 @@ pub struct Node {
     flushes: Flushes,
     leaves: Program,
     table_weights: TableWeights,
+    order: Order,
+    selectors: Selectors,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -606,6 +628,12 @@ impl Node {
             fl_wire: fresh(),
             fl_ret: fresh(),
             fl_forms: fresh(),
+            fl_first: fresh(),
+            od_wire: fresh(),
+            od_ret: fresh(),
+            od_table: fresh(),
+            od_public: fresh(),
+            sl_node: fresh(),
             relay: fresh(),
             eq_wire: fresh(),
             eq_ret: fresh(),
@@ -666,6 +694,8 @@ impl Node {
         let flushes = Flushes::build(&mut tables, &bus, rows(27));
         let leaves = Program::build(&mut tables, &bus, rows(28), true);
         let table_weights = TableWeights::build(&mut tables, &bus, rows(29));
+        let order = Order::build(&mut tables, &bus, rows(30));
+        let selectors = Selectors::build(&mut tables, &bus, rows(31));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -673,7 +703,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 30,
+            params: 32,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -708,6 +738,8 @@ impl Node {
             flushes,
             leaves,
             table_weights,
+            order,
+            selectors,
         }
     }
 
@@ -755,6 +787,8 @@ impl Node {
             self.flushes.table,
             self.leaves.table,
             self.table_weights.table,
+            self.order.table,
+            self.selectors.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -1016,8 +1050,17 @@ impl Node {
         }
         // Each flush's block in its side's tree, the largest first, and its selector: `eq` of the block's place and
         // the bus's point past the block's variables. The push side's first block is the public tuple's.
+        // A block's node in its tree's heap is its place under the root's leading one.
         let heights: Vec<usize> = shapes.iter().map(|shape| shape.log_height).collect();
+        assert_eq!(end.point.len(), depth, "the bus's point is as long as the bus is deep");
+        let selector_at = |place: u64, size: usize| {
+            (end.point[size..].iter().enumerate()).fold(E::ONE, |product, (bit, &zeta)| {
+                product * if place >> bit & 1 == 1 { zeta } else { E::ONE + zeta }
+            })
+        };
         let mut selectors = vec![E::ZERO; native_leaves.len()];
+        let mut block_nodes = vec![0u64; native_leaves.len()];
+        let mut public_block = (0u64, E::ZERO);
         for side in [false, true] {
             let own: Vec<usize> = (0..native_leaves.len())
                 .filter(|&f| native_leaves[f].1 == side)
@@ -1025,12 +1068,14 @@ impl Node {
             let mut sizes: Vec<usize> = if side { Vec::new() } else { vec![0] };
             sizes.extend(own.iter().map(|&f| heights[native_leaves[f].0]));
             let (offsets, _) = verifier::stack_offsets(&sizes);
+            if !side {
+                public_block = ((1 << depth) + offsets[0], selector_at(offsets[0], 0));
+            }
             for (b, &f) in own.iter().enumerate() {
                 let b = b + usize::from(!side);
                 let place = offsets[b] >> sizes[b];
-                selectors[f] = (end.point[sizes[b]..].iter().enumerate()).fold(E::ONE, |product, (bit, &zeta)| {
-                    product * if place >> bit & 1 == 1 { zeta } else { E::ONE + zeta }
-                });
+                selectors[f] = selector_at(place, sizes[b]);
+                block_nodes[f] = (1 << (depth - sizes[b])) + place;
             }
         }
         // The last check, a table at a time from the last: the flushes' forms, the push side's under `xi^N` and the
@@ -1075,15 +1120,37 @@ impl Node {
         // The program hands out a leaf less its last term, the one of a gated leaf or `beta`. A flush's row weighs its
         // leaf by its block's selector, and a table's last hands the table's two sums to its row of the shape.
         assert_eq!(handed.len(), native_leaves.len(), "a leaf a flush");
-        let flushes: Vec<FlushAt> = (handed.iter().zip(&native_leaves).zip(&selectors).enumerate())
-            .map(|(at, ((&handed, &(table, pull, gated, native)), &selector))| {
+        // The blocks' nodes, by the rows that walk the tables in the trees' order, and their selectors, by the rows
+        // that walk the trees down from their roots: both are the native verifier's.
+        let mut per_table = vec![[0u64; 2]; shapes.len()];
+        for &(table, pull, _, _) in &native_leaves {
+            per_table[table][usize::from(pull)] += 1;
+        }
+        let blocks: Vec<(usize, [u64; 2])> = heights.iter().copied().zip(per_table).collect();
+        row.set(&c.entries[21], gpow(trace.len(self.order.table) as u64).0);
+        let (table_nodes, public_node) = self.order.walk(trace, id, depth, &blocks);
+        assert_eq!(public_node, public_block.0, "the public tuple's node");
+        let mut sides = [vec![public_node], Vec::new()];
+        for (f, &(_, pull, _, _)) in native_leaves.iter().enumerate() {
+            sides[usize::from(pull)].push(block_nodes[f]);
+        }
+        let walked = self.selectors.walk(trace, id, &mut zeta, depth, [&sides[0], &sides[1]]);
+        assert_eq!(walked[0][&public_node], public_block.1, "the public tuple's selector");
+        row.set(&c.public_node, gpow(public_node).0);
+        row.set_ext(&c.public_selector, public_block.1);
+        let flushes: Vec<FlushAt> = (handed.iter().zip(&native_leaves).enumerate())
+            .map(|(at, (&handed, &(table, pull, gated, native)))| {
                 let leaf = handed + if gated { E::ONE } else { beta };
                 assert_eq!(leaf, native, "flush {at}: its leaf at the point");
+                let selector = walked[usize::from(pull)][&block_nodes[at]];
+                assert_eq!(selector, selectors[at], "flush {at}: its block's selector");
                 FlushAt {
                     table,
                     pull,
                     gated,
                     leaf,
+                    node: block_nodes[at],
+                    level: zeta.below(heights[table]),
                     selector,
                 }
             })
@@ -1091,15 +1158,20 @@ impl Node {
         row.set(&c.flushes, gpow(flushes.len() as u64).0);
         row.set(&c.entries[18], gpow(trace.len(self.flushes.table) as u64).0);
         let mut table_forms = vec![None; shapes.len()];
-        for (table, sums) in self.flushes.walk(trace, id, &flushes, beta) {
+        for (table, sums) in self.flushes.walk(trace, id, &flushes, beta, &table_nodes) {
             table_forms[table] = Some(sums);
         }
         row.set(&c.entries[16], gpow(trace.len(self.shape.table) as u64).0);
-        let (greatest, read_weights, terminal) =
-            self.shape
-                .walk(trace, id, &shapes, &chain, &table_forms, &mut by_height, &mut || {
-                    specials.read(interp::XI)
-                });
+        let (greatest, read_weights, terminal) = self.shape.walk(
+            trace,
+            id,
+            &shapes,
+            &chain,
+            &table_forms,
+            &table_nodes,
+            &mut by_height,
+            &mut || specials.read(interp::XI),
+        );
         let counts: Vec<u64> = (0..interp::SPECIALS).map(|j| specials.left(j)).collect();
         row.set(&c.one_beta_reads, counts[interp::ONE_BETA]);
         self.samples.close(trace, first_sample, &counts[1..=sampled.len()]);
@@ -1597,7 +1669,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 21] = t.committed_array("entry");
+        let entries: [Expr; 22] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -1661,6 +1733,8 @@ impl Child {
         ]
         .map(|name| t.committed(name));
         let beta = Ext::committed(&mut t, "beta");
+        let public_node = t.committed("public node");
+        let public_selector = Ext::committed(&mut t, "public selector");
         let keccak_end = Ext::committed(&mut t, "keccak end");
         // The coordinates of the Keccak table's point that say which instance of a pack: the first claim's instance
         // weights are their kernel.
@@ -1974,6 +2048,34 @@ impl Child {
             Flushes::call(bus, &entries[18], &id, flushes_count.clone(), &beta),
         );
         t.pull("child: flushes return", vec![c(bus.fl_ret), id.clone()]);
+        // The blocks of the bus's two trees: the rows that order them walk the heights from the bus's depth down and
+        // the child's tables, and hand back the public tuple's node. A block's selector comes down its tree from the
+        // root, whose selector is one and which splits on the bus's last variable; the public tuple's block is one
+        // leaf of the push side's.
+        t.push(
+            "child: blocks' order",
+            Order::call(bus, &entries[21], &id, &depth * &tables_count, depth.clone()),
+        );
+        t.pull("child: blocks' order return", vec![c(bus.od_ret), id.clone()]);
+        t.pull("child: public tuple's node", Order::public(bus, &id, &public_node));
+        let top = &(&base * &depth) * gpow(ZETA - 1);
+        for side in [Expr::zero(), Expr::one()] {
+            t.push(
+                "child: a tree's root",
+                Selectors::node(bus, &id, &side, &c(gpow(1)), &top, &Ext::base(&Expr::one())),
+            );
+        }
+        t.pull(
+            "child: public tuple's selector",
+            Selectors::node(
+                bus,
+                &id,
+                &Expr::zero(),
+                &public_node,
+                &(&base * gpow(ZETA - 1)),
+                &public_selector,
+            ),
+        );
         // The evaluations are scalars: no challenge is drawn among them.
         t.constrain(&(&cid_table + &cid_keccak));
         // The Keccak reduction's first claim. Its challenges: the segment's under a grind, whose nonce counts as a
@@ -2257,6 +2359,8 @@ impl Child {
             one_reads,
             flushes: flushes_count,
             leaf_program: leaf_steps,
+            public_node,
+            public_selector,
             beta,
             beta_at,
             one_beta_reads,

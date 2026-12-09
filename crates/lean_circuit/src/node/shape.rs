@@ -20,6 +20,7 @@ use verifier::E;
 use super::ext::{Ext, assert_eq, define};
 use super::flushes::Flushes;
 use super::interp::Program;
+use super::order::{Nodes, Order};
 use super::{Bus, Relay, Trace, g_inv, next_ids, row_ids};
 
 /// Bits of a table's rows, less one, and of a height in unary: heights are at most that.
@@ -80,6 +81,10 @@ pub struct Shape {
     form: Ext,
     weighted: Ext,
     total: Ext,
+    /// The table's blocks in the bus's two trees, push then pull: the node its first takes, and the one past its
+    /// last, as powers of `g`.
+    nodes: [Expr; 2],
+    nodes_past: [Expr; 2],
     /// The table's weight in the table sumcheck's last check, which it reads on the relay channel by its height:
     /// where the weights start there, and how often this one was read before.
     weights_id: Expr,
@@ -120,9 +125,14 @@ impl Shape {
         let [xi_id, xi_reads] = ["xi id", "xi reads"].map(|name| t.committed(name));
         let [pushed, pulled, xi, total] =
             ["pushed", "pulled", "xi", "forms before"].map(|name| Ext::committed(&mut t, name));
-        // A table of no flush has no sums.
+        let nodes = ["first push node", "first pull node"].map(|name| t.committed(name));
+        let nodes_past = ["push node past", "pull node past"].map(|name| t.committed(name));
+        // A table of no flush has no sums and takes no node.
         for limb in pushed.coords().into_iter().chain(pulled.coords()) {
             t.constrain(&(&(&act + &flushed) * &limb));
+        }
+        for (first, past) in nodes.iter().zip(&nodes_past) {
+            t.constrain(&(&(&act + &flushed) * &(first + past)));
         }
         // The push side's forms are under `xi^N` and the pull side's under `xi^(N+1)`, `N` the constraints in all:
         // the last table's seed carries `xi^N`, so here the pull side's take one `xi` more.
@@ -223,7 +233,18 @@ impl Shape {
         t.flush(
             Direction::Pull,
             "shape: table's forms".into(),
-            Flushes::forms(bus, &ret, index.clone(), &pushed, &pulled),
+            Flushes::forms(bus, &ret, index.clone(), &pushed, &pulled, &nodes_past),
+            Some(&flushed),
+        );
+        // The table's blocks' nodes, by the tables' order: its flushes' rows take them one after another.
+        t.pull(
+            "shape: table's nodes",
+            Order::nodes(bus, &ret, index.clone(), power(&act, &height), &nodes, &nodes_past),
+        );
+        t.flush(
+            Direction::Push,
+            "shape: flushes' first nodes".into(),
+            Flushes::first(bus, &ret, index.clone(), &nodes),
             Some(&flushed),
         );
         t.pull("shape: xi", Relay::at(bus, &xi_id, xi_reads.clone(), &xi));
@@ -315,6 +336,8 @@ impl Shape {
             form,
             weighted,
             total,
+            nodes,
+            nodes_past,
             weights_id,
             weight_reads,
             weight,
@@ -361,7 +384,8 @@ impl Shape {
 
     /// Walk a child's tables for the caller `ret`: `chain` holds, a table, what the tables after it leave the last
     /// check, its seed, and what its constraints' rows hand back; `forms` a table's flushes' two sums, where it has
-    /// flushes; `weights` the tables' weights by height, on the relay channel; `xi` the relay's read of it.
+    /// flushes; `nodes` its blocks' nodes; `weights` the tables' weights by height, on the relay channel; `xi` the
+    /// relay's read of it.
     /// Returns the greatest height, each table's weight, and the last check's value.
     ///
     /// # Panics
@@ -374,6 +398,7 @@ impl Shape {
         tables: &[TableShape],
         chain: &[(E, E, E)],
         forms: &[Option<[E; 2]>],
+        nodes: &[Nodes],
         weights: &mut Relay,
         xi: &mut dyn FnMut() -> (u64, u64, E),
     ) -> (usize, Vec<E>, E) {
@@ -427,6 +452,10 @@ impl Shape {
             let [pushed, pulled] = forms[i].unwrap_or([E::ZERO; 2]);
             let form = pushed + xi * pulled;
             row.set(&self.flushed, u64::from(forms[i].is_some()));
+            for side in 0..2 {
+                row.set(&self.nodes[side], gpow(nodes[i][0][side]).0);
+                row.set(&self.nodes_past[side], gpow(nodes[i][1][side]).0);
+            }
             row.set_ext(&self.forms[0], pushed);
             row.set_ext(&self.forms[1], pulled);
             row.set(&self.xi_id, xi_id);
