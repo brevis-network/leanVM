@@ -33,7 +33,7 @@ use verifier::circuit::{
 use verifier::{E, K};
 
 use self::eq::EqProducts;
-use self::ext::{Ext, Row, assert_eq};
+use self::ext::{Ext, Row, assert_eq, define};
 use self::gkr::{Layers, Rounds};
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
 use self::openings::KeccakOpenings;
@@ -61,6 +61,8 @@ const KECCAK_POINT: u64 = 1 << 30;
 const KECCAK_SINK_RET: u64 = 1 << 43;
 /// The coordinates of an instance of a pack: the low ones of the Keccak table's point.
 const PACK_BITS: usize = verifier::keccak::PACK.trailing_zeros() as usize;
+/// The exponent that sets a child row's second return from the products of `eq` factors apart from its first.
+const OOD_RET: u64 = 1 << 46;
 /// Challenges the bus draws after its grind's: the rest of its weights, then `beta`.
 const BUS_SAMPLES: u64 = 1 << verifier::layout::BUS_BITS;
 
@@ -328,13 +330,18 @@ struct Child {
     bus_bits: Expr,
     rate: Ext,
     root: [Ext; 2],
-    ood_first: Ext,
     ood_value: Ext,
+    /// The weight the out-of-domain claim leaves at the point WHIR ends on: its two factors, where the first ends
+    /// among the challenges, and their product.
+    ood_low: Ext,
+    ood_high: Ext,
+    cid_ood_mid: Expr,
+    ood_weight: Ext,
     weight_first: Ext,
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 16],
+    entries: [Expr; 17],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -691,12 +698,50 @@ impl Node {
         assert!(stack_log >= 2 && depth > 3, "a child of a circuit's size");
         row.set(&c.stack, gpow(stack_log as u64 - 1).0);
         row.set(&c.depth, gpow(depth as u64).0);
+        // The out-of-domain point, a challenge a variable of the stack, the first under the grind. Its claim leaves
+        // a weight at the point WHIR ends on, which the native verifier's walk gave: `eq` of the two, the last
+        // point's first coordinates, the lanes', last.
+        let mut relay = Relay::new(base, read.whir_point.clone());
+        let lanes = verifier::INITIAL_FOLDING_FACTOR;
+        let cid = sponge.cid();
         let nonce = next();
-        let ood_first = tr.grind(grind, trace, &mut sponge, nonce, verifier::OOD_GRINDING_BITS);
-        row.set_ext(&c.ood_first, ood_first);
-        row.set(&c.entries[1], gpow(trace.len(self.samples.at.table) as u64).0);
-        self.samples
-            .walk(tr, grind, trace, &mut sponge, stack_log as u64 - 1, id, 1);
+        let mut ood_point = vec![tr.grind(grind, trace, &mut sponge, nonce, verifier::OOD_GRINDING_BITS)];
+        ood_point.extend((1..stack_log).map(|_| tr.challenge(grind, trace, &mut sponge)));
+        let (low, high) = ood_point.split_at(stack_log - lanes);
+        row.set(&c.entries[1], gpow(trace.len(self.products.table) as u64).0);
+        let ood_low = self.products.walk(
+            trace,
+            &mut relay,
+            low,
+            cid,
+            sponge.sid(),
+            verifier::OOD_GRINDING_BITS,
+            lanes,
+            id,
+        );
+        let cid_mid = (K(cid) * gpow(low.len() as u64)).0;
+        row.set(&c.cid_ood_mid, cid_mid);
+        row.set(&c.entries[16], gpow(trace.len(self.products.table) as u64).0);
+        let ood_high = self.products.walk(
+            trace,
+            &mut relay,
+            high,
+            cid_mid,
+            sponge.sid(),
+            0,
+            0,
+            gpow(OOD_RET + z as u64).0,
+        );
+        // The native weight: `eq` of the out-of-domain point and the last point with its lanes' coordinates last.
+        let rotated = [&read.whir_point[lanes..], &read.whir_point[..lanes]].concat();
+        assert_eq!(
+            ood_low * ood_high,
+            verifier::eq_eval(&ood_point, &rotated),
+            "the weight the out-of-domain claim leaves"
+        );
+        row.set_ext(&c.ood_low, ood_low);
+        row.set_ext(&c.ood_high, ood_high);
+        row.set_ext(&c.ood_weight, ood_low * ood_high);
         row.set(&c.cid_ood, sponge.cid());
         row.set_ext(&c.ood_value, read_scalar(trace, &mut sponge, &mut next));
 
@@ -945,7 +990,7 @@ impl Node {
         row.set(&c.levels, gpow(script.levels.len() as u64).0);
         row.set_ext(&c.target, read.whir_target);
         row.set_ext(&c.whir_weight, read.whir_weight);
-        self.whir.walk(
+        let first_level = self.whir.walk(
             &self.products,
             &self.plain,
             tr,
@@ -957,10 +1002,11 @@ impl Node {
             &read.openings,
             root.try_into().expect("a root of four lanes"),
             read.whir_target,
-            &read.whir_point,
+            &mut relay,
             read.whir_weight,
             id,
         );
+        self.whir.close(trace, &relay, &script.levels, first_level);
         row.set(&c.sid_end, sponge.sid());
         row.set(&c.cid_end, sponge.cid());
         tr.finish(trace, &sponge);
@@ -1200,7 +1246,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 16] = t.committed_array("entry");
+        let entries: [Expr; 17] = t.committed_array("entry");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -1255,8 +1301,10 @@ impl Child {
         let whir_weight = Ext::committed(&mut t, "whir weight");
         let rate = Ext::committed(&mut t, "rate");
         let root: [Ext; 2] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("root {i}")));
-        let ood_first = Ext::committed(&mut t, "ood first");
         let ood_value = Ext::committed(&mut t, "ood value");
+        let [ood_low, ood_high] = ["ood weight low", "ood weight high"].map(|name| Ext::committed(&mut t, name));
+        let cid_ood_mid = t.committed("cid ood mid");
+        let ood_weight = define(&mut t, "ood weight", &ood_low.times(&ood_high));
         let weight_first = Ext::committed(&mut t, "weight first");
         let shared_root = Ext::committed(&mut t, "shared");
         let count = Ext::committed(&mut t, "count");
@@ -1328,7 +1376,9 @@ impl Child {
                 [vec![c(bus.scalar), at(k)], value.coords().to_vec()].concat(),
             );
         }
-        // The out-of-domain point: its first coordinate under the grind, the others by the sampling loop.
+        // The out-of-domain point, a challenge a variable of the stack, the first under the grind: rows that multiply
+        // `eq` factors read it, against the point WHIR ends on, whose first coordinates, the lanes', pair with the
+        // out-of-domain point's last. The two products' product is the weight the out-of-domain claim leaves there.
         let challenge = |cid: Expr, scalars: u64, value: &Ext, bits: Expr| {
             [
                 vec![c(bus.challenge), cid, at(scalars)],
@@ -1337,14 +1387,42 @@ impl Child {
             ]
             .concat()
         };
-        t.pull(
-            "child: ood first",
-            challenge(
+        let lanes = verifier::INITIAL_FOLDING_FACTOR as u64;
+        let second = &id * gpow(OOD_RET);
+        t.push(
+            "child: ood weight, past the lanes",
+            EqProducts::call(
+                bus,
+                &entries[1],
                 base.clone(),
-                4,
-                &ood_first,
+                at(4),
                 c(gpow(u64::from(verifier::OOD_GRINDING_BITS))),
+                &base * gpow(lanes),
+                // `stack` counts the stack's variables less one: the count is the variables less the lanes'.
+                &stack * gpow(u64::MAX - (lanes - 1)),
+                &id,
             ),
+        );
+        t.pull(
+            "child: ood weight, past the lanes, return",
+            EqProducts::returned(bus, &id, &ood_low, &cid_ood_mid),
+        );
+        t.push(
+            "child: ood weight, the lanes",
+            EqProducts::call(
+                bus,
+                &entries[16],
+                cid_ood_mid.clone(),
+                at(4),
+                Expr::one(),
+                base.clone(),
+                c(gpow(lanes)),
+                &second,
+            ),
+        );
+        t.pull(
+            "child: ood weight, the lanes, return",
+            EqProducts::returned(bus, &second, &ood_high, &cid_ood),
         );
         let call = |entry: &Expr, scalars: u64, cid: Expr, count: Expr, tag: u64| {
             vec![
@@ -1358,11 +1436,6 @@ impl Child {
                 Expr::one(),
             ]
         };
-        t.push("child: ood samples", call(&entries[1], 4, at(1), stack.clone(), 1));
-        t.pull(
-            "child: ood samples return",
-            vec![c(bus.sm_ret), id.clone(), c(K(1)), cid_ood.clone()],
-        );
         // The bus: the first weight under its grind, the other weights and `beta` by the sampling loop.
         t.pull(
             "child: weight first",
@@ -1693,8 +1766,11 @@ impl Child {
             bus_bits,
             rate,
             root,
-            ood_first,
             ood_value,
+            ood_low,
+            ood_high,
+            cid_ood_mid,
+            ood_weight,
             weight_first,
             shared: shared_root,
             count,

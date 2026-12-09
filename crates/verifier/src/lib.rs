@@ -39,7 +39,7 @@ pub use whir::{
 // What the provers and the aggregation's guest constants and witness read of the protocol.
 pub use bus::{N_TREES as N_BUS_TREES, bus_grinding_bits};
 pub use hash::{Digest, KECCAK_PI, KECCAK_RC, KECCAK_RHO};
-pub use multilinear::stack_offsets;
+pub use multilinear::{eq_eval, stack_offsets};
 pub use whir::{Subspace, WhirConfig, derive_config, subspace_roots};
 
 use bus::{ColumnClaim, N_TREES, table_sumcheck, verify_bus_balance};
@@ -47,7 +47,7 @@ use field::powers;
 use hash::{ROUNDS, STATE_LANES};
 use keccak::{KeccakShape, verify_keccak};
 use layout::{GLOBAL_COLUMN_BASES, KECCAK_OUT, MEMORY_0, MEMORY_1, N_TABLES, OP_KECCAK, QKECCAK, build_layout};
-use multilinear::{dot, eq_eval, multilinear_eval};
+use multilinear::{dot, multilinear_eval};
 use ring_switch::ring_switch;
 use std::ops::Range;
 use transcript::Transcript;

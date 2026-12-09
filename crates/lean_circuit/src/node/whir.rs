@@ -466,15 +466,14 @@ impl Whir {
         openings: &[Vec<MerklePath>],
         mut root: [u64; DIGEST],
         mut claim: E,
-        point: &[E],
+        relay: &mut Relay,
         stacked: E,
         ret: u64,
-    ) {
+    ) -> usize {
         assert_eq!(script.len(), openings.len(), "an opening a level");
         let lv = &self.levels;
-        // The last point, `point`, is every fold's `alpha`, then the last sumcheck's challenges: the levels give it
-        // as the walk goes, and the claims they leave read its later coordinates before the walk reaches them.
-        let mut relay = Relay::new(sponge.base, point.to_vec());
+        // The last point, the relay's, is every fold's `alpha`, then the last sumcheck's challenges: the levels give
+        // it as the walk goes, and the claims they leave read its later coordinates before the walk reaches them.
         let mut alphas: Vec<E> = Vec::new();
         let mut tail: Vec<E> = Vec::new();
         // The weights the claims leave at the last point: the stacked claims', `stacked`, then each level's.
@@ -562,7 +561,7 @@ impl Whir {
                 row.set(&lv.entries[1], gpow(trace.len(products.table) as u64).0);
                 ood_weight = products.walk(
                     trace,
-                    &mut relay,
+                    relay,
                     &at,
                     cid,
                     sponge.sid(),
@@ -664,7 +663,7 @@ impl Whir {
                 id,
                 &samples,
                 &constants,
-                &mut relay,
+                relay,
                 alphas.len(),
             );
             row.set_ext(&lv.batched, batched);
@@ -683,9 +682,18 @@ impl Whir {
             root = next_root;
         }
 
-        assert_eq!([alphas, tail].concat(), point, "the point the native verifier ended on");
-        let first_row = trace.len(lv.table) - script.len();
-        // How often each coordinate was read: the count its level's row takes it back under.
+        assert_eq!(
+            [alphas, tail].concat(),
+            relay.values,
+            "the point the native verifier ended on"
+        );
+        trace.len(lv.table) - script.len()
+    }
+
+    /// Close the last point's coordinates once every reader has read: each level's row, the first at `first_row`,
+    /// takes its coordinates back under the count their readers left.
+    pub fn close(&self, trace: &mut Trace, relay: &Relay, script: &[LevelScript], first_row: usize) {
+        let lv = &self.levels;
         let mut start = 0;
         for (level, l) in script.iter().enumerate() {
             let row = trace.row_mut(lv.table, first_row + level);
