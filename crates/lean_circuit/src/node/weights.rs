@@ -33,7 +33,7 @@ const BIT_BITS: usize = 6;
 /// The positions a round constant may have a bit at.
 const RC_BITS: [u32; 7] = [0, 1, 3, 7, 15, 31, 63];
 /// Lane weights one tuple beside a row's state carries.
-const LANES_SIDE: usize = 7;
+pub(super) const LANES_SIDE: usize = 7;
 
 const _: () = {
     assert!(LAYERS < GROUP && 2 * LAYERS == KECCAK_RC.len());
@@ -51,7 +51,7 @@ const _: () = {
 };
 
 /// The shifts the bit kernels' inner products are needed at: each lane's rotation, and one more.
-fn shifts() -> Vec<u32> {
+pub(super) fn shifts() -> Vec<u32> {
     let mut all: Vec<u32> = KECCAK_RHO.iter().flat_map(|&rho| [rho % 64, (rho + 1) % 64]).collect();
     all.sort_unstable();
     all.dedup();
@@ -128,7 +128,7 @@ fn scaled(value: &Ext, k: K) -> Ext {
 
 /// The `eq` kernel of `point`, each entry linear in the cells it adds: a level's entries times its coordinate.
 /// The first entry starts from `act`, the row's one.
-fn kernel(t: &mut TableBuilder, name: &str, act: &Expr, point: &[Ext]) -> (Vec<Ext>, Vec<Ext>) {
+pub(super) fn kernel(t: &mut TableBuilder, name: &str, act: &Expr, point: &[Ext]) -> (Vec<Ext>, Vec<Ext>) {
     let mut entries = vec![Ext::base(act)];
     let mut cells = Vec::new();
     for (level, r) in point.iter().enumerate() {
@@ -146,7 +146,7 @@ fn kernel(t: &mut TableBuilder, name: &str, act: &Expr, point: &[Ext]) -> (Vec<E
 }
 
 /// The values of `kernel`'s entries and cells.
-fn kernel_values(act: E, point: &[E]) -> (Vec<E>, Vec<E>) {
+pub(super) fn kernel_values(act: E, point: &[E]) -> (Vec<E>, Vec<E>) {
     let mut entries = vec![act];
     let mut cells = Vec::new();
     for &r in point {
@@ -187,6 +187,7 @@ impl KeccakWeights {
         let on = t.structure("on", flag(&|place| (1..=LAYERS).contains(&place)));
         let live = t.structure("live", flag(&|place| place <= LAYERS));
         let forward = t.structure("forward", flag(&|place| place < LAYERS));
+        let end = t.structure("end", flag(&|place| place == LAYERS));
         // The layers left at a layer's row, as the layers' table counts them.
         let left = t.structure(
             "layers left",
@@ -423,6 +424,36 @@ impl KeccakWeights {
                 Some(&forward),
             );
         }
+        // The openings read the first claim's lane weights and segment, which the first layer's row holds, and the
+        // last claim's lane weights and bit point, which the last layer's row leaves.
+        for (k, weights) in prev_lanes.chunks(LANES_SIDE).enumerate() {
+            t.flush(
+                Direction::Push,
+                format!("keccak weights: first lanes {k}"),
+                [vec![c(bus.ko_first[k]), ret.clone()], flat(weights)].concat(),
+                Some(&first),
+            );
+        }
+        t.flush(
+            Direction::Push,
+            "keccak weights: first segment".into(),
+            [vec![c(bus.ko_sigma), ret.clone()], sigma.coords().to_vec()].concat(),
+            Some(&first),
+        );
+        for (k, weights) in lanes.chunks(LANES_SIDE).enumerate() {
+            t.flush(
+                Direction::Push,
+                format!("keccak weights: last lanes {k}"),
+                [vec![c(bus.ko_lanes[k]), ret.clone()], flat(weights)].concat(),
+                Some(&end),
+            );
+        }
+        t.flush(
+            Direction::Push,
+            "keccak weights: last point".into(),
+            [vec![c(bus.ko_point), ret.clone()], flat(&bit_point)].concat(),
+            Some(&end),
+        );
         let table = tables.len();
         tables.push(t.build());
         Self {

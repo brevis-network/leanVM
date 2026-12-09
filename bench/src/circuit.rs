@@ -386,11 +386,12 @@ pub fn run_node(n: usize, xmss_per_leaf: usize, leaf_log_inv_rate: usize, log_in
         pretty_f64(verify_time.mean() * 1000.0)
     );
     println!("  checked                     : the transcript, the bus's GKR, the rounds of the table sumcheck,");
-    println!("                                the Keccak reduction's layers and their claims' bit weights, WHIR's");
-    println!("                                folds, the queries' leaves, Merkle paths and folds, the claim each");
-    println!("                                level hands the next, the final polynomial, the last sumcheck");
+    println!("                                the Keccak reduction's layers, their claims' bit weights and its two");
+    println!("                                openings, WHIR's folds, the queries' leaves, Merkle paths and folds,");
+    println!("                                the claim each level hands the next, the final polynomial, the last");
+    println!("                                sumcheck");
     println!("  not checked yet             : the leaf's shape and IV, what the table sumcheck starts from and");
-    println!("                                ends in, the Keccak reduction's first claim and openings, the");
+    println!("                                ends in, the Keccak reduction's first claim, the ring switch, the");
     println!("                                claim WHIR starts from and its last check's weights");
 }
 

@@ -15,6 +15,7 @@
 mod ext;
 mod gkr;
 mod keccak;
+mod openings;
 mod rounds;
 mod skip;
 mod transcript;
@@ -32,6 +33,7 @@ use verifier::{E, K};
 use self::ext::{Ext, Row, assert_eq};
 use self::gkr::{Layers, Rounds};
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
+use self::openings::KeccakOpenings;
 use self::rounds::Plain;
 use self::skip::{Script, Skip};
 use self::transcript::{Grind, Sponge, Tr};
@@ -106,6 +108,16 @@ pub struct Bus {
     kw_wire: K,
     kw_lanes: [K; 4],
     kw_pair: K,
+    /// The Keccak reduction's openings: their row's state and return, and what the row reads of the first and the
+    /// last claim: the lane weights and the segment's coordinate of the first, the lane weights, the bit point and
+    /// the instance weights of the last.
+    ko_wire: K,
+    ko_ret: K,
+    ko_first: [K; 4],
+    ko_sigma: K,
+    ko_lanes: [K; 4],
+    ko_point: K,
+    kl_mu_end: [K; 3],
     /// The loop that puts a point no table derives yet on the point channel.
     ps_wire: K,
     ps_ret: K,
@@ -257,7 +269,7 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 14],
+    entries: [Expr; 15],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -283,6 +295,9 @@ struct Child {
     cid_layers: Expr,
     keccak_point: Expr,
     skipped_tail: Expr,
+    sid_openings: Expr,
+    cid_openings: Expr,
+    keccak_committed: Ext,
     sid_head: Expr,
     cid_head: Expr,
     levels: Expr,
@@ -332,6 +347,7 @@ pub struct Node {
     keccak: KeccakLayers,
     source: Source,
     weights: KeccakWeights,
+    openings: KeccakOpenings,
 }
 
 /// A child of the node: a circuit, and a proof of it.
@@ -391,6 +407,13 @@ impl Node {
             kw_wire: fresh(),
             kw_lanes: [fresh(), fresh(), fresh(), fresh()],
             kw_pair: fresh(),
+            ko_wire: fresh(),
+            ko_ret: fresh(),
+            ko_first: [fresh(), fresh(), fresh(), fresh()],
+            ko_sigma: fresh(),
+            ko_lanes: [fresh(), fresh(), fresh(), fresh()],
+            ko_point: fresh(),
+            kl_mu_end: [fresh(), fresh(), fresh()],
             ps_wire: fresh(),
             ps_ret: fresh(),
             lv_wire: fresh(),
@@ -439,6 +462,7 @@ impl Node {
         let keccak_layers = KeccakLayers::build(&mut tables, &bus, rows(17));
         let source = Source::build(&mut tables, &bus, rows(18));
         let weights = KeccakWeights::build(&mut tables, &bus, rows(19));
+        let openings = KeccakOpenings::build(&mut tables, &bus, rows(20));
         // The calls: the statement's, each child's first permutation, and a call a row of the transcript, the paths
         // and the leaves.
         let keccak = tables.len();
@@ -446,7 +470,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 20,
+            params: 21,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -471,6 +495,7 @@ impl Node {
             keccak: keccak_layers,
             source,
             weights,
+            openings,
         }
     }
 
@@ -508,6 +533,7 @@ impl Node {
             self.keccak.table,
             self.source.at.table,
             self.weights.table,
+            self.openings.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -673,13 +699,17 @@ impl Node {
             .walk(tr, grind, trace, &mut sponge, &mut next, &script.head, id, 1);
         row.set(&c.sid_keccak, sponge.sid());
         row.set(&c.cid_keccak, sponge.cid());
+        // The scalar the first claim adds: the committed state's, which the outputs' opening starts from.
+        let committed = next();
+        tr.absorb(grind, trace, &mut sponge, committed, false);
+        row.set_ext(&c.keccak_committed, committed);
 
         // The Keccak reduction's layers, from its first claim, which no table derives yet: its value, its instance
         // weights and its point are the native verifier's, and a loop puts the point on the point channel.
         let first = &read.keccak;
         assert_eq!(first.layers.len(), script.keccak_layers, "a layer a round of a segment");
-        // The head ends with the challenges that weigh the output's lanes, then one scalar.
-        let lane_challenges = &head[head.len() - 1 - verifier::keccak::LANE_BITS..head.len() - 1];
+        // The head ends with the challenges that weigh the output's lanes.
+        let lane_challenges = &head[head.len() - verifier::keccak::LANE_BITS..];
         for (column, &challenge) in c.keccak_lanes.iter().zip(lane_challenges) {
             row.set_ext(column, challenge);
         }
@@ -723,15 +753,37 @@ impl Node {
         row.set(&c.sid_layers, sponge.sid());
         row.set(&c.cid_layers, sponge.cid());
         row.set(&c.keccak_point, gpow(keccak_end.point_exponent).0);
+        // The last claim's point but its last coordinate, which the openings read, goes to the sink.
+        let short = keccak_end.point.len() - 1;
+        assert!(short > 0, "a pack's coordinate before the segment's");
         row.set(&c.entries[11], gpow(trace.len(self.sink.at.table) as u64).0);
         self.sink.walk(
             trace,
             keccak_end.point_exponent,
-            &keccak_end.point,
+            &keccak_end.point[..short],
             gpow(KECCAK_SINK_RET + z as u64).0,
         );
 
-        // From the Keccak reduction's openings to the batching challenge: no table checks it yet.
+        // The two openings, a row.
+        row.set(&c.entries[14], gpow(trace.len(self.openings.table) as u64).0);
+        self.openings.walk(
+            &self.plain,
+            tr,
+            grind,
+            trace,
+            &mut sponge,
+            &mut next,
+            id,
+            committed,
+            &BitWeights::first(lane_challenges),
+            *first.first_point.last().expect("a point of a pack and a segment"),
+            &keccak_end,
+            gpow(keccak_end.point_exponent + short as u64).0,
+        );
+        row.set(&c.sid_openings, sponge.sid());
+        row.set(&c.cid_openings, sponge.cid());
+
+        // The ring switch's challenges and the batching challenge: no table checks them yet.
         row.set(&c.entries[12], gpow(trace.len(self.skip.table) as u64).0);
         row.set(&c.skipped_tail, gpow(script.tail.len() as u64).0);
         self.skip
@@ -1000,7 +1052,7 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 14] = t.committed_array("entry");
+        let entries: [Expr; 15] = t.committed_array("entry");
         // The challenges that weigh the Keccak reduction's output lanes: free until its first claim has its rows.
         let keccak_lanes: Vec<Ext> = (0..verifier::keccak::LANE_BITS)
             .map(|i| Ext::committed(&mut t, &format!("keccak lane {i}")))
@@ -1013,6 +1065,8 @@ impl Child {
             cid_layers,
             keccak_point,
             skipped_tail,
+            sid_openings,
+            cid_openings,
         ] = [
             "sid keccak",
             "cid keccak",
@@ -1021,9 +1075,12 @@ impl Child {
             "cid layers",
             "keccak point",
             "skipped tail",
+            "sid openings",
+            "cid openings",
         ]
         .map(|name| t.committed(name));
         let keccak_value = Ext::committed(&mut t, "keccak value");
+        let keccak_committed = Ext::committed(&mut t, "keccak committed");
         let keccak_end = Ext::committed(&mut t, "keccak end");
         let keccak_mu: Vec<Ext> = (0..verifier::keccak::PACK)
             .map(|i| Ext::committed(&mut t, &format!("keccak mu {i}")))
@@ -1274,7 +1331,8 @@ impl Child {
                 vec![c(bus.kl_wire), entries[9].clone()],
                 keccak_value.coords().to_vec(),
                 vec![
-                    sid_keccak.clone(),
+                    // The scalar the first claim adds, the committed state's, leads the layers.
+                    &sid_keccak * gpow(1),
                     cid_keccak.clone(),
                     first_point.clone(),
                     &first_point * &keccak_len,
@@ -1286,7 +1344,15 @@ impl Child {
             ]
             .concat(),
         );
-        for tuple in mu_tuples(bus, &entries[9], &keccak_mu) {
+        t.pull(
+            "child: keccak committed",
+            [
+                vec![c(bus.scalar), sid_keccak.clone()],
+                keccak_committed.coords().to_vec(),
+            ]
+            .concat(),
+        );
+        for tuple in mu_tuples(&bus.kl_mu, &entries[9], &keccak_mu) {
             t.push("child: keccak instance weights", tuple);
         }
         t.push(
@@ -1302,26 +1368,47 @@ impl Child {
             ]
             .concat(),
         );
+        // The last claim's point: its last coordinate, its segment's, is the openings' to read, and a sink takes the
+        // others off until the stacked claims read them.
+        let short = &keccak_len * gpow(u64::MAX - 1);
         t.push(
             "child: keccak last point",
             vec![
                 c(bus.zs_wire),
                 entries[11].clone(),
                 keccak_point.clone(),
-                keccak_len.clone(),
+                short.clone(),
                 point_loop.clone(),
                 Expr::one(),
             ],
         );
         t.pull("child: keccak last point return", vec![c(bus.zs_ret), point_loop]);
-        // From the Keccak reduction's openings to the batching challenge: unchecked for now.
+        // The two openings: the outputs' from the scalar the first claim added, the inputs' from the last claim.
+        t.push(
+            "child: keccak openings",
+            KeccakOpenings::call(
+                bus,
+                &entries[14],
+                &id,
+                sid_layers.clone(),
+                cid_layers.clone(),
+                &keccak_committed,
+                &keccak_end,
+                &keccak_point * &short,
+            ),
+        );
+        t.pull(
+            "child: keccak openings return",
+            vec![c(bus.ko_ret), id.clone(), sid_openings.clone(), cid_openings.clone()],
+        );
+        // The ring switch's challenges and the batching challenge: unchecked for now.
         t.push(
             "child: skip tail",
             Skip::call(
                 bus,
                 &entries[12],
-                sid_layers.clone(),
-                cid_layers.clone(),
+                sid_openings.clone(),
+                cid_openings.clone(),
                 skipped_tail.clone(),
                 &id,
                 5,
@@ -1415,6 +1502,9 @@ impl Child {
             cid_layers,
             keccak_point,
             skipped_tail,
+            sid_openings,
+            cid_openings,
+            keccak_committed,
             sid_head,
             cid_head,
             levels,

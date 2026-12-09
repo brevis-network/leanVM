@@ -7,7 +7,7 @@
 //! Nothing here is sound: the number of events and each grind's bits are free values.
 
 use verifier::circuit::{Circuit, CircuitLayout, Count, Direction, Expr, TableBuilder, TableKind, gpow};
-use verifier::keccak::{LANE_BITS, PACK};
+use verifier::keccak::LANE_BITS;
 use verifier::{E, K};
 
 use super::ext::Ext;
@@ -55,11 +55,11 @@ pub struct Script {
     pub xi_bits: u32,
     /// The rounds of the table sumcheck.
     pub table_rounds: usize,
-    /// From the tables' evaluations to the Keccak reduction's first claim.
+    /// From the tables' evaluations to the challenges that weigh the Keccak reduction's output lanes.
     pub head: Vec<Event>,
     /// The Keccak reduction's layers.
     pub keccak_layers: usize,
-    /// From the Keccak reduction's openings to the batching challenge.
+    /// The ring switch's challenges and the batching challenge.
     pub tail: Vec<Event>,
     /// WHIR, level by level.
     pub levels: Vec<LevelScript>,
@@ -77,14 +77,6 @@ fn challenges(events: &mut Vec<Event>, bits: u32, count: usize) {
     }
     events.push(if bits > 0 { Event::Grind(bits) } else { Event::Challenge });
     events.extend(std::iter::repeat_n(Event::Challenge, count - 1));
-}
-
-/// A sumcheck of `rounds` rounds, each `per_round` scalars and a challenge.
-fn sumcheck(events: &mut Vec<Event>, rounds: usize, per_round: usize) {
-    for _ in 0..rounds {
-        scalars(events, per_round);
-        challenges(events, 0, 1);
-    }
 }
 
 impl Script {
@@ -109,26 +101,20 @@ impl Script {
         let shape = layout.keccak.1;
         let segments = shape.segments();
         let segment_bits = segments.next_power_of_two().trailing_zeros() as usize;
-        let pack_bits = PACK.trailing_zeros() as usize;
         challenges(
             s,
             verifier::grinding_bits((segment_bits + LANE_BITS) as u128),
             segment_bits,
         );
         challenges(s, 0, LANE_BITS);
-        scalars(s, usize::from(segments > 1));
-        // The layers have their rows: the product, `s`, the two sumchecks, the three values and `beta`, a layer a
-        // round of a segment. The openings follow them.
+        // The scalar the first claim adds is the child row's to read; the layers and the two openings have their rows.
+        assert!(
+            segments == 2 && shape.slot_bits() == 6,
+            "two segments, a committed state between them"
+        );
         assert_eq!(verifier::grinding_bits(2), 0, "a layer's last challenge takes no grind");
         let mut tail = Vec::new();
         let s = &mut tail;
-        if segments > 1 {
-            sumcheck(s, shape.slot_bits(), 2);
-            scalars(s, 1);
-        }
-        sumcheck(s, pack_bits, 2);
-        sumcheck(s, shape.slot_bits(), 2);
-        scalars(s, verifier::layout::K_BITS);
 
         // The ring switch under the batching grind, then the batching challenge.
         let claims = verifier::circuit::stacked_claims(layout);

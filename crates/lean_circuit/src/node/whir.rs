@@ -66,7 +66,7 @@ const HEAD_LANES: usize = 9;
 const TAIL_IDS: u64 = 1 << 48;
 /// The identifiers a level row keeps for its last sumcheck's point.
 const TAIL_RANGE: u64 = 256;
-/// The exponent that sets a level row's return from the point sink apart from a child row's.
+/// The exponent that sets a level row's returns from the point sink and the plain rounds apart from a child row's.
 const SINK_RET: u64 = 1 << 47;
 /// The least variables WHIR's last level leaves, and the most.
 const RESIDUAL: [usize; 2] = [2, verifier::RESIDUAL_MAX_LOG];
@@ -546,7 +546,18 @@ impl Whir {
                 let point = TAIL_IDS + TAIL_RANGE * z;
                 let mut end = claim;
                 row.set(&lv.entries[3], gpow(trace.len(plain.table) as u64).0);
-                let tail = plain.walk(tr, grind, trace, sponge, next, &mut end, l.mu, false, point, id);
+                let tail = plain.walk(
+                    tr,
+                    grind,
+                    trace,
+                    sponge,
+                    next,
+                    &mut end,
+                    l.mu,
+                    false,
+                    point,
+                    gpow(SINK_RET + z).0,
+                );
                 row.set_ext(&lv.claim_end, end);
                 row.set(&lv.entries[4], gpow(trace.len(sink.at.table) as u64).0);
                 sink.walk(trace, point, &tail, gpow(SINK_RET + z).0);
@@ -1307,6 +1318,8 @@ impl Levels {
         // The last sumcheck, of as many rounds as variables are left, from the folded claim; its point goes to the
         // point channel, and a sink takes it off until the last check reads it.
         let tail_point = t.structure("tail point", row_ids(TAIL_IDS, TAIL_RANGE));
+        // The row's name to the rounds' table and to the sink: apart from a child row's, whose index it may share.
+        let sink_ret = &id * gpow(SINK_RET);
         t.flush(
             Direction::Push,
             "whir level: last sumcheck".into(),
@@ -1319,17 +1332,16 @@ impl Levels {
                 tail_point.clone(),
                 mu.clone(),
                 Expr::zero(),
-                &id,
+                &sink_ret,
             ),
             Some(&last),
         );
         t.flush(
             Direction::Pull,
             "whir level: last sumcheck return".into(),
-            Plain::returned(bus, &id, &claim_end, &after_tail[0], &after_tail[1]),
+            Plain::returned(bus, &sink_ret, &claim_end, &after_tail[0], &after_tail[1]),
             Some(&last),
         );
-        let sink_ret = &id * gpow(SINK_RET);
         t.flush(
             Direction::Push,
             "whir level: last point".into(),

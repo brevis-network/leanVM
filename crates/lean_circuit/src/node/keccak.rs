@@ -94,6 +94,9 @@ pub struct KeccakEnd {
     pub point_exponent: u64,
     /// What each layer hands the weights' rows.
     pub layers: Vec<LayerPoint>,
+    /// The last claim's instance weights and bit weights, which the inputs' opening reads.
+    pub mu: Vec<E>,
+    pub weights: BitWeights,
 }
 
 /// What a layer hands the weights' rows.
@@ -240,6 +243,33 @@ impl BitWeights {
         }
     }
 
+    /// The weights' inner product with the vector of rank one `lane_weights[l] bits[z]`: what an opening reads of
+    /// them, a weight a lane from the slots' kernel and a value a bit.
+    ///
+    /// It is the form `at` takes, the lanes' kernel and the bits' kernel in the place of the two arguments; `bits`
+    /// is no kernel, so its products with the old kernel a shift apart are sums over the 64 bits.
+    pub fn against(&self, lane_weights: &[E], bits: &[E]) -> E {
+        match self {
+            Self::First { lanes } => {
+                let by_lane = (lanes.iter().zip(lane_weights)).fold(E::ZERO, |sum, (&w, &s)| sum + w * s);
+                let by_bit = (bits.iter().enumerate()).fold(E::ZERO, |sum, (z, &bit)| sum + bit * K(1 << z));
+                by_lane * by_bit
+            }
+            Self::Later { lanes, point } => {
+                let kernel = eq_kernel(point);
+                let shifted =
+                    |shift: u32| (0..64).fold(E::ZERO, |sum, z| sum + bits[z] * kernel[(z + shift as usize) % 64]);
+                let column = |x: usize| (0..5).fold(E::ZERO, |sum, y| sum + lane_weights[x % 5 + 5 * y]);
+                (0..LANES).fold(E::ZERO, |sum, lane| {
+                    let x = lane % 5;
+                    let own = (lane_weights[lane] + column(x + 4)) * shifted(KECCAK_RHO[lane]);
+                    let next = column(x + 1) * shifted(KECCAK_RHO[lane] + 1);
+                    sum + lanes[KECCAK_PI[lane]] * (own + next)
+                })
+            }
+        }
+    }
+
     /// The next claim's weights, from the layer's bit position's point and its last challenge.
     pub fn next(local: &[E], beta: E) -> Self {
         let (bit_point, lane_point) = local.split_at(LANE_LOG);
@@ -257,13 +287,13 @@ impl BitWeights {
     }
 }
 
-/// The tuples that carry a claim's instance weights beside a layer's state, to the row `id`.
-pub fn mu_tuples(bus: &Bus, id: &Expr, mu: &[Ext]) -> Vec<Vec<Expr>> {
+/// The tuples that carry a claim's instance weights, on `channels`, to the row `id`.
+pub fn mu_tuples(channels: &[K; 3], id: &Expr, mu: &[Ext]) -> Vec<Vec<Expr>> {
     mu.chunks(MU_SIDE)
         .enumerate()
         .map(|(k, weights)| {
             [
-                vec![Expr::constant(bus.kl_mu[k]), id.clone()],
+                vec![Expr::constant(channels[k]), id.clone()],
                 weights.iter().flat_map(Ext::coords).collect(),
             ]
             .concat()
@@ -368,7 +398,7 @@ impl KeccakLayers {
             ]
             .concat(),
         );
-        for tuple in mu_tuples(bus, &id, &mu) {
+        for tuple in mu_tuples(&bus.kl_mu, &id, &mu) {
             t.pull("keccak layer: instance weights", tuple);
         }
         for (k, coefficient) in product.iter().enumerate() {
@@ -485,7 +515,7 @@ impl KeccakLayers {
             .concat(),
             Some(&cont),
         );
-        for tuple in mu_tuples(bus, &next_id, &mu_next) {
+        for tuple in mu_tuples(&bus.kl_mu, &next_id, &mu_next) {
             t.flush(
                 Direction::Push,
                 "keccak layer: next instance weights".into(),
@@ -504,6 +534,15 @@ impl KeccakLayers {
             .concat(),
             Some(&last),
         );
+        // The last layer's instance weights are the last claim's, which the inputs' opening reads.
+        for tuple in mu_tuples(&bus.kl_mu_end, &ret, &mu_next) {
+            t.flush(
+                Direction::Push,
+                "keccak layer: last instance weights".into(),
+                tuple,
+                Some(&last),
+            );
+        }
         let table = tables.len();
         tables.push(t.build());
         Self {
@@ -707,6 +746,8 @@ impl KeccakLayers {
             point,
             point_exponent: rd,
             layers,
+            mu,
+            weights,
         }
     }
 }
