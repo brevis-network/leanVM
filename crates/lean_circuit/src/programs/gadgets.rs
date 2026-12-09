@@ -6,8 +6,8 @@
 use keccak256::STATE_LANES;
 use verifier::K;
 use verifier::circuit::{
-    CallOutput, Channels, Direction, Expr, Structure, Table, TableBuilder, gpow, keccak_call, keccak_inputs,
-    keccak_outputs,
+    CallOutput, Channels, Count, Direction, Expr, Recipe, Structure, TableBuilder, TableKind, gpow, keccak_call,
+    keccak_inputs, keccak_outputs,
 };
 
 use super::common::{PAD_FIRST, PAD_LAST, RATE_LANES, Requests, SharedChannels, one_block, row_ids};
@@ -98,16 +98,16 @@ impl Chains {
     /// The table of the chains of `groups` one-time keys.
     pub fn build<S: ChainScheme>(
         name: &str,
-        tables: &mut Vec<Table>,
+        tables: &mut Vec<TableKind>,
         shared: &SharedChannels,
         channels: &mut Channels,
         requests: &mut Requests,
-        groups: u64,
+        groups: &Count,
     ) -> Self {
-        let base = requests.take(3 * GROUP as u64 * groups);
+        let base = requests.take();
         let (wire, tip) = (channels.fresh(), channels.fresh());
-        let mut t = TableBuilder::new(name, GROUP as u64 * groups);
-        let bits = t.log_height();
+        // A row's class is its index in its group: the low six bits.
+        let mut t = TableBuilder::with_height(name, groups.clone() * GROUP as u64, GROUP.trailing_zeros() as usize);
         let key: Vec<Expr> = (0..S::KEY_LANES).map(|l| t.committed(format!("key {l}"))).collect();
         let code: [Expr; 3] = std::array::from_fn(|s| t.boolean(format!("code {s}")));
         let values: [[Expr; 2]; POSITIONS] = std::array::from_fn(|s| t.committed_array(&format!("v{s}")));
@@ -148,12 +148,10 @@ impl Chains {
 
         // The wire's identifiers skip one between groups, `g^(z + z / 64)`, so a group's end and the next group's start
         // never share one.
-        let skip: Vec<u64> = (0..bits)
-            .map(|k| (1 << k) + if k >= 6 { 1 << (k - 6) } else { 0 })
-            .collect();
-        let id = t.structure("id", row_ids(0, 1, bits));
-        let wire_id = t.structure("wire id", Structure::gpow_affine(0, &skip));
-        let next_wire_id = t.structure("next wire id", Structure::gpow_affine(1, &skip));
+        let skip = Recipe::gpow_high(0, GROUP.trailing_zeros() as usize, 1);
+        let id = t.structure("id", row_ids(0, 1));
+        let wire_id = t.structure("wire id", row_ids(0, 1).times(&skip));
+        let next_wire_id = t.structure("next wire id", row_ids(1, 1).times(&skip));
         let wire_in = [
             vec![
                 Expr::constant(wire),
@@ -179,7 +177,7 @@ impl Chains {
         let tip_tuple = vec![Expr::constant(tip), id, values[3][0].clone(), values[3][1].clone()];
         t.flush(Direction::Push, format!("{name}: tip"), tip_tuple, Some(&act));
         for s in 0..POSITIONS - 1 {
-            let req = t.structure(format!("step req {s}"), row_ids(base + s as u64, 3, bits));
+            let req = t.structure(format!("step req {s}"), row_ids(base + s as u64, 3));
             let message = S::message(&key, &tag, s, &values[s]);
             let input = one_block(&message, |c| Expr::constant(K(c)));
             let output = CallOutput::Digest16(values[s + 1].clone());
@@ -342,7 +340,7 @@ pub struct SpongeShape<'a> {
     /// The table's name.
     pub name: &'a str,
     /// The number of messages.
-    pub groups: u64,
+    pub groups: Count,
     /// The header's lanes.
     pub header: &'a [HeaderLane],
     /// The number of two-lane items after the header.
@@ -364,7 +362,7 @@ pub struct SpongeShape<'a> {
 impl Sponge {
     /// The table of the sponge over `shape`'s messages.
     pub fn build(
-        tables: &mut Vec<Table>,
+        tables: &mut Vec<TableKind>,
         shared: &SharedChannels,
         channels: &mut Channels,
         requests: &mut Requests,
@@ -380,24 +378,25 @@ impl Sponge {
             "a message of a power of two of block pairs"
         );
         let row_bits = rows.trailing_zeros() as usize;
-        let base = requests.take(2 * rows as u64 * shape.groups);
+        let base = requests.take();
         let header_channel = channels.fresh();
-        let mut t = TableBuilder::new(name, rows as u64 * shape.groups);
-        let bits = t.log_height();
+        let active = shape.groups.clone() * rows as u64;
+        // A row's class is its index in its message: the low bits.
+        let mut t = TableBuilder::with_height(name, active.clone(), row_bits);
         let message: Vec<Expr> = (0..SPONGE_LANES).map(|l| t.committed(format!("m{l}"))).collect();
         let state: [Expr; STATE_LANES] = t.committed_array("state");
         let middle: [Expr; STATE_LANES] = t.committed_array("middle");
-        let active_rows = Structure::less_than(rows as u64 * shape.groups, bits);
-        let class = |b: usize| Structure::pattern(b as u64, row_bits);
+        let active_rows = Recipe::below(active);
+        let class = |b: usize| Recipe::pattern(b as u64, row_bits);
         let first = t.structure("first", class(0));
-        let not_first = t.structure("not first", Structure::constant(K(1)) + class(0));
+        let not_first = t.structure("not first", Recipe::constant(K(1)) + class(0));
         for lane in &state {
             t.constrain(&(&first * lane));
         }
 
         // The header, in row 0's first lanes.
         let mut pulled = vec![Expr::constant(header_channel)];
-        let group_id = t.structure("group id", Structure::gpow_affine(0, &high_steps(row_bits, 1, bits)));
+        let group_id = t.structure("group id", Recipe::gpow_high(0, row_bits, 1));
         pulled.push(group_id);
         for (l, lane) in shape.header.iter().enumerate() {
             match lane {
@@ -446,8 +445,7 @@ impl Sponge {
                 .map(|b| gpow(item(b).map_or(0, |i| (shape.item_offset)(i))))
                 .collect();
             let gate = t.structure(format!("item gate {k}"), Structure::by_low_bits(&valid));
-            let id = Structure::gpow_affine(0, &high_steps(row_bits, shape.item_stride, bits))
-                .times(&Structure::by_low_bits(&offsets));
+            let id = Recipe::gpow_high(0, row_bits, shape.item_stride).times(&Structure::by_low_bits(&offsets).into());
             let id = t.structure(format!("item id {k}"), id);
             let tuple = vec![
                 Expr::constant(shape.item_channel),
@@ -465,9 +463,9 @@ impl Sponge {
                 None => state[l].clone(),
             })
         };
-        let req_a = t.structure("req a", row_ids(base, 2, bits));
-        let req_b = t.structure("req b", row_ids(base + 1, 2, bits));
-        let req_prev = t.structure("req previous b", row_ids(base - 1, 2, bits));
+        let req_a = t.structure("req a", row_ids(base, 2));
+        let req_b = t.structure("req b", row_ids(base + 1, 2));
+        let req_prev = t.structure("req previous b", row_ids(base - 1, 2));
         let k = &shared.keccak;
         let full_middle = CallOutput::Full(Box::new(middle.clone()));
         keccak_call(

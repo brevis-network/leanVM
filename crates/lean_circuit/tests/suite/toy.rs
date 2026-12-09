@@ -75,7 +75,11 @@ fn chain_circuit(n: u64, wide: bool) -> Circuit {
 
     Circuit {
         name: format!("toy chain {n}{}", if wide { " wide" } else { "" }),
-        tables: vec![chain.build(), ends.build(), keccak_component(&keccak, n)],
+        tables: vec![
+            chain.build().fixed(),
+            ends.build().fixed(),
+            keccak_component(&keccak, n),
+        ],
         keccak: verifier::circuit::KeccakSpec {
             table: 2,
             channels: keccak,

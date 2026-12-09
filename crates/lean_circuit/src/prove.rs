@@ -221,6 +221,31 @@ pub fn prove(
     prove_with_key(&ProvingKey::new(circuit)?, witness, public_input, log_inv_rate)
 }
 
+/// Prove the instance at `params` of the kind of IV `kind_iv` satisfied by `witness`: the proof `verify_kind` checks
+/// against the kind's IV alone.
+/// It leads with the parameters, then holds the proof of `circuit`, the kind's instance at them, under the IV that
+/// binds both.
+///
+/// # Errors
+///
+/// As `prove`.
+///
+/// # Panics
+///
+/// As `prove`. A circuit that is not the kind's instance at `params` gives a proof that does not verify.
+pub fn prove_kind(
+    kind_iv: verifier::Digest,
+    params: &[u64],
+    circuit: &Circuit,
+    witness: &CircuitWitness,
+    public_input: &[u8; 32],
+    log_inv_rate: usize,
+) -> Result<(Vec<u8>, Stats), ProveError> {
+    let key = ProvingKey::with_iv(circuit, verifier::circuit::instance_iv(kind_iv, params))?;
+    let (proof, stats) = prove_with_key(&key, witness, public_input, log_inv_rate)?;
+    Ok(([verifier::circuit::instance_header(params), proof].concat(), stats))
+}
+
 /// The proof of a circuit whose key was built beforehand, once per circuit.
 ///
 /// # Errors

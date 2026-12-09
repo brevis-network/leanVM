@@ -11,7 +11,7 @@
 //! each row's tuples share one `req`, every `req` is pulled once per tuple, and a row pushed for no call, or a call
 //! pulling a tuple no row pushes, leaves the bus unbalanced.
 
-use super::{Channels, Column, Direction, Expr, Table, TableBuilder};
+use super::{Channels, Column, Count, Direction, Expr, Table, TableBuilder, TableKind};
 use crate::hash::STATE_LANES;
 
 /// The five channels of the Keccak component.
@@ -74,11 +74,23 @@ impl CallOutput {
     }
 }
 
-/// The Keccak component over `rows` permutations: the input lanes, the output lanes, then `req`, `wide` and `full`,
-/// the gates of the second and third output tuples.
+/// The Keccak component over `rows` permutations: the table every circuit's Keccak table must be, exactly.
+///
+/// # Panics
+///
+/// If `rows` is past a table's rows.
 pub fn keccak_component(channels: &KeccakChannels, rows: u64) -> Table {
-    let log_height = crate::multilinear::log2_ceil(rows).max(crate::layout::KECCAK_MIN_STEPS_LOG);
-    let mut t = TableBuilder::with_height("keccak", rows, log_height);
+    keccak_component_kind(channels, Count::Const(rows))
+        .instantiate(&[])
+        .expect("a Keccak component of a table's rows")
+}
+
+/// The Keccak component of a kind, over `rows` permutations: the input lanes, the output lanes, then `req`, `wide`
+/// and `full`, the gates of the second and third output tuples.
+/// Its gates are pinned to zero on the padding rows at every number of rows, so the table of an instance is one
+/// function of its rows.
+pub fn keccak_component_kind(channels: &KeccakChannels, rows: Count) -> TableKind {
+    let mut t = TableBuilder::with_height("keccak", rows, crate::layout::KECCAK_MIN_STEPS_LOG);
     let input: Vec<Expr> = (0..STATE_LANES).map(|l| t.keccak_lane(Column::KeccakIn(l))).collect();
     let output: Vec<Expr> = (0..STATE_LANES).map(|l| t.keccak_lane(Column::KeccakOut(l))).collect();
     // A padding row permutes the zero state, as the reduction's padding steps do.
@@ -108,7 +120,7 @@ pub fn keccak_component(channels: &KeccakChannels, rows: u64) -> Table {
         let gate = k.checked_sub(1).map(|g| &gates[g]);
         t.flush(Direction::Push, format!("keccak out {k}"), coords, gate);
     }
-    t.build()
+    t.build_pinned()
 }
 
 /// Pull one call's tuples into the table `t`: the input lanes, and the output lanes `output` reads, keyed by the

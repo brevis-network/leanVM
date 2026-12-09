@@ -1,6 +1,9 @@
 //! leanXMSS aggregation as a circuit: `n` signatures verified against `n` claims, the claims' list hashed into the
 //! statement.
 //!
+//! The circuit is one kind, its parameter the number of signatures: every table's rows are a multiple of it, and no
+//! column, constraint or flush depends on it, so one key verifies an aggregation of any size.
+//!
 //! A signature is a WOTS+C one-time signature authenticated by a Merkle path of height 32.
 //! Its tables, per signature:
 //! - `sig`, one row: the claim, the leaf index `e` and the message digest.
@@ -20,8 +23,8 @@ use lean_xmss::internals::{
 use lean_xmss::{LOG_LIFETIME, LeanXmssPublicKey, LeanXmssSignature, Message};
 use verifier::K;
 use verifier::circuit::{
-    CallOutput, Channels, Circuit, Direction, Expr, Structure, TableBuilder, gpow, keccak_call, keccak_component,
-    keccak_outputs,
+    CallOutput, Channels, Circuit, CircuitKind, Count, Direction, Expr, Recipe, Structure, TableBuilder, gpow,
+    keccak_call, keccak_component_kind, keccak_outputs,
 };
 
 use super::common::{
@@ -29,7 +32,7 @@ use super::common::{
     one_block_expr, one_block_lanes, row_ids,
 };
 use super::fill::{Fragment, assemble};
-use super::gadgets::{ChainScheme, Chains, GROUP, HeaderLane, Lane, Sponge, SpongeShape, high_steps};
+use super::gadgets::{ChainScheme, Chains, GROUP, HeaderLane, Lane, Sponge, SpongeShape};
 use crate::witness::CircuitWitness;
 
 /// Levels of the path.
@@ -104,8 +107,10 @@ struct PathColumns {
 /// The leanXMSS circuit for `n` signatures, and what its witness needs to fill it.
 #[derive(Clone, Debug)]
 pub struct XmssCircuit {
-    /// The circuit.
+    /// The circuit: the instance of the kind at `n`.
     pub circuit: Circuit,
+    /// The kind, which reads no `n`.
+    pub kind: CircuitKind,
     /// The number of signatures it verifies.
     pub signatures: usize,
     sig_table: usize,
@@ -121,20 +126,30 @@ pub struct XmssCircuit {
 }
 
 impl XmssCircuit {
+    /// The kind of every leanXMSS aggregation, its parameter the number of signatures.
+    pub fn kind() -> CircuitKind {
+        Self::build(1).kind
+    }
+
     /// The circuit of `n` signatures.
     ///
     /// # Panics
     ///
-    /// If `n` is zero.
+    /// If `n` is zero, or more than a circuit's tables hold.
     pub fn new(n: usize) -> Self {
         assert!(n > 0, "at least one signature");
+        Self::build(n)
+    }
+
+    /// The kind, in which nothing reads `n`, then its instance at `n`.
+    fn build(n: usize) -> Self {
         let mut channels = Channels::default();
         let shared = SharedChannels::new(&mut channels);
         let [claim_ch, path_start, path_wire] = std::array::from_fn(|_| channels.fresh());
         let mut requests = Requests::default();
-        let groups = n as u64;
-        let msg_requests = requests.take(groups);
-        let path_requests = requests.take(LEVELS as u64 * groups);
+        let groups = Count::Param(0);
+        let msg_requests = requests.take();
+        let path_requests = requests.take();
         let mut tables = Vec::new();
         let k = &shared.keccak;
         let c = |v: u64| Expr::constant(K(v));
@@ -145,7 +160,7 @@ impl XmssCircuit {
             &shared,
             &mut channels,
             &mut requests,
-            groups,
+            &groups,
         );
         let sponge = Sponge::build(
             &mut tables,
@@ -154,7 +169,7 @@ impl XmssCircuit {
             &mut requests,
             &SpongeShape {
                 name: "xmss leaf",
-                groups,
+                groups: groups.clone(),
                 header: &[
                     HeaderLane::Pulled,
                     HeaderLane::Pulled,
@@ -173,8 +188,7 @@ impl XmssCircuit {
 
         // The signature: one row each.
         let sig_table = tables.len();
-        let mut t = TableBuilder::new("xmss sig", groups);
-        let bits = t.log_height();
+        let mut t = TableBuilder::new("xmss sig", groups.clone());
         let claim: [Expr; CLAIM_LANES] = t.committed_array("claim");
         let e = t.committed("e");
         let randomizer: [Expr; 2] = t.committed_array("r");
@@ -184,12 +198,12 @@ impl XmssCircuit {
             [claim[2].clone(), claim[3].clone()],
         );
         // The signature's index: its claim's, its sponge's and its path's.
-        let id = t.structure("id", row_ids(0, 1, bits));
+        let id = t.structure("id", row_ids(0, 1));
         t.pull(
             "xmss sig: claim",
             [vec![Expr::constant(claim_ch), id.clone()], claim.to_vec()].concat(),
         );
-        let req = t.structure("msg req", row_ids(msg_requests, 1, bits));
+        let req = t.structure("msg req", row_ids(msg_requests, 1));
         let mut message = vec![
             pp[0].clone(),
             pp[1].clone(),
@@ -209,8 +223,8 @@ impl XmssCircuit {
         ];
         let (start, end) = Chains::wire_exponents(0);
         let wire = GROUP as u64 + 1;
-        let start = t.structure("chain start", row_ids(start, wire, bits));
-        let end = t.structure("chain end", row_ids(end, wire, bits));
+        let start = t.structure("chain start", row_ids(start, wire));
+        let end = t.structure("chain end", row_ids(end, wire));
         t.push("xmss sig: chain start", chains.start(start, &key));
         t.pull("xmss sig: chain end", chains.end(end, &digest, &key));
         let leaf_address = e.clone() + K(address(TWEAK_LEAF, 0, 0, 0));
@@ -224,7 +238,7 @@ impl XmssCircuit {
         t.push("xmss sig: leaf header", header);
         let start = vec![Expr::constant(path_start), id, e.clone(), pp[0].clone(), pp[1].clone()];
         t.push("xmss sig: path start", start);
-        let path_end = t.structure("path end", row_ids(LEVELS as u64, LEVELS as u64, bits));
+        let path_end = t.structure("path end", row_ids(LEVELS as u64, LEVELS as u64));
         // The root's index is `e >> 32`, zero.
         let end = vec![
             Expr::constant(path_wire),
@@ -246,8 +260,8 @@ impl XmssCircuit {
 
         // The path: 32 rows a signature, one per level.
         let path_table = tables.len();
-        let mut t = TableBuilder::new("xmss path", LEVELS as u64 * groups);
-        let bits = t.log_height();
+        // A row's level is its index's low bits.
+        let mut t = TableBuilder::with_height("xmss path", groups.clone() * LEVELS as u64, LEVEL_BITS);
         let bit = t.boolean("bit");
         let next_index = t.committed("next index");
         let current: [Expr; 2] = t.committed_array("current");
@@ -268,7 +282,7 @@ impl XmssCircuit {
         let flip = |a: &Expr, b: &Expr| &bit * &(a + b);
         let left: [Expr; 2] = std::array::from_fn(|l| &current[l] + &flip(&current[l], &sibling[l]));
         let right: [Expr; 2] = std::array::from_fn(|l| &sibling[l] + &flip(&current[l], &sibling[l]));
-        let req = t.structure("req", row_ids(path_requests, 1, bits));
+        let req = t.structure("req", row_ids(path_requests, 1));
         let lanes = [
             path_pp[0].clone(),
             path_pp[1].clone(),
@@ -289,7 +303,7 @@ impl XmssCircuit {
             &output,
             None,
         );
-        let start_id = t.structure("sig id", Structure::gpow_affine(0, &high_steps(LEVEL_BITS, 1, bits)));
+        let start_id = t.structure("sig id", Recipe::gpow_high(0, LEVEL_BITS, 1));
         let start = vec![
             Expr::constant(path_start),
             start_id,
@@ -299,14 +313,11 @@ impl XmssCircuit {
         ];
         t.flush(Direction::Pull, "xmss path: start".into(), start, Some(&leaf_level));
         let (leaf_base, leaf_stride) = sponge.digest_requests();
-        let leaf_req = t.structure(
-            "leaf req",
-            Structure::gpow_affine(leaf_base, &high_steps(LEVEL_BITS, leaf_stride, bits)),
-        );
+        let leaf_req = t.structure("leaf req", Recipe::gpow_high(leaf_base, LEVEL_BITS, leaf_stride));
         let leaf_digest = CallOutput::Digest16(current.clone());
         keccak_outputs(&mut t, k, "xmss path: leaf", &leaf_req, &leaf_digest, Some(&leaf_level));
-        let id = t.structure("id", row_ids(0, 1, bits));
-        let next_id = t.structure("next id", row_ids(1, 1, bits));
+        let id = t.structure("id", row_ids(0, 1));
+        let next_id = t.structure("next id", row_ids(1, 1));
         let carried = [path_pp[0].clone(), path_pp[1].clone()];
         let wire_in = [
             vec![Expr::constant(path_wire), id, index],
@@ -337,26 +348,31 @@ impl XmssCircuit {
         tables.push(t.build());
 
         // The claim list, the statement, and the Keccak component.
-        let claims = ClaimList::build(&mut tables, &shared, &mut channels, claim_ch, &mut requests, n as u64);
+        let claims = ClaimList::build(&mut tables, &shared, &mut channels, claim_ch, &mut requests, &groups);
         let parts = [
             Part::List(claims.final_request()),
             Part::Constant(empty_list_digest()),
             Part::Constant([0; 4]),
         ];
         let statement = Statement::build(&mut tables, &shared, &mut requests, parts);
-        let calls = CALLS_PER_SIGNATURE as u64 * n as u64 + claims.blocks + 1;
+        let calls = groups * CALLS_PER_SIGNATURE as u64 + claims.blocks.clone() + 1;
         let keccak = tables.len();
-        tables.push(keccak_component(k, calls));
-        Self {
-            circuit: Circuit {
-                name: format!("leanXMSS aggregation, {n} signatures"),
-                tables,
-                keccak: verifier::circuit::KeccakSpec {
-                    table: keccak,
-                    channels: shared.keccak,
-                },
-                public_channel: shared.public,
+        tables.push(keccak_component_kind(k, calls));
+        let kind = CircuitKind {
+            name: "leanXMSS aggregation".into(),
+            params: 1,
+            tables,
+            keccak: verifier::circuit::KeccakSpec {
+                table: keccak,
+                channels: shared.keccak,
             },
+            public_channel: shared.public,
+        };
+        Self {
+            circuit: kind
+                .instantiate(&[n as u64])
+                .expect("an aggregation a circuit's tables hold"),
+            kind,
             signatures: n,
             sig_table,
             path_table,
@@ -391,7 +407,10 @@ impl XmssCircuit {
         crate::stage!("Fill", || assemble(&mut w, &self.circuit, &slots, &fragments));
         let claims: Vec<[u64; CLAIM_LANES]> = signed.iter().map(|(pk, m, _)| claim_lanes(&pk.to_bytes(), m)).collect();
         let list = self.claims.fill(&mut w, &claims);
-        let public = self.statement.fill(&mut w, [list, empty_list_digest(), [0; 4]]);
+        let params = [self.signatures as u64];
+        let public = self
+            .statement
+            .fill(&mut w, [list, empty_list_digest(), [0; 4]], &params);
         w.finish_keccak(&self.circuit);
         (w, public)
     }

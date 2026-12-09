@@ -27,8 +27,8 @@
 use lean_da::{BLOB_SYMBOLS, Blob, BlobMatrix, CELL_SYMBOLS, CELLS_PER_ROW, CODEWORD_SYMBOLS, DA_MAX_ROWS};
 use pcs::ntt::AdditiveNttF64;
 use verifier::circuit::{
-    CallOutput, Channels, Circuit, Direction, Expr, Structure, TableBuilder, gpow, keccak_call, keccak_component,
-    keccak_inputs, keccak_outputs,
+    CallOutput, Channels, Circuit, CircuitKind, Direction, Expr, Structure, TableBuilder, gpow, keccak_call,
+    keccak_component_kind, keccak_inputs, keccak_outputs,
 };
 use verifier::{E, K};
 
@@ -121,8 +121,8 @@ impl DaCircuit {
         let shared = SharedChannels::new(&mut channels);
         let [weight_ch, acc_ch] = std::array::from_fn(|_| channels.fresh());
         let mut requests = Requests::default();
-        let merkle_requests = requests.take(LEAVES as u64 - 1);
-        let head_requests = requests.take(2);
+        let merkle_requests = requests.take();
+        let head_requests = requests.take();
         let mut tables = Vec::new();
         let k = &shared.keccak;
         let ntt = AdditiveNttF64::standard(POSITION_BITS);
@@ -182,7 +182,7 @@ impl DaCircuit {
             &mut requests,
             &SpongeShape {
                 name: "da cells",
-                groups: LEAVES as u64,
+                groups: (LEAVES as u64).into(),
                 header: &[],
                 items: 0,
                 item_channel: K(0),
@@ -226,10 +226,7 @@ impl DaCircuit {
         }
         let weight = previous;
         for b in 0..blobs {
-            let id = t.structure(
-                format!("weight id {b}"),
-                row_ids((CODEWORD_SYMBOLS as u64) * b, 1, POSITION_BITS),
-            );
+            let id = t.structure(format!("weight id {b}"), row_ids((CODEWORD_SYMBOLS as u64) * b, 1));
             t.push(
                 format!("da weights: blob {b}"),
                 vec![Expr::constant(weight_ch), id, weight[0].clone(), weight[1].clone()],
@@ -256,7 +253,7 @@ impl DaCircuit {
             let output = CallOutput::Wide(Box::new(child.clone()));
             keccak_outputs(&mut t, k, &format!("da merkle: child {side}"), &req, &output, None);
         }
-        let req = t.structure("req", row_ids(merkle_requests, 1, bits));
+        let req = t.structure("req", row_ids(merkle_requests, 1));
         let message: Vec<Expr> = children.iter().flat_map(|c| c[..4].iter().cloned()).collect();
         keccak_inputs(&mut t, k, "da merkle: node", &req, &one_block_expr(&message), None);
         tables.push(t.build());
@@ -326,22 +323,25 @@ impl DaCircuit {
         let parts = [
             Part::Constant(empty_list_digest()),
             Part::Constant(empty_list_digest()),
-            Part::List(head_requests + 1),
+            Part::List((head_requests + 1).into()),
         ];
         let statement = Statement::build(&mut tables, &shared, &mut requests, parts);
         let calls = LEAVES as u64 * 2 * CELL_ROWS as u64 + (LEAVES as u64 - 1) + 2 + 1;
         let keccak = tables.len();
-        tables.push(keccak_component(k, calls));
-        Self {
-            circuit: Circuit {
-                name: format!("leanDA, {blobs} blobs, challenge {:016x}{:016x}", z.c1, z.c0),
-                tables,
-                keccak: verifier::circuit::KeccakSpec {
-                    table: keccak,
-                    channels: shared.keccak,
-                },
-                public_channel: shared.public,
+        tables.push(keccak_component_kind(k, calls.into()));
+        // Every count is a constant: the circuit is the one instance of a kind with no parameter.
+        let kind = CircuitKind {
+            name: format!("leanDA, {blobs} blobs, challenge {:016x}{:016x}", z.c1, z.c0),
+            params: 0,
+            tables,
+            keccak: verifier::circuit::KeccakSpec {
+                table: keccak,
+                channels: shared.keccak,
             },
+            public_channel: shared.public,
+        };
+        Self {
+            circuit: kind.instantiate(&[]).expect("a circuit of constant counts"),
             z,
             cells,
             cell_columns,
@@ -477,7 +477,7 @@ impl DaCircuit {
         assert_eq!(native, digest[..4], "the DA digest is the statement's");
         let public = self
             .statement
-            .fill(&mut w, [empty_list_digest(), empty_list_digest(), native]);
+            .fill(&mut w, [empty_list_digest(), empty_list_digest(), native], &[]);
         w.finish_keccak(&self.circuit);
         (w, public)
     }

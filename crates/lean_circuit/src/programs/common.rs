@@ -8,8 +8,8 @@
 use keccak256::{RATE, STATE_LANES};
 use verifier::K;
 use verifier::circuit::{
-    CallOutput, Channels, Direction, Expr, KeccakChannels, Structure, Table, TableBuilder, gpow, keccak_call,
-    single_column,
+    CallOutput, Channels, Count, Direction, Expr, KeccakChannels, Recipe, Scalar, TableBuilder, TableKind, gpow,
+    keccak_call, single_column,
 };
 
 use crate::witness::{CircuitWitness, TableWitness};
@@ -66,11 +66,18 @@ pub fn one_block_lanes(message: &[u64]) -> [u64; STATE_LANES] {
 }
 
 /// Disjoint ranges of request identifiers: every call of a circuit is `g^e` for an `e` no other call shares.
-/// The exponents start at 1, so every range's `e - 1` is an exponent too.
+/// A range is `2^REQUEST_RANGE_LOG` exponents, more than a table's rows times the calls a row makes, and where it
+/// starts depends on no size: the ranges are those of a circuit's kind, the same for every instance.
+/// The first range starts past 0, so every range's `e - 1` is an exponent too.
 #[derive(Debug)]
 pub struct Requests {
     next: u64,
 }
+
+/// The log of the exponents a range of request identifiers holds.
+pub const REQUEST_RANGE_LOG: usize = 44;
+
+const _: () = assert!(verifier::MAX_TABLE_LOG + 8 <= REQUEST_RANGE_LOG);
 
 impl Default for Requests {
     fn default() -> Self {
@@ -79,22 +86,23 @@ impl Default for Requests {
 }
 
 impl Requests {
-    /// The first of `count` fresh exponents.
-    pub fn take(&mut self, count: u64) -> u64 {
-        let base = self.next;
-        self.next += count;
+    /// The first exponent of a fresh range.
+    pub fn take(&mut self) -> u64 {
+        let base = self.next << REQUEST_RANGE_LOG;
+        self.next += 1;
+        assert!(self.next < 1 << (63 - REQUEST_RANGE_LOG), "ranges within the exponents");
         base
     }
 }
 
 /// `g^(base + stride z)`, the identifier of row `z`'s call among `stride` a row, as a structure column.
-pub fn row_ids(base: u64, stride: u64, log_height: usize) -> Structure {
-    Structure::gpow_index(base, stride, log_height)
+pub fn row_ids(base: u64, stride: u64) -> Recipe {
+    Recipe::gpow_rows(base, stride)
 }
 
 /// The indicator of the rows other than row 0.
-pub fn not_first(log_height: usize) -> Structure {
-    Structure::constant(K(1)) + Structure::pattern(0, log_height)
+pub fn not_first() -> Recipe {
+    Recipe::constant(K(1)) + Recipe::at(Count::Const(0))
 }
 
 /// The channels the programs share.
@@ -122,9 +130,9 @@ impl SharedChannels {
 #[derive(Clone, Debug)]
 pub struct ClaimList {
     /// The number of claims.
-    pub claims: u64,
+    pub claims: Count,
     /// The number of Keccak-256 blocks, and rows.
-    pub blocks: u64,
+    pub blocks: Count,
     /// The request identifier exponent of block 0's call, block `b`'s the `b`-th after it.
     pub requests: u64,
     /// The sponge's table.
@@ -138,44 +146,64 @@ pub struct ClaimList {
 pub const CLAIM_LANES: usize = 8;
 
 impl ClaimList {
+    /// The Keccak-256 blocks of a list of `claims` claims.
+    pub fn blocks_of(claims: u64) -> u64 {
+        8 * CLAIM_LANES as u64 * claims / RATE as u64 + 1
+    }
+
     /// The sponge over `claims` claims: its table, appended to `tables`.
+    /// The table is one of a kind: nothing in it but its recipes' counts reads the number of claims.
     pub fn build(
-        tables: &mut Vec<Table>,
+        tables: &mut Vec<TableKind>,
         shared: &SharedChannels,
         channels: &mut Channels,
         claim_channel: K,
         requests: &mut Requests,
-        claims: u64,
+        claims: &Count,
     ) -> Self {
-        assert!(claims > 0, "an empty list hashes the empty string, a constant");
-        let stream = CLAIM_LANES as u64 * claims;
-        let blocks = 8 * stream / RATE as u64 + 1;
-        let base = requests.take(blocks);
+        let stream = claims.clone() * CLAIM_LANES as u64;
+        let blocks = (stream.clone() * 8) / RATE as u64 + 1;
+        let base = requests.take();
         let wire = channels.fresh();
-        let mut t = TableBuilder::new("claim list", blocks);
-        let bits = t.log_height();
+        // The claims' gates read the row index modulo 8.
+        let mut t = TableBuilder::with_height("claim list", blocks.clone(), 3);
         let message: [Expr; RATE_LANES] = t.committed_array("m");
         let next: [Expr; 7] = t.committed_array("next");
         let state: [Expr; STATE_LANES] = t.committed_array("state");
-        let not_first = t.structure("not first", not_first(bits));
-        let last = t.structure("last", Structure::pattern(blocks - 1, bits));
-        let first = t.structure("first", Structure::pattern(0, bits));
-        let not_last = t.structure("not last", Structure::less_than(blocks - 1, bits));
+        let last_row = blocks.clone().less(1);
+        let last = Recipe::at(last_row.clone());
+        let not_first = t.structure("not first", not_first());
+        let first = t.structure("first", Recipe::at(Count::Const(0)));
+        let not_last = t.structure("not last", Recipe::below(last_row));
 
         // Block 0 starts from the zero state.
         for lane in &state {
             t.constrain(&(&first * lane));
         }
-        // The last block holds the padding past the stream.
-        let end = (stream - 17 * (blocks - 1)) as usize;
-        for (l, lane) in message.iter().enumerate().skip(end) {
-            let first = if l == end { PAD_FIRST } else { 0 };
-            let pad = first | if l == RATE_LANES - 1 { PAD_LAST } else { 0 };
-            t.constrain(&(&last * &(lane.clone() + K(pad))));
+        // The last block holds the padding past the stream, which ends at one of the block's 17 lanes: lane `l` is
+        // padding when the stream ends at or before it, and the lane the stream ends at holds the first padding byte.
+        let end = stream % RATE_LANES as u64;
+        for (l, lane) in message.iter().enumerate() {
+            let cases = |f: &dyn Fn(usize) -> u64| -> Vec<K> { (0..RATE_LANES).map(|end| K(f(end))).collect() };
+            let padded = cases(&|end| u64::from(l >= end));
+            let value = cases(&|end| {
+                let first = if l == end { PAD_FIRST } else { 0 };
+                let last = if l == RATE_LANES - 1 { PAD_LAST } else { 0 };
+                if l >= end { first | last } else { 0 }
+            });
+            let padded = t.structure(
+                format!("padded {l}"),
+                last.clone().scaled(Scalar::Select(end.clone(), padded)),
+            );
+            let value = t.structure(
+                format!("padding {l}"),
+                last.clone().scaled(Scalar::Select(end.clone(), value)),
+            );
+            t.constrain(&(&(&padded * lane) + &value));
         }
         // The seven lanes after a block are the next block's first seven.
-        let ids = t.structure("id", Structure::gpow_index(0, 1, bits));
-        let next_ids = t.structure("next id", Structure::gpow_index(1, 1, bits));
+        let ids = t.structure("id", row_ids(0, 1));
+        let next_ids = t.structure("next id", row_ids(1, 1));
         let wire_tuple = |id: &Expr, lanes: &[Expr]| [vec![Expr::constant(wire), id.clone()], lanes.to_vec()].concat();
         t.flush(
             Direction::Push,
@@ -191,8 +219,8 @@ impl ClaimList {
         );
 
         // The sponge: block b's call absorbs its lanes into the state the previous call left.
-        let req = t.structure("req", row_ids(base, 1, bits));
-        let prev_req = t.structure("previous req", row_ids(base - 1, 1, bits));
+        let req = t.structure("req", row_ids(base, 1));
+        let prev_req = t.structure("previous req", row_ids(base - 1, 1));
         let input: [Expr; STATE_LANES] = std::array::from_fn(|l| match message.get(l) {
             Some(m) => &state[l] + m,
             None => state[l].clone(),
@@ -211,27 +239,16 @@ impl ClaimList {
         // The claims, by the class of the row index modulo 8: a period is 8 blocks of 17 lanes, 17 claims of 8.
         let extended: Vec<Expr> = message.iter().chain(&next).cloned().collect();
         for class in 0..8u64 {
-            if bits < 3 && class >= 1 << bits {
-                continue;
-            }
-            let selector = Structure::pattern(class, 3.min(bits));
+            let selector = Recipe::pattern(class, 3);
             let first_claim = (17 * class).div_ceil(8);
             let last_claim = (17 * class + 16) / 8;
             for within in first_claim..=last_claim {
                 let offset = (8 * within - 17 * class) as usize;
                 // Claim `17 q + within` exists while `q < ceil((claims - within) / 17)`, the rows below 8 times that.
-                let periods = claims.saturating_sub(within).div_ceil(17);
-                let rows = (8 * periods).min(1 << bits);
-                let gate = selector.times(&Structure::less_than(rows, bits));
-                if gate.values(bits).iter().all(|&v| v == 0) {
-                    continue;
-                }
+                let periods = claims.clone().less(within).div_ceil(17);
+                let gate = selector.times(&Recipe::below(periods * 8));
                 let gate = t.structure(format!("claim gate {class}.{within}"), gate);
-                let steps: Vec<u64> = (0..bits).map(|i| if i < 3 { 0 } else { 17 << (i - 3) }).collect();
-                let id = t.structure(
-                    format!("claim id {class}.{within}"),
-                    Structure::gpow_affine(within, &steps),
-                );
+                let id = t.structure(format!("claim id {class}.{within}"), Recipe::gpow_high(within, 3, 17));
                 let coords = [
                     vec![Expr::constant(claim_channel), id],
                     extended[offset..offset + CLAIM_LANES].to_vec(),
@@ -247,7 +264,7 @@ impl ClaimList {
         let table = tables.len();
         tables.push(t.build());
         Self {
-            claims,
+            claims: claims.clone(),
             blocks,
             requests: base,
             table,
@@ -258,18 +275,17 @@ impl ClaimList {
     }
 
     /// The request identifier of the last block's call, whose first four output lanes are the list's digest.
-    pub fn final_request(&self) -> u64 {
-        self.requests + self.blocks - 1
+    pub fn final_request(&self) -> Count {
+        self.blocks.clone() + (self.requests - 1)
     }
 
     /// Fill the sponge's rows from the claims' lanes and record its calls.
     /// Returns the digest's lanes.
     pub fn fill(&self, witness: &mut CircuitWitness, claims: &[[u64; CLAIM_LANES]]) -> [u64; 4] {
-        assert_eq!(claims.len() as u64, self.claims);
         let mut bytes: Vec<u8> = claims.iter().flatten().flat_map(|l| l.to_le_bytes()).collect();
         let digest = keccak256::hash(&bytes);
         let n = bytes.len();
-        let blocks = self.blocks as usize;
+        let blocks = Self::blocks_of(claims.len() as u64) as usize;
         bytes.resize(blocks * RATE + 7 * 8, 0);
         bytes[n] ^= PAD_FIRST as u8;
         bytes[blocks * RATE - 1] ^= 0x80;
@@ -306,7 +322,8 @@ impl ClaimList {
 #[derive(Clone, Debug)]
 pub enum Part {
     Constant([u64; 4]),
-    List(u64),
+    /// The exponent of the request identifier of the list's last call.
+    List(Count),
 }
 
 /// The statement: one row that pulls the public tuple and the claim lists' digests and hashes them.
@@ -333,8 +350,13 @@ pub fn empty_list_digest() -> [u64; 4] {
 
 impl Statement {
     /// The statement over the leanXMSS list's digest, the leanSPHINCS list's and the DA digest.
-    pub fn build(tables: &mut Vec<Table>, shared: &SharedChannels, requests: &mut Requests, parts: [Part; 3]) -> Self {
-        let request = requests.take(1);
+    pub fn build(
+        tables: &mut Vec<TableKind>,
+        shared: &SharedChannels,
+        requests: &mut Requests,
+        parts: [Part; 3],
+    ) -> Self {
+        let request = requests.take();
         let mut t = TableBuilder::new("statement", 1);
         let output: [Expr; 16] = t.committed_array("statement");
         let mut public = vec![Expr::constant(shared.public)];
@@ -347,7 +369,8 @@ impl Statement {
                 Part::Constant(lanes) => message.extend(lanes.map(|l| Expr::constant(K(l)))),
                 Part::List(req) => {
                     let digest: [Expr; 16] = t.committed_array(&format!("digest {p}"));
-                    let req = Expr::constant(gpow(*req));
+                    // Which call is the list's last depends on its length: a scalar of the kind, not a constant.
+                    let req = t.structure(format!("list request {p}"), Recipe::scalar(Scalar::Gpow(req.clone())));
                     let wide = CallOutput::Wide(Box::new(digest.clone()));
                     verifier::circuit::keccak_outputs(&mut t, &shared.keccak, "statement: list", &req, &wide, None);
                     message.extend(digest[..4].iter().cloned());
@@ -377,9 +400,9 @@ impl Statement {
         }
     }
 
-    /// Fill the row from the parts' digests and record the call.
+    /// Fill the row from the parts' digests and record the call, in the instance at `params`.
     /// Returns the public input.
-    pub fn fill(&self, witness: &mut CircuitWitness, digests: [[u64; 4]; 3]) -> [u8; 32] {
+    pub fn fill(&self, witness: &mut CircuitWitness, digests: [[u64; 4]; 3], params: &[u64]) -> [u8; 32] {
         let mut message: Vec<u64> = statement_seed().to_vec();
         let mut pulled = self.pulled.iter();
         for (part, digest) in self.parts.iter().zip(digests) {
@@ -389,10 +412,11 @@ impl Statement {
             message.extend(digest);
             if let Part::List(req) = part {
                 let columns = pulled.next().expect("a column set per list");
+                let req = gpow(req.eval(params).expect("the instance's parameters")).0;
                 let call = witness
                     .keccak
                     .iter()
-                    .find(|c| c.req == gpow(*req).0)
+                    .find(|c| c.req == req)
                     .expect("the list was filled first");
                 let out = call.output;
                 fill_lanes(&mut witness.tables[self.table], 0, columns, &out[..16]);

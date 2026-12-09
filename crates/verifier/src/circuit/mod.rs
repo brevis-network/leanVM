@@ -17,14 +17,19 @@
 
 mod expr;
 mod keccak;
+mod kind;
 mod layout;
 mod structure;
 mod verify;
 
 pub use expr::{Expr, Monomial};
 pub use keccak::{
-    CallOutput, KECCAK_FULL, KECCAK_REQ, KECCAK_WIDE, KeccakChannels, keccak_call, keccak_component, keccak_inputs,
-    keccak_output_part, keccak_outputs,
+    CallOutput, KECCAK_FULL, KECCAK_REQ, KECCAK_WIDE, KeccakChannels, keccak_call, keccak_component,
+    keccak_component_kind, keccak_inputs, keccak_output_part, keccak_outputs,
+};
+pub use kind::{
+    Atom, CircuitKind, ColumnKind, Count, KIND_TAG, Recipe, RecipeTerm, Scalar, TableKind, instance_header,
+    instance_iv, verify_kind,
 };
 pub use layout::CircuitLayout;
 pub use structure::{G, Separable, Structure, gpow};
@@ -131,6 +136,32 @@ pub fn padding_indicator(rows: u64, log_height: usize) -> Structure {
     Structure::constant(K(1)) + Structure::less_than(rows, log_height)
 }
 
+/// A word of the bytes an IV hashes.
+fn put(out: &mut Vec<u8>, v: u64) {
+    out.extend(v.to_le_bytes());
+}
+
+/// A string of the bytes an IV hashes, led by its length.
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    put(out, s.len() as u64);
+    out.extend(s.as_bytes());
+}
+
+/// A polynomial of the bytes an IV hashes: its terms, each a monomial and its coefficient.
+fn put_expr(out: &mut Vec<u8>, e: &Expr) {
+    put(out, e.terms().len() as u64);
+    for &(m, c) in e.terms() {
+        let (kind, a, b) = match m {
+            Monomial::One => (0, 0, 0),
+            Monomial::Linear(a) => (1, a, 0),
+            Monomial::Quadratic(a, b) => (2, a, b),
+        };
+        for v in [kind, a as u64, b as u64, c.0] {
+            put(out, v);
+        }
+    }
+}
+
 /// Why a circuit is not well formed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MalformedCircuit(pub String);
@@ -154,24 +185,6 @@ impl Circuit {
     /// circuit verifies for no other.
     pub fn fiat_shamir_iv(&self) -> Digest {
         let mut out = CIRCUIT_TAG.to_vec();
-        let put = |out: &mut Vec<u8>, v: u64| out.extend(v.to_le_bytes());
-        let put_str = |out: &mut Vec<u8>, s: &str| {
-            out.extend((s.len() as u64).to_le_bytes());
-            out.extend(s.as_bytes());
-        };
-        let put_expr = |out: &mut Vec<u8>, e: &Expr| {
-            put(out, e.terms().len() as u64);
-            for &(m, c) in e.terms() {
-                let (kind, a, b) = match m {
-                    Monomial::One => (0, 0, 0),
-                    Monomial::Linear(a) => (1, a, 0),
-                    Monomial::Quadratic(a, b) => (2, a, b),
-                };
-                for v in [kind, a as u64, b as u64, c.0] {
-                    put(out, v);
-                }
-            }
-        };
         put_str(&mut out, &self.name);
         put(&mut out, self.keccak.table as u64);
         put(&mut out, self.public_channel.0);
@@ -342,25 +355,27 @@ impl Circuit {
     }
 }
 
-/// Builds one table, column by column.
+/// Builds one table of a kind, column by column.
+/// A table whose rows are a constant is a table of a circuit with no parameter: `build().fixed()`.
 #[derive(Debug)]
 pub struct TableBuilder {
-    table: Table,
+    table: TableKind,
 }
 
 impl TableBuilder {
     /// A table of `rows` active rows, of height the least power of two holding them.
-    pub fn new(name: impl Into<String>, rows: u64) -> Self {
-        Self::with_height(name, rows, crate::multilinear::log2_ceil(rows))
+    pub fn new(name: impl Into<String>, rows: impl Into<Count>) -> Self {
+        Self::with_height(name, rows, 0)
     }
 
-    /// A table of `rows` active rows and height `2^log_height`.
-    pub fn with_height(name: impl Into<String>, rows: u64, log_height: usize) -> Self {
+    /// A table of `rows` active rows and height `2^min_log_height` at least: the height its recipes need, whatever
+    /// the rows.
+    pub fn with_height(name: impl Into<String>, rows: impl Into<Count>, min_log_height: usize) -> Self {
         Self {
-            table: Table {
+            table: TableKind {
                 name: name.into(),
-                rows,
-                log_height,
+                rows: rows.into(),
+                min_log_height,
                 columns: Vec::new(),
                 names: Vec::new(),
                 padding: Vec::new(),
@@ -370,9 +385,14 @@ impl TableBuilder {
         }
     }
 
-    /// The height's log.
+    /// The height's log, of a table whose rows are a constant.
+    ///
+    /// # Panics
+    ///
+    /// If the rows are not a constant: such a table's recipes read no height.
     pub fn log_height(&self) -> usize {
-        self.table.log_height
+        let rows = self.table.rows.constant().expect("a table of constant rows");
+        crate::multilinear::log2_ceil(rows).max(self.table.min_log_height)
     }
 
     /// The number of columns so far.
@@ -380,7 +400,7 @@ impl TableBuilder {
         self.table.columns.len()
     }
 
-    fn add(&mut self, column: Column, name: String) -> Expr {
+    fn add(&mut self, column: ColumnKind, name: String) -> Expr {
         self.table.columns.push(column);
         self.table.names.push(name);
         self.table.padding.push(K(0));
@@ -389,7 +409,7 @@ impl TableBuilder {
 
     /// A new committed column, zero on padding rows.
     pub fn committed(&mut self, name: impl Into<String>) -> Expr {
-        self.add(Column::Committed, name.into())
+        self.add(ColumnKind::Committed, name.into())
     }
 
     /// `N` new committed columns, `name_0` to `name_{N-1}`.
@@ -404,14 +424,19 @@ impl TableBuilder {
         b
     }
 
-    /// A structure column.
-    pub fn structure(&mut self, name: impl Into<String>, s: Structure) -> Expr {
-        self.add(Column::Structure(s), name.into())
+    /// A structure column: a recipe, or a structure column of a table of constant rows.
+    pub fn structure(&mut self, name: impl Into<String>, s: impl Into<Recipe>) -> Expr {
+        self.add(ColumnKind::Structure(s.into()), name.into())
     }
 
     /// A Keccak lane column, input or output.
     pub fn keccak_lane(&mut self, column: Column) -> Expr {
         let name = format!("{column:?}");
+        let column = match column {
+            Column::KeccakIn(l) => ColumnKind::KeccakIn(l),
+            Column::KeccakOut(l) => ColumnKind::KeccakOut(l),
+            Column::Committed | Column::Structure(_) => panic!("a Keccak lane"),
+        };
         self.add(column, name)
     }
 
@@ -455,15 +480,27 @@ impl TableBuilder {
     }
 
     /// The table, each committed gate pinned to zero on the padding rows.
-    pub fn build(mut self) -> Table {
+    /// A table whose rows are a constant that fills its height has no padding row and needs no pin; one whose rows
+    /// are a count always has the pin, since some instance has padding rows.
+    pub fn build(self) -> TableKind {
+        let full = (self.table.rows.constant()).is_some_and(|rows| rows >= 1 << self.log_height());
+        self.finish(!full)
+    }
+
+    /// The table, its committed gates pinned whatever its rows: a table that must be one function of its rows.
+    pub fn build_pinned(self) -> TableKind {
+        self.finish(true)
+    }
+
+    fn finish(mut self, pin: bool) -> TableKind {
         let mut gates: Vec<usize> = (self.table.flushes.iter())
             .filter_map(|f| f.gate)
-            .filter(|&g| self.table.columns[g] == Column::Committed)
+            .filter(|&g| self.table.columns[g] == ColumnKind::Committed)
             .collect();
         gates.sort_unstable();
         gates.dedup();
-        if !gates.is_empty() && self.table.rows < 1 << self.table.log_height {
-            let padding = padding_indicator(self.table.rows, self.table.log_height);
+        if !gates.is_empty() && pin {
+            let padding = Recipe::constant(K(1)) + Recipe::below(self.table.rows.clone());
             let inactive = self.structure("padding row", padding);
             for g in gates {
                 self.constrain(&(&inactive * &Expr::col(g)));
@@ -524,7 +561,7 @@ mod tests {
         u.pull("pull", vec![Expr::constant(channel), y]);
         Circuit {
             name: "gated".into(),
-            tables: vec![t.build(), u.build(), keccak_component(&keccak, 1)],
+            tables: vec![t.build().fixed(), u.build().fixed(), keccak_component(&keccak, 1)],
             keccak: KeccakSpec {
                 table: 2,
                 channels: keccak,

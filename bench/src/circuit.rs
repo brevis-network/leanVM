@@ -10,7 +10,7 @@ use lean_circuit::programs::sphincs::SphincsCircuit;
 use lean_circuit::programs::xmss::XmssCircuit;
 use lean_circuit::{ProvingKey, Stats, prove_with_key};
 use stable_lean_vm_core::StableProver;
-use verifier::circuit::verify_circuit;
+use verifier::circuit::{CircuitKind, instance_header, instance_iv, verify_circuit, verify_kind};
 
 fn report(label: &str, stats: &Stats, proof_bytes: usize, prove_time: &Timing) {
     println!("{label}");
@@ -45,6 +45,11 @@ trait Program {
     fn witness(&self) -> (lean_circuit::CircuitWitness, [u8; 32]);
     /// What the verifier does from the claims alone: rebuild the circuit and the statement.
     fn verifier_side(&self) -> (verifier::circuit::Circuit, [u8; 32]);
+    /// The kind the circuit is an instance of and the instance's parameters, for a program whose key reads no size:
+    /// its proof then verifies against the kind's IV alone.
+    fn kind(&self) -> Option<(&CircuitKind, Vec<u64>)> {
+        None
+    }
 }
 
 struct Xmss {
@@ -67,6 +72,9 @@ impl Program for Xmss {
             .collect();
         let statement = native_statement([list_digest(&claims), empty_list_digest()], [0; 4]);
         (XmssCircuit::new(claims.len()).circuit, statement)
+    }
+    fn kind(&self) -> Option<(&CircuitKind, Vec<u64>)> {
+        Some((&self.circuit.kind, vec![self.circuit.signatures as u64]))
     }
 }
 
@@ -253,19 +261,35 @@ pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate
     };
     let trace_span = tracing::info_span!("circuit", log_inv_rate).entered();
     // The key is the circuit's, not the proof's: built once, as the VM's program is compiled once.
+    // A kind's IV is the key of every size: the proof then leads with its parameters, and the verifier builds the
+    // instance from them.
+    let kind = program.kind().map(|(kind, params)| (kind, kind.iv(), params));
     let started = std::time::Instant::now();
-    let key = ProvingKey::new(program.circuit()).expect("a well-formed circuit");
+    let key = match &kind {
+        Some((_, iv, params)) => ProvingKey::with_iv(program.circuit(), instance_iv(*iv, params)),
+        None => ProvingKey::new(program.circuit()),
+    }
+    .expect("a well-formed circuit");
     let key_time = started.elapsed();
     let ((proof, stats, public), prove_time) = plan.warm_then_measure(|last| {
         let _quiet = (!last).then(bench_harness::suppress_tracing);
         let (witness, public) = program.witness();
         let (proof, stats) = prove_with_key(&key, &witness, &public, log_inv_rate).expect("the circuit proves");
-        (proof, stats, public)
+        let header = kind
+            .as_ref()
+            .map_or(Vec::new(), |(_, _, params)| instance_header(params));
+        ([header, proof].concat(), stats, public)
     });
     let (_, verify_time) = Plan::new(plan.repeat, 0).measure_quiet(|_| {
         let (circuit, statement) = program.verifier_side();
         assert_eq!(statement, public, "the statement is the claims'");
-        verify_circuit(&circuit, &statement, &proof).expect("the proof verifies");
+        match &kind {
+            Some((kind, iv, params)) => {
+                let named = verify_kind(kind, *iv, &statement, &proof).expect("the proof verifies");
+                assert_eq!(&named, params, "the size the proof names");
+            }
+            None => verify_circuit(&circuit, &statement, &proof).expect("the proof verifies"),
+        }
     });
     drop(trace_span);
     report(&format!("\ncircuit, {label}"), &stats, proof.len(), &prove_time);
@@ -283,6 +307,10 @@ pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate
         "  key, once per circuit       : {} s",
         pretty_f64(key_time.as_secs_f64())
     );
+    if let Some((_, iv, _)) = &kind {
+        let hex: String = iv.0[..8].iter().map(|b| format!("{b:02x}")).collect();
+        println!("  verifying key               : {hex}..., the same for every size");
+    }
 }
 
 #[cfg(any())] // not ported to main's leanXMSS and proof format yet
