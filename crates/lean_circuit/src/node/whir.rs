@@ -68,6 +68,16 @@ const TAIL_IDS: u64 = 1 << 48;
 const TAIL_RANGE: u64 = 256;
 /// The exponent that sets a level row's return from the point sink apart from a child row's.
 const SINK_RET: u64 = 1 << 47;
+/// The least variables WHIR's last level leaves, and the most.
+const RESIDUAL: [usize; 2] = [2, verifier::RESIDUAL_MAX_LOG];
+/// Coefficients of the final polynomial at most: one a point of the residual cube, and one a fold of the level.
+const POLY: usize = (1 << RESIDUAL[1]) + FOLDS[0];
+/// Coefficients of the final polynomial one tuple beside a state carries.
+const POLY_SIDE: usize = 6;
+/// The subspace values a query reads by their place: the bits of an index of the final polynomial.
+const PLACES: usize = 6;
+
+const _: () = assert!(POLY <= 1 << PLACES && RESIDUAL[1] == RESIDUAL[0] + 3);
 /// The log of the rows a query takes in the subspace table: a row a subspace value, more than a domain has bits.
 const GROUP_LOG: usize = 5;
 /// The rows a query takes in the subspace table.
@@ -110,13 +120,16 @@ pub struct Levels {
     act: Expr,
     cont: Expr,
     last: Expr,
-    entries: [Expr; 6],
-    counts: [Expr; 2],
+    entries: [Expr; 5],
+    count: Expr,
     folds: Expr,
     claim_folded: Ext,
     /// The folds' challenges, `alpha` then `beta`, by how many folds follow.
     challenges: [[Ext; 2]; FOLDS[1]],
     after_folds: [Expr; 2],
+    /// The final polynomial's coefficients, and whether the residual has at least 3, at least 4, and 5 variables.
+    poly: Vec<Ext>,
+    residual: [Expr; 3],
     after_poly: [Expr; 2],
     next_root: [Ext; 2],
     /// The folded polynomial's high part, a coefficient a fold.
@@ -173,6 +186,8 @@ pub struct Bits {
     weight: Ext,
     acc_out: Ext,
     weight_out: Ext,
+    fin: Expr,
+    poly: Vec<Ext>,
 }
 
 /// A queries' table: a row a query, of leaves of 32 words or of 64.
@@ -203,8 +218,14 @@ pub struct Queries {
     lambda: Ext,
     acc: Ext,
     weight: Ext,
-    /// The subspace values 0, 1 and 2, then the one past the last coordinate.
-    what: [Expr; 4],
+    /// The subspace values by their place, then the one past the last coordinate.
+    what: Vec<Expr>,
+    fin: Expr,
+    /// In the table of 32 words: the final polynomial's coefficients, the products of subspace values its basis
+    /// takes, by index, and its value at the query.
+    poly: Vec<Ext>,
+    powers: Vec<Option<Expr>>,
+    poly_value: Option<Ext>,
     /// Each fold's `alpha + beta x`, by fold.
     affine: Vec<Ext>,
     /// What each fold leaves, by fold.
@@ -297,31 +318,41 @@ fn c(channel: K) -> Expr {
     Expr::constant(channel)
 }
 
-/// The four tuples beside a state, to the row `id`: the folds' challenges by how many folds follow them, the last
-/// three folds' then the others'; the high part's coefficients; and `lambda` with the running sum and weight.
+/// The tuples beside a state, to the row `id`: the folds' challenges by how many folds follow them, the last three
+/// folds' then the others'; the high part's coefficients; `lambda` with the running sum and weight and whether the
+/// level is the last; then the final polynomial's coefficients, six a tuple, where `poly` holds them.
+#[allow(clippy::too_many_arguments)]
 fn side(
-    channels: &[K; 4],
+    channels: &[K],
     id: &Expr,
     challenges: &[[Ext; 2]],
     high: &[Ext],
     lambda: &Ext,
     acc: &Ext,
     weight: &Ext,
-) -> [Vec<Expr>; 4] {
+    fin: &Expr,
+    poly: &[Ext],
+) -> Vec<Vec<Expr>> {
     let pairs = |folds: &[[Ext; 2]]| -> Vec<Expr> { folds.iter().flatten().flat_map(Ext::coords).collect() };
+    let flat = |values: &[Ext]| -> Vec<Expr> { values.iter().flat_map(Ext::coords).collect() };
     let lead = |k: usize| vec![c(channels[k]), id.clone()];
-    [
+    let mut tuples = vec![
         [lead(0), pairs(&challenges[..SIDE_FOLDS])].concat(),
         [lead(1), pairs(&challenges[SIDE_FOLDS..])].concat(),
-        [lead(2), high.iter().flat_map(Ext::coords).collect()].concat(),
+        [lead(2), flat(high)].concat(),
         [
             lead(3),
             lambda.coords().to_vec(),
             acc.coords().to_vec(),
             weight.coords().to_vec(),
+            vec![fin.clone()],
         ]
         .concat(),
-    ]
+    ];
+    for (k, coefficients) in poly.chunks(POLY_SIDE).enumerate() {
+        tuples.push([lead(4 + k), flat(coefficients)].concat());
+    }
+    tuples
 }
 
 /// A challenge a level's queries are cut from, as the transcript gave it.
@@ -334,12 +365,15 @@ struct Sample {
 }
 
 /// What a level's queries fold by: each fold's `alpha` and `beta` in the folds' order, the folded polynomial's high
-/// part, and `lambda`.
+/// part, and `lambda`; and what the last level's fold to.
 #[derive(Clone, Debug)]
 struct Constants {
     rounds: Vec<(E, E)>,
     high: Vec<E>,
     lambda: E,
+    /// Whether the level is the last, and then the final polynomial's coefficients, zero past the ones it has.
+    last: bool,
+    poly: Vec<E>,
 }
 
 impl Whir {
@@ -434,11 +468,20 @@ impl Whir {
 
             // The final polynomial on the last level; elsewhere the next root, the folded polynomial's high part
             // and the out-of-domain sample.
-            let mut poly = Vec::new();
+            let mut poly = vec![E::ZERO; POLY];
             if !l.root {
-                row.set(&lv.entries[1], gpow(trace.len(skip.table) as u64).0);
-                row.set(&lv.counts[0], gpow(l.poly.len() as u64).0);
-                poly = skip.walk(tr, grind, trace, sponge, next, &l.poly, id, 4);
+                assert!(
+                    (RESIDUAL[0]..=RESIDUAL[1]).contains(&l.mu),
+                    "a residual of two to five variables"
+                );
+                assert_eq!(l.poly, (1 << l.mu) + l.rounds, "a coefficient a point, then one a fold");
+                for (coefficient, column) in poly.iter_mut().zip(&lv.poly).take(l.poly) {
+                    *coefficient = read(tr, grind, trace, sponge, next);
+                    row.set_ext(column, *coefficient);
+                }
+                for (more, column) in lv.residual.iter().enumerate() {
+                    row.set(column, u64::from(l.mu > RESIDUAL[0] + more));
+                }
             }
             counters(&mut row, &lv.after_poly, sponge);
             let mut next_root = root;
@@ -454,8 +497,8 @@ impl Whir {
                     *coefficient = read(tr, grind, trace, sponge, next);
                     row.set_ext(column, *coefficient);
                 }
-                row.set(&lv.entries[2], gpow(trace.len(skip.table) as u64).0);
-                row.set(&lv.counts[1], gpow(l.middle.len() as u64).0);
+                row.set(&lv.entries[1], gpow(trace.len(skip.table) as u64).0);
+                row.set(&lv.count, gpow(l.middle.len() as u64).0);
                 skip.walk(tr, grind, trace, sponge, next, &l.middle, id, 2);
             }
             counters(&mut row, &lv.after_middle, sponge);
@@ -472,7 +515,7 @@ impl Whir {
             row.set(&lv.per_word, gpow(per_word as u64).0);
             row.set(&lv.depth, gpow(l.depth as u64).0);
             row.set(&lv.mu, gpow(l.mu as u64).0);
-            row.set(&lv.entries[3], gpow(trace.len(self.bits.table) as u64).0);
+            row.set(&lv.entries[2], gpow(trace.len(self.bits.table) as u64).0);
             assert_eq!(paths.len(), l.count, "a path a query");
             let samples: Vec<Sample> = (0..l.samples)
                 .map(|sample| {
@@ -502,19 +545,23 @@ impl Whir {
                 // reads it.
                 let point = TAIL_IDS + TAIL_RANGE * z;
                 let mut end = claim;
-                row.set(&lv.entries[4], gpow(trace.len(plain.table) as u64).0);
+                row.set(&lv.entries[3], gpow(trace.len(plain.table) as u64).0);
                 let tail = plain.walk(tr, grind, trace, sponge, next, &mut end, l.mu, false, point, id);
                 row.set_ext(&lv.claim_end, end);
-                row.set(&lv.entries[5], gpow(trace.len(sink.at.table) as u64).0);
+                row.set(&lv.entries[4], gpow(trace.len(sink.at.table) as u64).0);
                 sink.walk(trace, point, &tail, gpow(SINK_RET + z).0);
             }
             counters(&mut row, &lv.after_tail, sponge);
 
             // The queries' rows: what each folds to, and the level's sum of them.
-            let constants = Constants { rounds, high, lambda };
-            let final_poly = (!l.root).then_some(&poly[..]);
-            let (batched, weight_end) =
-                self.fill_queries(trace, l, paths, root, level0, id, &samples, &constants, final_poly);
+            let constants = Constants {
+                rounds,
+                high,
+                lambda,
+                last: !l.root,
+                poly,
+            };
+            let (batched, weight_end) = self.fill_queries(trace, l, paths, root, level0, id, &samples, &constants);
             row.set_ext(&lv.batched, batched);
             row.set_ext(&lv.weight_end, weight_end);
             let products = [lambda * ood, lambda * lambda];
@@ -540,7 +587,6 @@ impl Whir {
         ret: u64,
         samples: &[Sample],
         constants: &Constants,
-        final_poly: Option<&[E]>,
     ) -> (E, E) {
         let b = &self.bits;
         let k = usize::from(level0);
@@ -576,6 +622,10 @@ impl Whir {
                 row.set_ext(column, coefficient);
             }
             row.set_ext(&b.lambda, constants.lambda);
+            row.set(&b.fin, u64::from(constants.last));
+            for (column, &coefficient) in b.poly.iter().zip(&constants.poly) {
+                row.set_ext(column, coefficient);
+            }
             row.set_ext(&b.acc, acc);
             row.set_ext(&b.weight, weight);
             let word = u128::from(sample.value.c0) | u128::from(sample.value.c1) << 64;
@@ -607,7 +657,6 @@ impl Whir {
                     id,
                     constants,
                     (acc, weight),
-                    final_poly,
                     &native,
                 );
             }
@@ -636,7 +685,6 @@ impl Whir {
         ret: u64,
         constants: &Constants,
         sum: (E, E),
-        final_poly: Option<&[E]>,
         native: &verifier::Subspace,
     ) -> (E, E) {
         let q = &self.queries[usize::from(level0)];
@@ -717,8 +765,12 @@ impl Whir {
             fold_row(lanes_of(&path.leaf, level0), K(x), &constants.rounds),
             "the native fold of the leaf"
         );
-        if let Some(poly) = final_poly {
-            assert_eq!(value, novel_eval(poly, &what), "a query of the final polynomial");
+        if constants.last {
+            assert_eq!(
+                value,
+                novel_eval(&constants.poly, &what),
+                "a query of the final polynomial"
+            );
         }
         trace.push(q.table, row);
         sum
@@ -974,8 +1026,12 @@ impl Levels {
         let high: [Ext; FOLDS[1]] = std::array::from_fn(|j| Ext::committed(&mut t, &format!("high {j}")));
         let [ood, lambda, batched, weight_end] =
             ["ood", "lambda", "batched", "weight end"].map(|name| Ext::committed(&mut t, name));
-        let entries: [Expr; 6] = t.committed_array("entry");
-        let counts: [Expr; 2] = t.committed_array("count");
+        let entries: [Expr; 5] = t.committed_array("entry");
+        let count = t.committed("count");
+        let poly: Vec<Ext> = (0..POLY)
+            .map(|j| Ext::committed(&mut t, &format!("poly {j}")))
+            .collect();
+        let residual: [Expr; 3] = std::array::from_fn(|more| t.boolean(format!("residual past {more}")));
         let claim_end = Ext::committed(&mut t, "claim end");
         let pair =
             |t: &mut TableBuilder, name: &str| [t.committed(format!("sid {name}")), t.committed(format!("cid {name}"))];
@@ -1001,19 +1057,59 @@ impl Levels {
         // next root, the high part and the out-of-domain sample, and its sumcheck where the others draw `lambda`.
         t.constrain(&(&last * &(left.clone() + gpow(1))));
         for i in 0..2 {
-            t.constrain(&(&cont * &(&after_poly[i] + &after_folds[i])));
             t.constrain(&(&last * &(&after_middle[i] + &after_poly[i])));
         }
-        for free in [&entries[1], &counts[0], &entries[4], &entries[5]]
+        for free in [&entries[3], &entries[4]]
             .into_iter()
             .cloned()
             .chain(claim_end.coords())
         {
             t.constrain(&(&cont * &free));
         }
-        for free in [&entries[2], &counts[1]] {
+        for free in [&entries[1], &count] {
             t.constrain(&(&last * free));
         }
+        // The final polynomial, on the last level: a coefficient a point of the residual cube, of two to five
+        // variables, then one a fold. The flags say how far past two the variables go, and so which coefficients the
+        // row reads; the others are zero.
+        let more = |k: usize| RESIDUAL[0] + k;
+        for (k, flag) in residual.iter().enumerate() {
+            let below = if k == 0 { &last } else { &residual[k - 1] };
+            t.constrain(&(flag * &idle(below)));
+        }
+        let variables = residual
+            .iter()
+            .enumerate()
+            .fold(&act * gpow(more(0) as u64), |sum, (k, flag)| {
+                &sum + &(flag * (gpow(more(k) as u64) + gpow(more(k + 1) as u64)))
+            });
+        t.constrain(&(&last * &(&mu + &variables)));
+        // Coefficient `j` is read when the polynomial has more than `j`: `2^variables + 4` of them.
+        let counts: Vec<usize> = (0..=residual.len()).map(|k| (1 << more(k)) + FOLDS[0]).collect();
+        let reads = |j: usize| -> &Expr {
+            match counts
+                .iter()
+                .position(|&count| j < count)
+                .expect("a coefficient of the longest polynomial")
+            {
+                0 => &last,
+                k => &residual[k - 1],
+            }
+        };
+        for (j, coefficient) in poly.iter().enumerate() {
+            for limb in coefficient.coords() {
+                t.constrain(&(&idle(reads(j)) * &limb));
+            }
+        }
+        // The scalars past the polynomial: none past the folds on a level that has no polynomial.
+        let past = residual
+            .iter()
+            .enumerate()
+            .fold(&cont + &(&last * gpow(counts[0] as u64)), |sum, (k, flag)| {
+                &sum + &(flag * (gpow(counts[k] as u64) + gpow(counts[k + 1] as u64)))
+            });
+        t.constrain(&(&(&after_folds[0] * &past) + &after_poly[0]));
+        t.constrain(&(&after_folds[1] + &after_poly[1]));
         for value in (next_root.iter().chain(&high[..FOLDS[0]]))
             .chain([&ood, &lambda])
             .flat_map(Ext::coords)
@@ -1080,26 +1176,18 @@ impl Levels {
             let gate = (follow >= FOLDS[0]).then_some(&first);
             t.flush(Direction::Pull, format!("whir level: challenges {follow}"), tuple, gate);
         }
-        t.flush(
-            Direction::Push,
-            "whir level: final polynomial".into(),
-            Skip::call(
-                bus,
-                &entries[1],
-                after_folds[0].clone(),
-                after_folds[1].clone(),
-                counts[0].clone(),
-                &id,
-                4,
-            ),
-            Some(&last),
-        );
-        t.flush(
-            Direction::Pull,
-            "whir level: final polynomial return".into(),
-            Skip::returned(bus, &id, 4, &after_poly[0], &after_poly[1]),
-            Some(&last),
-        );
+        for (j, coefficient) in poly.iter().enumerate() {
+            t.flush(
+                Direction::Pull,
+                format!("whir level: final polynomial {j}"),
+                [
+                    vec![c(bus.scalar), &after_folds[0] * gpow(j as u64)],
+                    coefficient.coords().to_vec(),
+                ]
+                .concat(),
+                Some(reads(j)),
+            );
+        }
         // The next root, then the high part: scalars the row reads itself.
         for (half, value) in next_root.iter().enumerate() {
             t.flush(
@@ -1132,10 +1220,10 @@ impl Levels {
             "whir level: middle".into(),
             Skip::call(
                 bus,
-                &entries[2],
+                &entries[1],
                 sid_high.clone(),
                 after_folds[1].clone(),
-                counts[1].clone(),
+                count.clone(),
                 &id,
                 2,
             ),
@@ -1159,7 +1247,7 @@ impl Levels {
             [
                 vec![
                     c(bus.bt_wire),
-                    entries[3].clone(),
+                    entries[2].clone(),
                     sid_queries.clone(),
                     after_middle[1].clone(),
                     queries.clone(),
@@ -1176,12 +1264,14 @@ impl Levels {
         let one = Ext(Expr::one(), Expr::zero());
         for tuple in side(
             &bus.bt_side,
-            &entries[3],
+            &entries[2],
             &challenges,
             &high,
             &lambda,
             &Ext::zero(),
             &one,
+            &last,
+            &poly,
         ) {
             t.push("whir level: queries' constants", tuple);
         }
@@ -1222,7 +1312,7 @@ impl Levels {
             "whir level: last sumcheck".into(),
             Plain::call(
                 bus,
-                &entries[4],
+                &entries[3],
                 &claim_folded,
                 after_queries[0].clone(),
                 after_queries[1].clone(),
@@ -1245,7 +1335,7 @@ impl Levels {
             "whir level: last point".into(),
             vec![
                 c(bus.zs_wire),
-                entries[5].clone(),
+                entries[4].clone(),
                 tail_point,
                 mu.clone(),
                 sink_ret.clone(),
@@ -1299,11 +1389,13 @@ impl Levels {
             cont,
             last,
             entries,
-            counts,
+            count,
             folds,
             claim_folded,
             challenges,
             after_folds,
+            poly,
+            residual,
             after_poly,
             next_root,
             high,
@@ -1361,6 +1453,10 @@ impl Bits {
         let high: [Ext; FOLDS[1]] = std::array::from_fn(|j| Ext::committed(&mut t, &format!("high {j}")));
         let [lambda, acc, weight, acc_out, weight_out] =
             ["lambda", "acc", "weight", "acc out", "weight out"].map(|name| Ext::committed(&mut t, name));
+        let fin = t.committed("last level");
+        let poly: Vec<Ext> = (0..POLY)
+            .map(|j| Ext::committed(&mut t, &format!("poly {j}")))
+            .collect();
         // The challenge is its bits, its low limb's first.
         for (half, limb) in [&value.0, &value.1].into_iter().enumerate() {
             let recomposed = (0..64).fold(Expr::zero(), |acc, i| &acc + &(&bits[64 * half + i] * K(1 << i)));
@@ -1400,7 +1496,17 @@ impl Bits {
             "whir bits: state",
             state(id.clone(), sid.clone(), cid.clone(), left.clone(), first.clone()),
         );
-        for tuple in side(&bus.bt_side, &id, &challenges, &high, &lambda, &acc, &weight) {
+        for tuple in side(
+            &bus.bt_side,
+            &id,
+            &challenges,
+            &high,
+            &lambda,
+            &acc,
+            &weight,
+            &fin,
+            &poly,
+        ) {
             t.pull("whir bits: constants", tuple);
         }
         let grind = &act + &(&first * (K(1) + gpow(u64::from(verifier::QUERY_GRINDING_BITS))));
@@ -1441,6 +1547,8 @@ impl Bits {
                 Some(gate),
             );
             let folds = FOLDS[k];
+            // The last level's queries are of 32 words: the other table takes no final polynomial.
+            let final_poly = if k == 0 { &poly[..] } else { &[] };
             for tuple in side(
                 &bus.qr_side[k],
                 &entry,
@@ -1449,6 +1557,8 @@ impl Bits {
                 &lambda,
                 &acc,
                 &weight,
+                &fin,
+                final_poly,
             ) {
                 t.flush(
                     Direction::Push,
@@ -1489,6 +1599,8 @@ impl Bits {
             &lambda,
             &acc_out,
             &weight_out,
+            &fin,
+            &poly,
         ) {
             t.flush(Direction::Push, "whir bits: next constants".into(), tuple, Some(&cont));
         }
@@ -1542,6 +1654,8 @@ impl Bits {
             weight,
             acc_out,
             weight_out,
+            fin,
+            poly,
         }
     }
 }
@@ -1573,7 +1687,20 @@ impl Queries {
             .map(|j| Ext::committed(&mut t, &format!("high {j}")))
             .collect();
         let [lambda, acc, weight] = ["lambda", "acc", "weight"].map(|name| Ext::committed(&mut t, name));
-        let what: [Expr; 4] = ["what 0", "what 1", "what 2", "what mu"].map(|name| t.committed(name));
+        let what: Vec<Expr> = (0..PLACES)
+            .map(|i| format!("what {i}"))
+            .chain(["what mu".into()])
+            .map(|name| t.committed(name))
+            .collect();
+        let fin = t.committed("last level");
+        // Only the table of 32 words holds the last level's queries, and so the final polynomial.
+        let poly: Vec<Ext> = if wide {
+            Vec::new()
+        } else {
+            (0..POLY)
+                .map(|j| Ext::committed(&mut t, &format!("poly {j}")))
+                .collect()
+        };
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
         // The next query's bits follow this one's.
         t.constrain(&(&(&key * &depth) + &key_next));
@@ -1621,9 +1748,36 @@ impl Queries {
             sum.plus(&coefficient.times_base(vector))
         });
         let novel = define(&mut t, "high part", &at_point);
-        let term = define(&mut t, "term", &values[0].plus(&novel.times_base(&what[3])));
+        let term = define(&mut t, "term", &values[0].plus(&novel.times_base(&what[PLACES])));
         let acc_next = define(&mut t, "acc'", &acc.plus(&weight.times(&term)));
         let weight_next = define(&mut t, "weight'", &weight.times(&lambda));
+        // On the last level the leaf folds to the final polynomial's value at the point: the polynomial in the novel
+        // basis, whose vector `j` is the product of the subspace values at the bits of `j`.
+        let mut powers: Vec<Option<Expr>> = vec![None; POLY];
+        let mut poly_value = None;
+        if !wide {
+            let mut vectors: Vec<Expr> = vec![Expr::zero(); POLY];
+            for j in 1..POLY {
+                let top = j.ilog2() as usize;
+                let rest = j - (1 << top);
+                vectors[j] = if rest == 0 {
+                    what[top].clone()
+                } else {
+                    let product = t.committed(format!("novel {j}"));
+                    t.constrain(&(&(&vectors[rest] * &what[top]) + &product));
+                    powers[j] = Some(product.clone());
+                    product
+                };
+            }
+            let at_point = (poly[1..].iter().zip(&vectors[1..])).fold(poly[0].clone(), |sum, (coefficient, vector)| {
+                sum.plus(&coefficient.times_base(vector))
+            });
+            let value = define(&mut t, "final polynomial", &at_point);
+            for limb in values[0].plus(&value).coords() {
+                t.constrain(&(&fin * &limb));
+            }
+            poly_value = Some(value);
+        }
 
         let base = if wide { WIDE_IDS } else { 0 };
         let id = t.structure("id", row_ids(base, 1));
@@ -1637,7 +1791,17 @@ impl Queries {
             .concat()
         };
         t.pull("whir query: state", state(id.clone(), key.clone(), cnt.clone()));
-        for tuple in side(&bus.qr_side[k], &id, &challenges, &high, &lambda, &acc, &weight) {
+        for tuple in side(
+            &bus.qr_side[k],
+            &id,
+            &challenges,
+            &high,
+            &lambda,
+            &acc,
+            &weight,
+            &fin,
+            &poly,
+        ) {
             t.pull("whir query: constants", tuple);
         }
         // The leaf: its blocks hashed, and their lanes read back, the padding where the words end.
@@ -1706,7 +1870,7 @@ impl Queries {
                 Expr::one(),
             ],
         );
-        for (i, value) in what[..3].iter().enumerate() {
+        for (i, value) in what[..PLACES].iter().enumerate() {
             t.pull(
                 format!("whir query: what {i}"),
                 vec![c(bus.what), id.clone(), c(K(i as u64)), value.clone()],
@@ -1714,7 +1878,7 @@ impl Queries {
         }
         t.pull(
             "whir query: what past the coordinates",
-            vec![c(bus.what_top), id, what[3].clone()],
+            vec![c(bus.what_top), id, what[PLACES].clone()],
         );
         t.flush(
             Direction::Push,
@@ -1730,6 +1894,8 @@ impl Queries {
             &lambda,
             &acc_next,
             &weight_next,
+            &fin,
+            &poly,
         ) {
             t.flush(Direction::Push, "whir query: next constants".into(), tuple, Some(&cont));
         }
@@ -1771,6 +1937,10 @@ impl Queries {
             acc,
             weight,
             what,
+            fin,
+            poly,
+            powers,
+            poly_value,
             affine,
             folded,
             basis,
@@ -1811,8 +1981,25 @@ impl Queries {
         row.set_ext(&self.acc, acc);
         row.set_ext(&self.weight, weight);
         let past = what[mu];
-        for (column, value) in self.what.iter().zip([what[0], what[1], what[2], past]) {
+        for (column, value) in self.what.iter().zip(what[..PLACES].iter().chain([&past])) {
             row.set(column, value.0);
+        }
+        row.set(&self.fin, u64::from(constants.last));
+        if let Some(column) = &self.poly_value {
+            // The novel basis' vectors, by index, and the final polynomial's value in it.
+            let mut vectors = vec![K(1); POLY];
+            for j in 1..POLY {
+                let top = j.ilog2() as usize;
+                vectors[j] = vectors[j - (1 << top)] * what[top];
+                if let Some(product) = &self.powers[j] {
+                    row.set(product, vectors[j].0);
+                }
+            }
+            let value = (constants.poly.iter().zip(&vectors)).fold(E::ZERO, |sum, (&c, &v)| sum + c * v);
+            for (coefficient, &c) in self.poly.iter().zip(&constants.poly) {
+                row.set_ext(coefficient, c);
+            }
+            row.set_ext(column, value);
         }
         let mut values = lanes_of(leaf, self.wide);
         for round in 0..folds {
@@ -1981,8 +2168,8 @@ impl Subspace {
             ],
             Some(&not_end),
         );
-        // The query reads the first three values, each by its place, and the one past the last coordinate.
-        for i in 0..3u64 {
+        // The query reads the first values, each by its place, and the one past the last coordinate.
+        for i in 0..PLACES as u64 {
             let here = t.structure(format!("place {i}"), verifier::circuit::Recipe::pattern(i, GROUP_LOG));
             t.flush(
                 Direction::Push,

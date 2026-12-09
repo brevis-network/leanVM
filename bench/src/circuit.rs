@@ -386,10 +386,11 @@ pub fn run_node(n: usize, xmss_per_leaf: usize, leaf_log_inv_rate: usize, log_in
         pretty_f64(verify_time.mean() * 1000.0)
     );
     println!("  checked                     : the transcript, the bus's GKR, WHIR's folds, the queries' leaves,");
-    println!("                                Merkle paths and folds, and the claim each level hands the next");
+    println!("                                Merkle paths and folds, the claim each level hands the next, the");
+    println!("                                final polynomial at the last level's queries, the last sumcheck");
     println!("  not checked yet             : the leaf's shape and IV, the table sumcheck and its terminal, the");
-    println!("                                Keccak reduction, the claim WHIR starts from, its last level's");
-    println!("                                polynomial and sumcheck");
+    println!("                                Keccak reduction, the claim WHIR starts from and the weights its");
+    println!("                                last check takes");
 }
 
 #[cfg(any())] // not ported to main's leanXMSS and proof format yet

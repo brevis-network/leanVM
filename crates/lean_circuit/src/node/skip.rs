@@ -32,8 +32,8 @@ pub struct LevelScript {
     pub rounds: usize,
     /// The variables the folds leave.
     pub mu: usize,
-    /// On the last level, the final polynomial.
-    pub poly: Vec<Event>,
+    /// On the last level, the coefficients of the final polynomial.
+    pub poly: usize,
     /// Whether the next level's root follows: on every level but the last.
     pub root: bool,
     /// The out-of-domain point, under its grind. None on the last level.
@@ -149,7 +149,7 @@ impl Script {
             // Level 0 commits the witness in `K`, a word a lane; a deeper level a folded one in `E`, two words.
             l.leaf_words = if level == 0 { 1 << fold } else { 2 << fold };
             if level == last {
-                scalars(&mut l.poly, (1 << mu) + fold);
+                l.poly = (1 << mu) + fold;
             } else {
                 // The level's row reads the folded polynomial's high part, the out-of-domain value and `lambda`
                 // itself: the out-of-domain point alone passes through here.

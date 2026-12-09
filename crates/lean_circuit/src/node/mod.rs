@@ -92,12 +92,12 @@ pub struct Bus {
     bt_wire: K,
     bt_ret: K,
     bit: K,
-    /// The query tables, of 32 words then of 64: their state, their return, and the four tuples beside the state.
+    /// The query tables, of 32 words then of 64: their state, their return, and the tuples beside the state.
     qr_wire: [K; 2],
     qr_ret: [K; 2],
-    qr_side: [[K; 4]; 2],
-    /// The four tuples beside a bit row's state, and the accumulators a level's bit rows return.
-    bt_side: [K; 4],
+    qr_side: [[K; 10]; 2],
+    /// The tuples beside a bit row's state, and the accumulators a level's bit rows return.
+    bt_side: [K; 10],
     bt_side_ret: K,
     /// A leaf's words: a block's first nine lanes, and its last eight.
     words: [K; 2],
@@ -336,11 +336,8 @@ impl Node {
             bit: fresh(),
             qr_wire: [fresh(), fresh()],
             qr_ret: [fresh(), fresh()],
-            qr_side: [
-                [fresh(), fresh(), fresh(), fresh()],
-                [fresh(), fresh(), fresh(), fresh()],
-            ],
-            bt_side: [fresh(), fresh(), fresh(), fresh()],
+            qr_side: [std::array::from_fn(|_| fresh()), std::array::from_fn(|_| fresh())],
+            bt_side: std::array::from_fn(|_| fresh()),
             bt_side_ret: fresh(),
             words: [fresh(), fresh()],
             what: fresh(),

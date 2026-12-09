@@ -53,12 +53,14 @@ fn report(errors: &[lean_circuit::CheckError]) -> String {
 
 /// One node, one key: leaves of different sizes, so of different depths and stacks, each a witness the node's
 /// circuit takes, and the node's proof verifies under the node's key.
+/// The sizes give stacks of 2^16, 2^17, 2^18, 2^19 and 2^21, so WHIR's last level leaves 2, 3, 4, 5 and 3 variables:
+/// every length of the final polynomial.
 #[test]
 fn one_node_walks_leaves_of_every_size() {
     let node = Node::new(2);
     let iv = node.kind.iv();
     let mut shapes = Vec::new();
-    for n in [1, 2, 16, 100] {
+    for n in [1, 8, 16, 32, 100] {
         let leaf = leaf(n);
         let instance = node.instance(&leaf.child());
         if let Err(errors) = check(&instance.circuit, &instance.witness, &instance.public) {
@@ -84,6 +86,8 @@ fn one_node_walks_leaves_of_every_size() {
         shapes.iter().any(|s| s.1 != shapes[0].1),
         "bus depths differ: {shapes:?}"
     );
+    let stacks: Vec<usize> = shapes.iter().map(|s| s.0).collect();
+    assert_eq!(stacks, [16, 17, 18, 19, 21], "the stacks the sizes were chosen for");
 }
 
 /// What the tables check: a changed value in a row of each fails the circuit.
