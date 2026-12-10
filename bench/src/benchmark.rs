@@ -155,6 +155,10 @@ pub fn run_aggregation<P: Prover>(
 /// Prove `n` leaves with signatures and distinct blob payloads at `leaf_log_inv_rate`, then
 /// aggregate them in one recursion step at `log_inv_rate` and verify the result. The leaves come
 /// from a cache on disk, proved once in a process of their own; only the recursion step is measured.
+///
+/// With `over_aggregates` the step's children are not the leaves but an aggregate over each, proved
+/// here at `log_inv_rate` and not measured: the step a tree takes above its first level. Peak memory
+/// then covers those aggregates too.
 pub fn run_recursion<P: Prover>(
     n: usize,
     per_leaf: usize,
@@ -162,6 +166,7 @@ pub fn run_recursion<P: Prover>(
     blobs_per_leaf: usize,
     leaf_log_inv_rate: usize,
     log_inv_rate: usize,
+    over_aggregates: bool,
     enable_tracing: bool,
     plan: Plan,
 ) {
@@ -182,7 +187,21 @@ pub fn run_recursion<P: Prover>(
     if std::env::var_os(PROVE_LEAVES).is_some() {
         return shape.prove_missing::<P>(n);
     }
-    let children = shape.leaves(n);
+    let mut children = shape.leaves(n);
+    if over_aggregates {
+        for child in &mut children {
+            let (claims, proof, _) = aggregate::<P>(
+                std::slice::from_ref(child),
+                vec![],
+                vec![],
+                None,
+                OutputClaims::All,
+                log_inv_rate,
+            )
+            .expect("an aggregate over a leaf");
+            *child = (claims, proof);
+        }
+    }
 
     if enable_tracing {
         bench_harness::init_tracing();
@@ -216,8 +235,13 @@ pub fn run_recursion<P: Prover>(
             2usize.pow(log_inv_rate as u32)
         ));
     }
+    let children_are = if over_aggregates {
+        "aggregates of one leaf of"
+    } else {
+        "leaves of"
+    };
     report(
-        &format!("\nrecursion {n}\u{2192}1, over leaves of {}", inputs.join(", ")),
+        &format!("\nrecursion {n}\u{2192}1, over {children_are} {}", inputs.join(", ")),
         &stats,
         &sig,
         &prove_time,

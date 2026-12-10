@@ -31,6 +31,7 @@ fn run<P: isa::Prover>(cli: Cli) {
             sphincs_per_leaf,
             blobs_per_leaf,
             leaf_log_inv_rate,
+            over_aggregates,
         } => {
             benchmark::run_recursion::<P>(
                 n,
@@ -39,6 +40,7 @@ fn run<P: isa::Prover>(cli: Cli) {
                 blobs_per_leaf,
                 leaf_log_inv_rate.unwrap_or(cli.log_inv_rate),
                 cli.log_inv_rate,
+                over_aggregates,
                 cli.tracing,
                 plan,
             );
@@ -175,6 +177,9 @@ enum Command {
             value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=4)
         )]
         leaf_log_inv_rate: Option<usize>,
+        /// Take as each child an aggregate over one leaf, in place of the leaf.
+        #[arg(long)]
+        over_aggregates: bool,
     },
     /// Prove the same signatures and blobs as `aggregate`, as a fixed circuit with no virtual machine.
     Circuit {
