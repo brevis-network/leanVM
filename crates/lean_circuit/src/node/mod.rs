@@ -708,6 +708,7 @@ impl Node {
                         interp::header_entries(kind, number, iv),
                         interp::program_entries(kind, number),
                         interp::shape_entries(kind, number),
+                        interp::scan_entries(kind, number),
                     ]
                     .concat()
                 })
@@ -1428,13 +1429,8 @@ impl Node {
                 })
                 .collect(),
         );
-        let scan_rows = |scans: &[(scans::Scan, [bool; 2])]| -> u64 {
-            (scans.iter())
-                .map(|(scan, _)| shapes[scan.table].log_height as u64 + 1)
-                .sum()
-        };
         row.set(&c.entries[24], gpow(trace.len(self.scans.table) as u64).0);
-        row.set(&c.scans, gpow(scan_rows(&program.scans[0])).0);
+        row.set(&c.scans, gpow(program.scans[0].len() as u64).0);
         let (mut bus_sums, bus_lasts) = self.scans.walk(
             trace,
             id,
@@ -1444,10 +1440,11 @@ impl Node {
             &mut on_channel,
             &program.scans[0],
             base + SUFFIXES,
+            (&self.kinds, number, Section::BusScans, base),
         );
         // The table sumcheck's point is on the channel from its last coordinate, the first bit's, down.
         row.set(&c.entries[23], gpow(trace.len(self.scans.table) as u64).0);
-        row.set(&c.table_scans, gpow(scan_rows(&program.scans[1])).0);
+        row.set(&c.table_scans, gpow(program.scans[1].len() as u64).0);
         let rounds = script.table_rounds;
         let (mut table_sums, table_lasts) = self.scans.walk(
             trace,
@@ -1458,6 +1455,7 @@ impl Node {
             &mut on_channel,
             &program.scans[1],
             base + TABLE_SCANS,
+            (&self.kinds, number, Section::TableScans, base),
         );
         // Then the tables' rows, as powers of `g`: a table's row of the shape reads its own, a number's power or a
         // value the program puts on the channel.
@@ -1986,8 +1984,16 @@ impl Node {
                 &c.evaluations_count,
                 &c.program,
             ],
-            vec![&c.leaf_program, &c.outputs_from, &c.xi_ground, &c.xi_bits, &c.ring_bits],
+            vec![
+                &c.leaf_program,
+                &c.outputs_from,
+                &c.xi_ground,
+                &c.xi_bits,
+                &c.ring_bits,
+                &c.table_scans,
+            ],
         ];
+        assert_eq!(K(row.get(&c.scans)), header[0][5], "the kind's header 0, field 5");
         for (j, columns) in held.iter().enumerate() {
             for (f, column) in columns.iter().enumerate() {
                 assert_eq!(
@@ -2458,7 +2464,7 @@ impl Child {
         // The kind's header, three entries among the node's kinds: what the row holds of the kind is what they say.
         t.constrain(&(&(&base * &outputs_from) + &outputs_at));
         let header: [Vec<Expr>; interp::HEADER] = [
-            [&kind_iv[..], std::slice::from_ref(&own)].concat(),
+            [&kind_iv[..], &[own.clone(), scans_count.clone()]].concat(),
             vec![
                 params_count.clone(),
                 numbers_count.clone(),
@@ -2473,6 +2479,7 @@ impl Child {
                 xi_ground.clone(),
                 xi_bits.clone(),
                 ring_bits.clone(),
+                table_scans_count.clone(),
             ],
         ];
         for (j, (fields, reads)) in header.iter().zip(&header_reads).enumerate() {
@@ -2816,18 +2823,27 @@ impl Child {
         // gave, and so is what the blocks' padding rows add. The scans of the child's tables they read are other
         // rows', called a point at a time: the bus's, whose coordinates are on the relay channel from a table's
         // first bit's up, and the table sumcheck's, from its last coordinate, the first bit's, down. How many rows
-        // each call takes is the kind's and the shape's, a free value for now.
-        for (label, entry, count, point, step) in [
-            ("bus", &entries[24], &scans_count, &base * gpow(ZETA), gpow(1)),
+        // each call takes is the kind's, as its header says.
+        for (label, entry, count, point, step, section) in [
+            (
+                "bus",
+                &entries[24],
+                &scans_count,
+                &base * gpow(ZETA),
+                gpow(1),
+                Section::BusScans,
+            ),
             (
                 "table",
                 &entries[23],
                 &table_scans_count,
                 &(&base * &table_rounds) * gpow(TABLE_CHALLENGES - 1),
                 g_inv(),
+                Section::TableScans,
             ),
         ] {
-            for (tuple, part) in Scans::call(bus, entry, &id, count.clone(), point, step)
+            let scans = &kind_base * kinds::section(section);
+            for (tuple, part) in Scans::call(bus, entry, &id, count.clone(), point, step, base.clone(), scans)
                 .into_iter()
                 .zip(["state", "sums"])
             {

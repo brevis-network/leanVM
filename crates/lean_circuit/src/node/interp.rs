@@ -1069,17 +1069,54 @@ pub fn shape_entries(kind: &CircuitKind, number: usize) -> Vec<Entry> {
     entries
 }
 
+/// The scans of `kind`'s tables, the kind of number `number` among a node's, at the bus's point and at the table
+/// sumcheck's. A scan is an entry, then one a low bit: its table's row of the shape, past the child's base; `g` to
+/// how many low bits it has; its tail; where its first sum goes, past the base; and which of its sums go, a bit
+/// each. A low bit's is its factor.
+pub fn scan_entries(kind: &CircuitKind, number: usize) -> Vec<Entry> {
+    let program = programs(kind);
+    let mut entries = Vec::new();
+    for (scans, section, from) in [
+        (&program.scans[0], Section::BusScans, super::SUFFIXES),
+        (&program.scans[1], Section::TableScans, super::TABLE_SCANS),
+    ] {
+        let mut at = 0;
+        let mut entry = |fields: [K; kinds::FIELDS]| {
+            entries.push(Entry {
+                at: kinds::exponent(number, section, at),
+                fields,
+            });
+            at += 1;
+        };
+        for (scan_number, (scan, gives)) in scans.iter().enumerate() {
+            entry([
+                gpow(super::SHAPES + scan.table as u64),
+                gpow(scan.factors.len() as u64),
+                K(scan.tail),
+                gpow(from + 2 * scan_number as u64),
+                K(u64::from(gives[0]) | u64::from(gives[1]) << 1),
+                K(0),
+            ]);
+            for &(zero, one) in &scan.factors {
+                entry([K(zero), K(one), K(0), K(0), K(0), K(0)]);
+            }
+        }
+    }
+    entries
+}
+
 /// Entries of a kind's header.
 pub const HEADER: usize = 3;
 
 /// The header of `kind`, the kind of number `number` among a node's: what a child's row reads of its kind.
 ///
 /// The first entry is the kind's IV, four words, then whether the kind is the node's own, whose IV the node's kind
-/// cannot hold: `iv` is none for it. The second is, each as a power of `g`: the kind's parameters, the numbers its
+/// cannot hold: `iv` is none for it; then `g` to the scans the kind has at the bus's point. The second is, each as a power of `g`: the kind's parameters, the numbers its
 /// shape takes, its tables, its flushes, its columns, and the steps of its constraints' program. The third is the
 /// steps of its flushes' program, as a power of `g`; where its Keccak table's first output lane's evaluation is,
 /// past the child's base; whether the table sumcheck's challenge is drawn under a grind, and `g` to the grind's
-/// bits; and `g` to the bits of the grind its opening's batching challenge is drawn under.
+/// bits; `g` to the bits of the grind its opening's batching challenge is drawn under; and `g` to the scans the kind
+/// has at the table sumcheck's point.
 ///
 /// # Panics
 ///
@@ -1119,7 +1156,7 @@ pub fn header_entries(kind: &CircuitKind, number: usize, iv: Option<verifier::Di
             K(words[2]),
             K(words[3]),
             K(u64::from(iv.is_none())),
-            K(0),
+            power(program.scans[0].len()),
         ],
         [
             power(kind.params),
@@ -1135,7 +1172,7 @@ pub fn header_entries(kind: &CircuitKind, number: usize, iv: Option<verifier::Di
             K(u64::from(xi_bits > 0)),
             gpow(u64::from(xi_bits)),
             gpow(u64::from(ring_bits)),
-            K(0),
+            power(program.scans[1].len()),
         ],
     ];
     (fields.into_iter().enumerate())

@@ -38,6 +38,10 @@ pub enum Section {
     Tables = 3,
     Flushes = 4,
     Columns = 5,
+    /// The scans of the kind's tables at the bus's point, and at the table sumcheck's: a scan's entry, then one a
+    /// low bit of it.
+    BusScans = 6,
+    TableScans = 7,
 }
 
 /// The exponent of the identifier of entry `at` of `section` of the kind of number `kind`.

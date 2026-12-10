@@ -23,14 +23,16 @@
 //! The rows are called a point at a time, the bus's or the table sumcheck's, whose coordinates are on the relay
 //! channel. A scan's last row puts the sums it is asked for there.
 //!
-//! Not sound yet: which table a scan is of, its low factors, its tail and where its sums go are the child's kind's,
-//! and free values here.
+//! Which table a scan is of, its low factors, its tail and where its sums go are the child's kind's: entries among
+//! the node's kinds, one a scan's first row reads and one each row of a low bit does. A call is of as many scans as
+//! the kind has at the point.
 
 use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
 use verifier::{E, K};
 
 use super::ext::{Ext, define};
-use super::{Bus, Relay, Trace, g_inv, next_ids, row_ids};
+use super::kinds::{self, Kinds, Section};
+use super::{Bus, Relay, SHAPES, Trace, g_inv, next_ids, row_ids};
 
 /// A scan: the table, a term's factors `(f_k(0), f_k(1))` on its low bits, the tail's `p`, and which of its two sums
 /// it gives, the one over every row and the one over the padding rows.
@@ -101,11 +103,22 @@ pub struct Scans {
     set: Ext,
     all_next: Ext,
     above_next: Ext,
-    /// Which of the scan's sums go on the channel, where the first goes, the second one past it, and how often
-    /// each is read there.
+    /// Which of the scan's sums go on the channel, and how often each is read there.
     gives: [Expr; 2],
-    out: Expr,
     out_reads: [Expr; 2],
+    /// What a scan's first row reads of the scan among the node's kinds and its rows carry to its last: where the
+    /// first sum goes, past the child's base, the second one past it, and which sums go, a bit each. And the
+    /// child's base, and where the first goes.
+    out_at: Expr,
+    gives_word: Expr,
+    base: Expr,
+    out: Expr,
+    /// Where the table's row of the shape is, past the child's base. The entry the row reads if it is a scan's
+    /// first or takes a low bit, the entry the next row that reads takes, and how often the row's was read.
+    shape_from: Expr,
+    entry: Expr,
+    entry_next: Expr,
+    entry_reads: Expr,
 }
 
 impl Scans {
@@ -121,6 +134,16 @@ impl Scans {
             ["weight", "rest", "rest'", "left", "factor at 0", "factor at 1"].map(|name| t.committed(name));
         let [low, low_next, tail, tail_next, square, out] =
             ["low", "low'", "tail", "tail'", "square", "out"].map(|name| t.committed(name));
+        let [out_at, gives_word, base, shape_from, entry, entry_next, entry_reads] = [
+            "out at",
+            "gives",
+            "base",
+            "shape from",
+            "entry",
+            "entry'",
+            "entry reads",
+        ]
+        .map(|name| t.committed(name));
         let out_reads = ["all reads", "above reads"].map(|name| t.committed(name));
         let [cont, last, head, walks, ends, keep, reset, bit, given] =
             ["cont", "last", "head", "walks", "ends", "keep", "reset", "bit", "given"].map(|name| t.boolean(name));
@@ -146,7 +169,9 @@ impl Scans {
         );
         t.constrain(&(&rest_next + &(&rest + &(&bit * &weight))));
         t.constrain(&(&at_next + &(&at * &step)));
+        // The rows count the scans left: the call ends on the last scan's last row.
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
+        t.constrain(&(&last * &(&act + &ends)));
         t.constrain(&(&(&cont * &ends) + &reset));
         t.constrain(&(&(&keep + &cont) + &reset));
         t.constrain(&(&(&walks + &head) + &act));
@@ -188,22 +213,28 @@ impl Scans {
         t.constrain(&(&idle(&kept) * &(&low + &act)));
         t.constrain(&(&(&low * &(&act + &(&given * (g_inv() + K(1))))) + &low_next));
         t.constrain(&(&ends * &(&low_next + &act)));
-        // Only a scan's first row reads the shape, and only its last says where its sums go.
-        for unused in [&shape_at, &shape_reads, &word, &top] {
+        // Only a scan's first row reads the shape, which is where the entry says, past the child's base.
+        for unused in [&shape_reads, &word, &top, &shape_from] {
             t.constrain(&(&idle(&head) * unused));
         }
-        t.constrain(&(&idle(&ends) * &out));
+        t.constrain(&(&(&base * &shape_from) + &shape_at));
+        // Only its last row puts sums on the channel: those the scan's entry said, where it said, past the base.
+        t.constrain(&(&(&base * &out_at) + &out));
         for (gives, reads) in gives.iter().zip(&out_reads) {
             t.constrain(&(&idle(&ends) * gives));
             t.constrain(&(&idle(gives) * reads));
         }
+        t.constrain(&(&ends * &(&(&gives[0] + &(&gives[1] * K(2))) + &gives_word)));
+        // A row that is a scan's first or takes a low bit reads an entry, and the next entry is the one after.
+        t.constrain(&(&(&entry * &(&act + &(&kept * (gpow(1) + K(1))))) + &entry_next));
+        t.constrain(&(&idle(&kept) * &entry_reads));
 
         let c = |channel: K| Expr::constant(channel);
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
         // A scan's first row takes nothing of a scan from the row before.
         let carried = |e: &Expr| e * &(&act + &head);
-        let state = |id: Expr, cnt: Expr, scan: [Expr; 6]| {
+        let state = |id: Expr, cnt: Expr, scan: [Expr; 6], entry: Expr| {
             [
                 vec![
                     c(bus.sf_wire),
@@ -215,28 +246,62 @@ impl Scans {
                     step.clone(),
                 ],
                 scan.to_vec(),
+                vec![entry],
             ]
             .concat()
         };
-        let sums = |id: Expr, sums: [Expr; 4]| [vec![c(bus.sf_sums), id], sums.to_vec()].concat();
+        let sums = |id: Expr, sums: [Expr; 6]| [vec![c(bus.sf_sums), id, base.clone()], sums.to_vec()].concat();
         t.pull(
             "scans: state",
             state(
                 id.clone(),
                 cnt.clone(),
                 [&rest, &weight, &left, &at, &low, &tail].map(carried),
+                entry.clone(),
             ),
         );
         t.pull(
             "scans: sums",
-            sums(id, [&all.0, &all.1, &above.0, &above.1].map(carried)),
+            sums(
+                id,
+                [&all.0, &all.1, &above.0, &above.1, &out_at, &gives_word].map(carried),
+            ),
         );
+        // The scan's entry among the node's kinds, which its first row reads: its table, its low factors' number,
+        // its tail, and where which of its sums go. And a low bit's: its factor.
+        for (gate, label, fields) in [
+            (
+                &head,
+                "scan",
+                vec![
+                    shape_from.clone(),
+                    low.clone(),
+                    tail.clone(),
+                    out_at.clone(),
+                    gives_word.clone(),
+                ],
+            ),
+            (&given, "low factor", vec![zero.clone(), one.clone()]),
+        ] {
+            t.flush(
+                Direction::Pull,
+                format!("scans: a {label}'s entry"),
+                Kinds::read(bus, &entry, entry_reads.clone(), &fields),
+                Some(gate),
+            );
+            t.flush(
+                Direction::Push,
+                format!("scans: a {label}'s entry back"),
+                Kinds::read(bus, &entry, &entry_reads * gpow(1), &fields),
+                Some(gate),
+            );
+        }
         t.flush(
             Direction::Push,
             "scans: next state".into(),
             state(
                 next_id.clone(),
-                &cnt * g_inv(),
+                cnt.clone(),
                 [
                     rest_next.clone(),
                     &weight * gpow(1),
@@ -245,6 +310,7 @@ impl Scans {
                     low_next.clone(),
                     tail_next.clone(),
                 ],
+                entry_next.clone(),
             ),
             Some(&keep),
         );
@@ -258,6 +324,8 @@ impl Scans {
                     all_next.1.clone(),
                     above_next.0.clone(),
                     above_next.1.clone(),
+                    out_at.clone(),
+                    gives_word.clone(),
                 ],
             ),
             Some(&keep),
@@ -265,7 +333,12 @@ impl Scans {
         t.flush(
             Direction::Push,
             "scans: next scan's state".into(),
-            state(next_id.clone(), &cnt * g_inv(), std::array::from_fn(|_| Expr::zero())),
+            state(
+                next_id.clone(),
+                &cnt * g_inv(),
+                std::array::from_fn(|_| Expr::zero()),
+                entry_next.clone(),
+            ),
             Some(&reset),
         );
         t.flush(
@@ -372,14 +445,32 @@ impl Scans {
             all_next,
             above_next,
             gives,
-            out,
             out_reads,
+            out_at,
+            gives_word,
+            base,
+            out,
+            shape_from,
+            entry,
+            entry_next,
+            entry_reads,
         }
     }
 
-    /// The tuples that call the table at row `entry` for the caller `ret`, over `count` rows: the coordinate of a
-    /// table's first bit is on the relay channel at the identifier `point`, the next bit's `step` from it.
-    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr, point: Expr, step: K) -> [Vec<Expr>; 2] {
+    /// The tuples that call the table at row `entry` for the caller `ret`, over `count` scans: the coordinate of a
+    /// table's first bit is on the relay channel at the identifier `point`, the next bit's `step` from it. The
+    /// child's base is `base`, and the scans' entries among the node's kinds start at the identifier `entries`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call(
+        bus: &Bus,
+        entry: &Expr,
+        ret: &Expr,
+        count: Expr,
+        point: Expr,
+        step: K,
+        base: Expr,
+        entries: Expr,
+    ) -> [Vec<Expr>; 2] {
         let state = [
             vec![
                 Expr::constant(bus.sf_wire),
@@ -391,9 +482,14 @@ impl Scans {
                 Expr::constant(step),
             ],
             vec![Expr::zero(); 6],
+            vec![entries],
         ]
         .concat();
-        let sums = [vec![Expr::constant(bus.sf_sums), entry.clone()], vec![Expr::zero(); 4]].concat();
+        let sums = [
+            vec![Expr::constant(bus.sf_sums), entry.clone(), base],
+            vec![Expr::zero(); 6],
+        ]
+        .concat();
         [state, sums]
     }
 
@@ -405,7 +501,9 @@ impl Scans {
     /// Walk the scans at a point for the caller `ret`: the coordinate of bit `k` is `point`'s of index `at_bit(k)`
     /// on the relay channel, `step` from the one before; `shapes` are the tables' rows of the shape there, each a
     /// table's rows less one and `g` to its height; and `gives` says which of each scan's two sums go on the
-    /// channel, the scan of number `i`'s at exponents `from + 2 i` and one more.
+    /// channel, the scan of number `i`'s at exponents `from + 2 i` and one more. The rows read the scans in
+    /// `entries`: the node's kinds, the number of the child's kind there, the section of the point's scans, and the
+    /// exponent of the child's base.
     /// Returns the sums on the channel, two a scan, and each scan's last row.
     ///
     /// # Panics
@@ -422,13 +520,16 @@ impl Scans {
         shapes: &mut Relay,
         scans: &[(Scan, [bool; 2])],
         from: u64,
+        entries: (&Kinds, usize, Section, u64),
     ) -> (Relay, Vec<usize>) {
         assert!(!scans.is_empty(), "a scan to walk");
+        let (kinds, kind, section, base) = entries;
+        let mut entry = 0;
         let heights: Vec<usize> = (scans.iter())
             .map(|(scan, _)| gpow_log(shapes.values[scan.table].c1))
             .collect();
         let first = point.id(at_bit(0));
-        let mut left = heights.iter().map(|height| height + 1).sum::<usize>() as u64;
+        let mut left = scans.len() as u64;
         let mut sums = Vec::with_capacity(2 * scans.len());
         let mut lasts = Vec::with_capacity(scans.len());
         for (number, ((scan, gives), &height)) in scans.iter().zip(&heights).enumerate() {
@@ -445,7 +546,8 @@ impl Scans {
             // The first row, which takes no bit, then a row a bit.
             for k in 0..=height {
                 let (head, bit_at) = (k == 0, k.wrapping_sub(1));
-                let (more, ends) = (left > 1, k == height);
+                let ends = k == height;
+                let more = left > 1 || !ends;
                 let mut row = trace.row(self.table);
                 row.set(&self.ret, ret);
                 row.set(&self.cnt, gpow(left).0);
@@ -461,7 +563,41 @@ impl Scans {
                 row.set(&self.step, step.0);
                 // `g` to the row's bit's place: the first row, which takes no bit, holds the one before the first.
                 let place = |k: usize| if k == 0 { g_inv() } else { gpow(k as u64 - 1) };
+                // The scan's entry among the node's kinds, on its first row; a low bit's, on that bit's row.
+                row.set(&self.base, gpow(base).0);
+                let out_at = gpow(from - base + 2 * number as u64);
+                let gives_word = u64::from(gives[0]) | u64::from(gives[1]) << 1;
+                row.set(&self.out_at, out_at.0);
+                row.set(&self.out, gpow(from + 2 * number as u64).0);
+                row.set(&self.gives_word, gives_word);
+                let reads_entry = head || bit_at < given;
+                row.set(&self.entry, gpow(kinds::exponent(kind, section, entry)).0);
+                if reads_entry {
+                    let (_, reads, fields) = kinds.take(trace, kinds::exponent(kind, section, entry));
+                    row.set(&self.entry_reads, reads);
+                    let expected = if head {
+                        [
+                            gpow(SHAPES + scan.table as u64),
+                            gpow(given as u64),
+                            K(scan.tail),
+                            out_at,
+                            K(gives_word),
+                        ]
+                        .to_vec()
+                    } else {
+                        let (zero, one) = scan.factors[bit_at];
+                        vec![K(zero), K(one)]
+                    };
+                    assert_eq!(
+                        fields[..expected.len()],
+                        expected[..],
+                        "scan {number}: its entry in the node's kinds"
+                    );
+                    entry += 1;
+                }
+                row.set(&self.entry_next, gpow(kinds::exponent(kind, section, entry)).0);
                 let coordinate = if head {
+                    row.set(&self.shape_from, gpow(SHAPES + scan.table as u64).0);
                     row.set(&self.shape_at, shape_at);
                     row.set(&self.shape_reads, shape_reads);
                     row.set(&self.word, word);
@@ -522,15 +658,14 @@ impl Scans {
                 row.set_ext(&self.all_next, all);
                 row.set_ext(&self.above_next, above);
                 if ends {
-                    row.set(&self.out, gpow(from + 2 * number as u64).0);
                     for (column, &gives) in self.gives.iter().zip(gives) {
                         row.set(column, u64::from(gives));
                     }
                     lasts.push(trace.len(self.table));
                 }
-                left -= 1;
                 trace.push(self.table, row);
             }
+            left -= 1;
             assert_eq!(rest, 0, "the rows less one fit the table's height");
             sums.extend([all, above]);
         }
