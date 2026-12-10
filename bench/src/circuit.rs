@@ -313,9 +313,9 @@ pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate
     }
 }
 
-/// The recursion node over one leanXMSS leaf, as far as it is built: a pass is the node's witness, from the child's
-/// proof, then the node's proof.
-/// With `over_node` the child is the node's own proof over the leaf, in place of the leaf's.
+/// The recursion node over `n` copies of a leanXMSS leaf's proof: a pass is the node's witness, from the children's
+/// proofs, then the node's proof.
+/// With `over_node` a child is the node's own proof over the leaf, in place of the leaf's.
 pub fn run_node(
     n: usize,
     xmss_per_leaf: usize,
@@ -350,7 +350,10 @@ pub fn run_node(
         deferred: None,
     };
     // One node, whatever its children's rates: over the leaf, once, then over that proof.
+    let started = std::time::Instant::now();
     let node = Node::new(&[&leaf.kind]);
+    let node_iv = node.kind.iv();
+    let key_time = started.elapsed();
     let first = node.instance(&[child]);
     let (first_proof, _) = lean_circuit::prove_kind(
         node.kind.iv(),
@@ -361,21 +364,28 @@ pub fn run_node(
         log_inv_rate,
     )
     .expect("the node proves");
+    // What a child of the node's kind brings, and no more: the leaf's witness and the first node's are dropped.
+    drop(leaf_witness);
+    let lean_circuit::node::NodeInstance {
+        public: first_public,
+        claims: first_claims,
+        deferred: first_deferred,
+        ..
+    } = first;
     let child = if over_node {
         ChildProof {
             kind: &node.kind,
-            iv: node.kind.iv(),
-            public_input: first.public,
+            iv: node_iv,
+            public_input: first_public,
             proof: &first_proof,
-            claims: [&first.claims[0], &first.claims[1]],
-            deferred: Some((&first.deferred.0, first.deferred.1)),
+            claims: [&first_claims[0], &first_claims[1]],
+            deferred: Some((&first_deferred.0, first_deferred.1)),
         }
     } else {
         child
     };
     // The same proof `n` times: a node's cost is in its children's sizes, not in what they say.
     let children = vec![child; n];
-    let node_iv = node.kind.iv();
     let trace_span = tracing::info_span!("node", log_inv_rate).entered();
     let ((proof, stats, instance, witness_time), time) = plan.warm_then_measure(|last| {
         let _quiet = (!last).then(bench_harness::suppress_tracing);
@@ -393,10 +403,16 @@ pub fn run_node(
         .expect("the node proves");
         (proof, stats, instance, witness_time)
     });
+    // The node's verifier: the claims' order, the public input from the claims, the kind's IV and the claim on the
+    // table of kinds, that claim against the table, and the proof.
     let (_, verify_time) = Plan::new(plan.repeat, 0).measure_quiet(|_| {
-        let params = verify_kind(&node.kind, node_iv, &instance.public, &proof).expect("the node's proof verifies");
+        let claims = [&instance.claims[0][..], &instance.claims[1][..]];
+        let deferred = (&instance.deferred.0[..], instance.deferred.1);
+        let params = (node.verify(claims, deferred, &proof)).expect("the node's proof verifies on its claims");
         assert_eq!(params, instance.params, "the shape the proof names");
     });
+    // A node's proof goes with the claim it states on its table of kinds: a point and a value.
+    let deferred_bytes = 16 * (instance.deferred.0.len() + 1);
     drop(trace_span);
     report(
         &format!(
@@ -411,24 +427,29 @@ pub fn run_node(
             1 << log_inv_rate
         ),
         &stats,
-        proof.len(),
+        proof.len() + deferred_bytes,
         &time,
     );
+    println!("                                (peak memory is the process's, which proved the leaf too)");
     println!(
-        "  of which the witness        : {} s (the child verified natively, then the rows)",
+        "  of which the witness        : {} s in the last pass (the children verified natively, their rows, the batch)",
         pretty_f64(witness_time.as_secs_f64())
     );
     println!(
-        "  verifying                   : {} ms",
+        "  verifying                   : {} ms (the proof, the claims' digests, the table of kinds' value)",
         pretty_f64(verify_time.mean() * 1000.0)
+    );
+    println!(
+        "  the node's kind, once       : {} s",
+        pretty_f64(key_time.as_secs_f64())
     );
     println!("  checked                     : every step of a child's proof, from its transcript's first scalar to");
     println!("                                WHIR's last check, each against the next; what a step takes of the");
     println!("                                child's kind, read among the node's kinds; the child's tables' rows,");
     println!("                                from its parameters; WHIR's configuration, by its rate and stack.");
     println!("                                The node states its children's claims, its kind's IV, and one");
-    println!("                                claim on its table of kinds, which batches its children's");
-    println!("  not checked                 : the zero words a level-0 leaf leads with");
+    println!("                                claim on its table of kinds, which batches its children's claims");
+    println!("  not checked                 : the zero words a leaf of WHIR's first Merkle tree leads with");
 }
 
 #[cfg(any())] // not ported to main's leanXMSS and proof format yet

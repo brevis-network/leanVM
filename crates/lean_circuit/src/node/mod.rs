@@ -2127,6 +2127,15 @@ impl Node {
         }
     }
 
+    /// The node's table of kinds, as one polynomial, at `point`: the value a claim on the table states there.
+    ///
+    /// # Panics
+    ///
+    /// If the point is not of the polynomial's variables, or if called from a task of the prover's pool.
+    pub fn table_at(&self, point: &[E]) -> E {
+        self.kinds.value(point)
+    }
+
     /// Verify that `proof` shows the node, whose kind's IV is its key, on the `claims` it states, a list a scheme:
     /// each in the order of its claims' bytes, each claim once. `deferred` is the claim the proof states on the
     /// node's table of kinds, a point and the value there, which is checked here.

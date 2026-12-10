@@ -64,8 +64,7 @@ fn report(errors: &[lean_circuit::CheckError]) -> String {
 
 /// One node, one key: leaves of different sizes, so of different depths and stacks, each a witness the node's
 /// circuit takes, and the node's proof verifies under the node's key.
-/// The sizes give stacks of 2^16, 2^17, 2^18, 2^19 and 2^21, so WHIR's last level leaves 2, 3, 4, 5 and 3 variables:
-/// every length of the final polynomial.
+/// The sizes give stacks of 2^16, 2^17, 2^18, 2^19 and 2^21.
 #[test]
 fn one_node_walks_leaves_of_every_size() {
     let node = Node::new(&[&XmssCircuit::kind()]);
@@ -164,6 +163,17 @@ fn a_node_states_its_childrens_claims() {
     assert!(
         node.verify([stated, &[]], another, &proof).is_err(),
         "another value of the table of kinds"
+    );
+    // A claim the table bears out, at another point than the proof states: the proof refuses it, not the table.
+    let mut elsewhere = instance.deferred.0.clone();
+    elsewhere[0] += verifier::E::ONE;
+    let borne_out = (&elsewhere[..], node.table_at(&elsewhere));
+    let refused = node
+        .verify([stated, &[]], borne_out, &proof)
+        .expect_err("a claim the proof does not state");
+    assert!(
+        !matches!(refused, verifier::VerifierError::CircuitShape),
+        "the proof refuses a claim it does not state: {refused:?}"
     );
     let mut other = stated.clone();
     other[2][0] ^= 1;
@@ -386,7 +396,7 @@ fn a_changed_row_fails() {
     }
 }
 
-/// The cost of the chain on a leaf of the benchmark's size: rows, committed cells and calls, printed.
+/// The cost of a node over a leaf of the benchmark's size: rows, committed cells and calls, printed.
 /// `cargo test --release -p lean_circuit node_cost -- --ignored --nocapture`
 #[test]
 #[ignore = "a measurement, not a check"]
@@ -488,7 +498,7 @@ fn node_cost() {
     }
 }
 
-/// The cost of a node over a proof of its own kind, as far as the node goes: the child is the node's proof over a
+/// The cost of a node over a proof of its own kind: the child is the node's proof over a
 /// leaf of the benchmark's size, under the same key.
 /// `cargo test --release -p lean_circuit node_over_node_cost -- --ignored --nocapture`
 #[test]

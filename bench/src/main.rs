@@ -58,6 +58,7 @@ fn run<P: isa::Prover>(cli: Cli) {
                 "stable",
                 "the circuit proves on the stable prover's pool: pass --prover stable"
             );
+            let leaf_log_inv_rate = leaf_log_inv_rate.unwrap_or(cli.log_inv_rate);
             circuit::run_node(n, xmss_per_leaf, leaf_log_inv_rate, cli.log_inv_rate, over_node, plan);
         }
         Command::Circuit {
@@ -196,22 +197,21 @@ enum Command {
         #[arg(long)]
         describe: bool,
     },
-    /// Walk leanXMSS circuit leaves with the recursion node, as far as the node is built: its report says what it
-    /// checks and what it does not yet.
+    /// Aggregate n child proofs into one proof with the recursion node, a circuit: the children are leanXMSS
+    /// circuit leaves, or the node's own proofs over them.
     CircuitRecursion {
-        /// Number of child leaves: one, so far.
-        #[arg(long, default_value = "1")]
+        /// Number of children.
+        #[arg(long, default_value = "2")]
         n: usize,
         /// leanXMSS signatures in each leaf.
-        #[arg(long, default_value = "1300")]
+        #[arg(long, default_value = "900")]
         xmss_per_leaf: usize,
-        /// WHIR inverse-rate logarithm of the leaves (1 through 4).
+        /// WHIR inverse-rate logarithm of the leaves (1 through 4)
         #[arg(
             long,
-            default_value_t = 2,
             value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=4)
         )]
-        leaf_log_inv_rate: usize,
+        leaf_log_inv_rate: Option<usize>,
         /// Take as the child the node's own proof over the leaf, in place of the leaf's.
         #[arg(long)]
         over_node: bool,
