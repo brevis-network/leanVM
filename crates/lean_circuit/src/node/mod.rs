@@ -724,6 +724,44 @@ struct Batched {
     value: E,
 }
 
+/// Pairs a task of a round of the batch's sumcheck takes.
+const PAIRS_A_TASK: usize = 1 << 11;
+
+/// A round's message, of a table and weights on a cube: its constant coefficient and its highest.
+fn batch_sums<T>(table: &[T], weights: &[E]) -> (E, E)
+where
+    T: std::marker::Copy + Sync + std::ops::Add<Output = T>,
+    E: std::ops::Mul<T, Output = E>,
+{
+    let pairs = table.len() / 2;
+    parallel::map_reduce(
+        pairs.div_ceil(PAIRS_A_TASK),
+        || (E::ZERO, E::ZERO),
+        |task| {
+            (task * PAIRS_A_TASK..pairs.min((task + 1) * PAIRS_A_TASK)).fold((E::ZERO, E::ZERO), |(low, high), pair| {
+                let (even, odd) = (2 * pair, 2 * pair + 1);
+                (
+                    low + weights[even] * table[even],
+                    high + (weights[even] + weights[odd]) * (table[even] + table[odd]),
+                )
+            })
+        },
+        |(low, high), (more_low, more_high)| (low + more_low, high + more_high),
+    )
+}
+
+/// A cube with its low variable at `challenge`.
+fn batch_fold<T>(cube: &[T], challenge: E) -> Vec<E>
+where
+    T: std::marker::Copy + Sync + std::ops::Add<Output = T>,
+    E: std::ops::Mul<T, Output = E> + From<T>,
+{
+    parallel::map_collect(cube.len() / 2, |pair| {
+        let (even, odd) = (cube[2 * pair], cube[2 * pair + 1]);
+        E::from(even) + challenge * (even + odd)
+    })
+}
+
 /// `eq` of every index of a cube and `point`, from the low bit.
 fn eq_cube(point: &[E]) -> Vec<E> {
     let mut cube = vec![E::ONE];
@@ -1780,54 +1818,71 @@ impl Node {
         keccak256::keccak_f(&mut state);
         let (mu, lambda) = (E::new(state[0], state[1]), E::new(state[2], state[3]));
         // The claims' weights on the cube, and their sum: a child's new claim under a power of `mu`, the claim it
-        // states under the next.
+        // states under the next. A new claim's weight is a product of a column's part, the same for every child,
+        // and a row's, which the children's add up to; a stated claim's is `eq` of its point, a product of its low
+        // coordinates' part and its high ones'.
         let owns: Vec<&Carried> = carried.iter().filter(|child| child.own).collect();
-        let mut weights = vec![E::ZERO; if owns.is_empty() { 0 } else { 1 << variables }];
         let (mut target, mut power) = (E::ZERO, E::ONE);
         let of_columns: Vec<E> = std::iter::successors(Some(E::ONE), |&above| Some(above * lambda))
             .take(columns)
             .collect();
+        let mut of_rows = vec![
+            E::ZERO;
+            if owns.is_empty() {
+                0
+            } else {
+                1 << (variables - kinds::COLUMNS_LOG)
+            }
+        ];
+        let split = variables / 2;
+        let mut stated: Vec<[Vec<E>; 2]> = Vec::with_capacity(owns.len());
         for child in &owns {
-            let scaled: Vec<E> = of_columns.iter().map(|&of_column| power * of_column).collect();
-            for (cells, &of_row) in weights.chunks_mut(columns).zip(&eq_cube(&child.at_table)) {
-                for (cell, &of_column) in cells.iter_mut().zip(&scaled) {
-                    *cell += of_row * of_column;
-                }
+            for (of_row, &at_row) in of_rows.iter_mut().zip(&eq_cube(&child.at_table)) {
+                *of_row += power * at_row;
             }
-            let evals = (child.evals.iter().zip(&scaled)).fold(E::ZERO, |sum, (&eval, &power)| sum + power * eval);
+            let evals =
+                (child.evals.iter().zip(&of_columns)).fold(E::ZERO, |sum, (&eval, &column)| sum + column * eval);
+            target += power * evals;
             power *= mu;
-            for (cell, &of_point) in weights.iter_mut().zip(&eq_cube(&child.point)) {
-                *cell += power * of_point;
-            }
-            target += evals + power * child.value;
+            let low: Vec<E> = eq_cube(&child.point[..split])
+                .into_iter()
+                .map(|low| power * low)
+                .collect();
+            stated.push([low, eq_cube(&child.point[split..])]);
+            target += power * child.value;
             power *= mu;
         }
-        // The rounds: a variable a round, from the cube's low bit.
-        let mut table: Vec<E> = if owns.is_empty() {
+        let mut weights: Vec<E> = if owns.is_empty() {
             Vec::new()
         } else {
-            self.kinds.cube().into_iter().map(E::from).collect()
+            parallel::map_collect(1 << variables, |x| {
+                let new = of_columns[x % columns] * of_rows[x / columns];
+                (stated.iter()).fold(new, |sum, [low, high]| sum + low[x % low.len()] * high[x >> split])
+            })
         };
+        // The rounds: a variable a round, from the cube's low bit. The table's constants are of the base field,
+        // and the first round's products are too.
+        let constants: Vec<K> = if owns.is_empty() { Vec::new() } else { self.kinds.cube() };
+        let mut table: Vec<E> = Vec::new();
         let (mut messages, mut point) = (Vec::with_capacity(variables), Vec::with_capacity(variables));
         let mut claim = target;
-        for _ in 0..variables {
-            let (mut low, mut high) = (E::ZERO, E::ZERO);
-            for (values, weighed) in table.chunks(2).zip(weights.chunks(2)) {
-                low += values[0] * weighed[0];
-                high += (values[0] + values[1]) * (weighed[0] + weighed[1]);
-            }
+        for round in 0..variables {
+            let (low, high) = if round == 0 {
+                batch_sums(&constants, &weights)
+            } else {
+                batch_sums(&table, &weights)
+            };
             for (lane, word) in state.iter_mut().zip([low.c0, low.c1, high.c0, high.c1]) {
                 *lane ^= word;
             }
             keccak256::keccak_f(&mut state);
             let challenge = E::new(state[0], state[1]);
-            let fold = |cube: &mut Vec<E>| {
-                *cube = (cube.chunks(2))
-                    .map(|pair| pair[0] + challenge * (pair[0] + pair[1]))
-                    .collect();
+            table = if round == 0 {
+                batch_fold(&constants, challenge)
+            } else {
+                batch_fold(&table, challenge)
             };
-            fold(&mut table);
-            fold(&mut weights);
+            weights = batch_fold(&weights, challenge);
             claim = low + challenge * (claim + high + high * challenge);
             messages.push((low, high));
             point.push(challenge);

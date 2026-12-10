@@ -29,6 +29,8 @@ pub const FIELDS: usize = 6;
 pub const COLUMNS_LOG: usize = 3;
 
 const _: () = assert!(1 + FIELDS < 1 << COLUMNS_LOG);
+/// Rows a task of a sum over the table takes.
+const ROWS_A_TASK: usize = 1 << 10;
 /// The log of the exponents a kind's entries keep to themselves, and of those a section of them does.
 const KIND_LOG: u32 = 44;
 const SECTION_LOG: u32 = 24;
@@ -92,6 +94,8 @@ pub struct Kinds {
     /// The entries, a row each, and each one's row by its identifier's exponent.
     pub entries: Vec<Entry>,
     rows: BTreeMap<u64, usize>,
+    /// The entries' identifiers.
+    ids: Vec<K>,
 }
 
 impl Kinds {
@@ -103,10 +107,8 @@ impl Kinds {
     pub fn build(tables: &mut Vec<TableKind>, bus: &Bus, entries: Vec<Entry>) -> Self {
         let mut t = TableBuilder::new("node kinds", entries.len() as u64);
         let reads = t.committed("reads");
-        let id = t.structure(
-            "id",
-            Structure::registered(entries.iter().map(|entry| gpow(entry.at).0).collect()),
-        );
+        let ids: Vec<K> = parallel::map_collect(entries.len(), |row| gpow(entries[row].at));
+        let id = t.structure("id", Structure::registered(ids.iter().map(|id| id.0).collect()));
         let fields: [Expr; FIELDS] = std::array::from_fn(|f| {
             t.structure(
                 format!("field {f}"),
@@ -126,6 +128,7 @@ impl Kinds {
             reads,
             entries,
             rows,
+            ids,
         }
     }
 
@@ -155,21 +158,31 @@ impl Kinds {
         };
         let (column, row) = point.split_at(COLUMNS_LOG);
         let (columns, rows) = (kernel(column), kernel(row));
-        (self.entries.iter().zip(&rows)).fold(E::ZERO, |sum, (entry, &weight)| {
-            let constants = std::iter::once(gpow(entry.at)).chain(entry.fields);
-            let at_row = constants
-                .zip(&columns)
+        let at_row = |row: usize| {
+            let constants = std::iter::once(self.ids[row]).chain(self.entries[row].fields);
+            let at_row = (constants.zip(&columns))
+                .filter(|(constant, _)| constant.0 != 0)
                 .fold(E::ZERO, |sum, (constant, &column)| sum + column * constant);
-            sum + weight * at_row
-        })
+            rows[row] * at_row
+        };
+        let tasks = self.entries.len().div_ceil(ROWS_A_TASK);
+        parallel::map_reduce(
+            tasks,
+            || E::ZERO,
+            |task| {
+                let rows = task * ROWS_A_TASK..self.entries.len().min((task + 1) * ROWS_A_TASK);
+                rows.fold(E::ZERO, |sum, row| sum + at_row(row))
+            },
+            |sum, more| sum + more,
+        )
     }
 
     /// The table's constants on the cube of its variables: the value at a column and a row is at the index whose
     /// low bits are the column's and whose others are the row's.
     pub fn cube(&self) -> Vec<K> {
         let mut cube = vec![K(0); 1 << self.variables()];
-        for (entry, cells) in self.entries.iter().zip(cube.chunks_mut(1 << COLUMNS_LOG)) {
-            cells[0] = gpow(entry.at);
+        for ((entry, &id), cells) in (self.entries.iter().zip(&self.ids)).zip(cube.chunks_mut(1 << COLUMNS_LOG)) {
+            cells[0] = id;
             cells[1..=FIELDS].copy_from_slice(&entry.fields);
         }
         cube
