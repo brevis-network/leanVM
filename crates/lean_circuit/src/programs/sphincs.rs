@@ -687,7 +687,7 @@ impl SphincsCircuit {
         let claims = ClaimList::build(&mut tables, &shared, &mut channels, claim_ch, &mut requests, &groups);
         let parts = [
             Part::Constant(empty_list_digest()),
-            Part::List(claims.final_request()),
+            Part::Claims(Box::new(claims.clone())),
             Part::Constant([0; 4]),
         ];
         let statement = Statement::build(&mut tables, &shared, &mut requests, parts);

@@ -137,20 +137,20 @@ fn a_changed_row_fails() {
         }
         let columns = &instance.witness.tables[t].columns;
         let rows = columns.iter().map(Vec::len).max().unwrap_or(0);
-        // Every committed column, at a row in the middle of the table.
+        // Every committed column, at a row in the middle of the table. A program's step whose product is zero at
+        // this child's point reads no constant, so a constant is changed on the rows after until one reads it.
         for (c, column) in columns.iter().enumerate() {
             if column.is_empty() {
                 continue;
             }
-            let mut bad = instance.witness.clone();
-            bad.tables[t].columns[c][rows / 2] ^= 1 << 5;
-            assert!(
-                check(&instance.circuit, &bad, &instance.public).is_err(),
-                "table {} column {} ({}) is free",
-                table.name,
-                c,
-                table.names[c]
-            );
+            let constant = table.name.ends_with("program") && ["to sum", "to leaf"].contains(&&*table.names[c]);
+            let tries = if constant { 16.min(rows - rows / 2) } else { 1 };
+            let caught = (0..tries).any(|after| {
+                let mut bad = instance.witness.clone();
+                bad.tables[t].columns[c][rows / 2 + after] ^= 1 << 5;
+                check(&instance.circuit, &bad, &instance.public).is_err()
+            });
+            assert!(caught, "table {} column {} ({}) is free", table.name, c, table.names[c]);
         }
     }
 }

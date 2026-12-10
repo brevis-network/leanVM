@@ -49,6 +49,34 @@ fn a_changed_witness_fails() {
     assert!(check(&xmss.circuit, &witness, &other).is_err(), "another statement");
 }
 
+/// What the claim list's rows check: a changed value in any committed column fails, on the list's first row, on one
+/// in its middle and on its last. Eighteen claims are nine blocks, a claim past a whole period of eight.
+#[test]
+fn a_changed_claim_list_fails() {
+    let xmss = XmssCircuit::new(18);
+    let (witness, public) = xmss.witness(&signers(18));
+    check(&xmss.circuit, &witness, &public).expect("the honest witness");
+    let t = (xmss.circuit.tables.iter())
+        .position(|table| table.name == "claim list")
+        .expect("the claim list's table");
+    let table = &xmss.circuit.tables[t];
+    assert_eq!(table.rows, 9, "a row a block");
+    for row in [0, 4, 8] {
+        for (c, column) in witness.tables[t].columns.iter().enumerate() {
+            if column.is_empty() {
+                continue;
+            }
+            let mut bad = witness.clone();
+            bad.tables[t].columns[c][row] ^= 1 << 5;
+            assert!(
+                check(&xmss.circuit, &bad, &public).is_err(),
+                "row {row} column {c} ({}) is free",
+                table.names[c]
+            );
+        }
+    }
+}
+
 /// The kind reads no signature count, and its instance at every count is a circuit its witness satisfies: the counts
 /// from 1 to 18 cover every place the claim list's padding falls, tables below their least height, and tables that
 /// fill their height.

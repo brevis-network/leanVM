@@ -124,9 +124,15 @@ impl SharedChannels {
     }
 }
 
-/// The claim list's sponge: a row per Keccak-256 block of the list's `64 n` bytes, each row the block's 17 lanes, the
-/// 7 lanes after them (a claim may run into the next block), and the state entering the block.
-/// Every claim is pushed once, keyed `g^j`, on the claim channel, from the row its first lane is in.
+/// The claim list's sponge, a loop table: a row a Keccak-256 block of a list's `64 n` bytes, the list's length a
+/// count its rows keep, so that one table holds lists of every length.
+///
+/// A row holds its block's 17 lanes, the 7 lanes after them (a claim may run into the next block) and the state
+/// entering the block. A claim is 8 lanes, so the claims start at lane `8 - b mod 8` of block `b`, the row's class,
+/// and every 8 lanes after: three in a row of class 0, two in another. The rows carry the class, the claims left and
+/// the index of the next claim. A row hands out every claim that starts in it while claims are left, each keyed by
+/// its index on the claim channel. The row that leaves a place unused ends the list: the padding starts where its
+/// last claim ends, and it returns its call's request, whose output holds the list's digest.
 #[derive(Clone, Debug)]
 pub struct ClaimList {
     /// The number of claims.
@@ -137,13 +143,38 @@ pub struct ClaimList {
     pub requests: u64,
     /// The sponge's table.
     pub table: usize,
+    /// The channels a list starts on and returns on.
+    wire: K,
+    back: K,
     message: [Expr; RATE_LANES],
     next: [Expr; 7],
     state: [Expr; STATE_LANES],
+    act: Expr,
+    starts: Expr,
+    chained: Expr,
+    cont: Expr,
+    stop: Expr,
+    classes: [Expr; CLASSES],
+    emits: [Expr; 3],
+    left: Expr,
+    left_next: Expr,
+    index: Expr,
+    index_next: Expr,
+    ends: [Expr; RATE_LANES],
+    slots: [[Expr; CLAIM_LANES]; 2],
 }
 
 /// Lanes a claim takes: the public key, then the message.
 pub const CLAIM_LANES: usize = 8;
+/// The classes of a block: where its first claim starts, a lane less a block.
+const CLASSES: usize = 8;
+
+const _: () = assert!(RATE_LANES % CLAIM_LANES == 1 && CLASSES == CLAIM_LANES);
+
+/// The lane a block of `class` has its first claim start at.
+const fn first_claim(class: usize) -> usize {
+    (CLASSES - class) % CLASSES
+}
 
 impl ClaimList {
     /// The Keccak-256 blocks of a list of `claims` claims.
@@ -152,7 +183,8 @@ impl ClaimList {
     }
 
     /// The sponge over `claims` claims: its table, appended to `tables`.
-    /// The table is one of a kind: nothing in it but its recipes' counts reads the number of claims.
+    /// The table is one of a kind: only its rows read the number of claims.
+    #[allow(clippy::too_many_lines)]
     pub fn build(
         tables: &mut Vec<TableKind>,
         shared: &SharedChannels,
@@ -162,60 +194,122 @@ impl ClaimList {
         claims: &Count,
     ) -> Self {
         let stream = claims.clone() * CLAIM_LANES as u64;
-        let blocks = (stream.clone() * 8) / RATE as u64 + 1;
+        let blocks = (stream * 8) / RATE as u64 + 1;
         let base = requests.take();
-        let wire = channels.fresh();
-        // The claims' gates read the row index modulo 8.
-        let mut t = TableBuilder::with_height("claim list", blocks.clone(), 3);
+        let [wire, back, lanes_wire] = std::array::from_fn(|_| channels.fresh());
+        let mut t = TableBuilder::new("claim list", blocks.clone());
         let message: [Expr; RATE_LANES] = t.committed_array("m");
         let next: [Expr; 7] = t.committed_array("next");
         let state: [Expr; STATE_LANES] = t.committed_array("state");
-        let last_row = blocks.clone().less(1);
-        let last = Recipe::at(last_row.clone());
-        let not_first = t.structure("not first", not_first());
-        let first = t.structure("first", Recipe::at(Count::Const(0)));
-        let not_last = t.structure("not last", Recipe::below(last_row));
+        let [act, ret, left, left_next, index, index_next] =
+            ["act", "ret", "left", "left'", "index", "index'"].map(|name| t.committed(name));
+        let [starts, chained, cont, stop] = ["starts", "chained", "cont", "stop"].map(|name| t.boolean(name));
+        let classes: [Expr; CLASSES] = std::array::from_fn(|c| t.boolean(format!("class {c}")));
+        let emits: [Expr; 3] = std::array::from_fn(|k| t.boolean(format!("emit {k}")));
+        let sum = |terms: &[Expr]| terms.iter().fold(Expr::zero(), |sum, term| &sum + term);
 
-        // Block 0 starts from the zero state.
+        // A row has one class, and is its list's first or follows another; it goes on unless it stops.
+        t.constrain(&(&sum(&classes) + &act));
+        t.constrain(&(&(&chained + &starts) + &act));
+        t.constrain(&(&(&cont + &stop) + &act));
+        // The claims a row hands out are its first places, and the third place is class 0's alone.
+        t.constrain(&(&emits[1] * &(&act + &emits[0])));
+        t.constrain(&(&emits[2] * &(&act + &emits[1])));
+        t.constrain(&(&emits[2] * &(&act + &classes[0])));
+        // It stops when it leaves a place unused: the second, or class 0's third.
+        let unused = &(&(&act + &emits[1]) + &(&emits[1] * &classes[0])) + &emits[2];
+        t.constrain(&(&unused + &stop));
+        // The claims left go down by those handed out, the next claim's index up: `g` to the number of a row's
+        // first places is linear in them.
+        let step = |g: K| {
+            let power = |e: u64| (0..e).fold(K(1), |power, _| power * g);
+            (0..3).fold(act.clone(), |sum, k| {
+                &sum + &(&emits[k] * (power(k as u64 + 1) + power(k as u64)))
+            })
+        };
+        t.constrain(&(&(&left * &step(gpow(u64::MAX - 1))) + &left_next));
+        t.constrain(&(&(&index * &step(gpow(1))) + &index_next));
+        // A row stops only with no claim left: so it hands out every claim it can, and the list ends where its
+        // claims do.
+        t.constrain(&(&stop * &(&left_next + &act)));
+        // A list's first block starts from the zero state, and no lane comes after its last.
         for lane in &state {
-            t.constrain(&(&first * lane));
+            t.constrain(&(&starts * lane));
         }
-        // The last block holds the padding past the stream, which ends at one of the block's 17 lanes: lane `l` is
-        // padding when the stream ends at or before it, and the lane the stream ends at holds the first padding byte.
-        let end = stream % RATE_LANES as u64;
+        for lane in &next {
+            t.constrain(&(&stop * lane));
+        }
+
+        // Where the claims of a stopping row end, the lanes its block has before its first claim and those of the
+        // claims it hands out: a product of its class and of how many it hands out, which is zero on a row that
+        // goes on. The padding starts there: the first padding byte, nothing after it, and the last padding byte
+        // in the block's last lane.
+        let ends: [Expr; RATE_LANES] = std::array::from_fn(|l| t.committed(format!("ends at {l}")));
+        for (l, end) in ends.iter().enumerate() {
+            let (class, handed) = match l / CLAIM_LANES {
+                0 => ((CLASSES - l) % CLASSES, &act + &emits[0]),
+                1 => ((2 * CLASSES - l) % CLASSES, &emits[0] + &emits[1]),
+                _ => (0, &emits[1] + &emits[2]),
+            };
+            assert_eq!(first_claim(class) + CLAIM_LANES * (l / CLAIM_LANES), l, "lane {l}");
+            t.constrain(&(&(&classes[class] * &handed) + end));
+        }
         for (l, lane) in message.iter().enumerate() {
-            let cases = |f: &dyn Fn(usize) -> u64| -> Vec<K> { (0..RATE_LANES).map(|end| K(f(end))).collect() };
-            let padded = cases(&|end| u64::from(l >= end));
-            let value = cases(&|end| {
-                let first = if l == end { PAD_FIRST } else { 0 };
-                let last = if l == RATE_LANES - 1 { PAD_LAST } else { 0 };
-                if l >= end { first | last } else { 0 }
-            });
-            let padded = t.structure(
-                format!("padded {l}"),
-                last.clone().scaled(Scalar::Select(end.clone(), padded)),
-            );
-            let value = t.structure(
-                format!("padding {l}"),
-                last.clone().scaled(Scalar::Select(end.clone(), value)),
-            );
-            t.constrain(&(&(&padded * lane) + &value));
+            let past = sum(&ends[..=l]);
+            let last = if l == RATE_LANES - 1 { PAD_LAST } else { 0 };
+            t.constrain(&(&(&past * &(lane.clone() + K(last))) + &(&ends[l] * K(PAD_FIRST))));
         }
-        // The seven lanes after a block are the next block's first seven.
+
+        // The rows of a list: the state a row takes from the row before, or from who starts the list.
         let ids = t.structure("id", row_ids(0, 1));
         let next_ids = t.structure("next id", row_ids(1, 1));
-        let wire_tuple = |id: &Expr, lanes: &[Expr]| [vec![Expr::constant(wire), id.clone()], lanes.to_vec()].concat();
+        let class_word = |shift: usize| {
+            (classes.iter().enumerate()).fold(Expr::zero(), |word, (c, class)| {
+                &word + &(class * K(1 << ((c + shift) % CLASSES)))
+            })
+        };
+        let c = Expr::constant;
+        t.pull(
+            "claim list: state",
+            vec![
+                c(wire),
+                ids.clone(),
+                ret.clone(),
+                act.clone(),
+                starts.clone(),
+                class_word(0),
+                left.clone(),
+                index.clone(),
+            ],
+        );
+        t.flush(
+            Direction::Push,
+            "claim list: next state".into(),
+            vec![
+                c(wire),
+                next_ids.clone(),
+                ret.clone(),
+                act.clone(),
+                Expr::zero(),
+                class_word(1),
+                left_next.clone(),
+                index_next.clone(),
+            ],
+            Some(&cont),
+        );
+        // The seven lanes after a block are the next block's first seven.
+        let wire_tuple = |id: &Expr, lanes: &[Expr]| [vec![c(lanes_wire), id.clone()], lanes.to_vec()].concat();
         t.flush(
             Direction::Push,
             "claim list: next lanes".into(),
             wire_tuple(&next_ids, &next),
-            Some(&not_last),
+            Some(&cont),
         );
         t.flush(
             Direction::Pull,
             "claim list: first lanes".into(),
             wire_tuple(&ids, &message[..7]),
-            Some(&not_first),
+            Some(&chained),
         );
 
         // The sponge: block b's call absorbs its lanes into the state the previous call left.
@@ -233,34 +327,41 @@ impl ClaimList {
             "claim list: state",
             &prev_req,
             &full,
-            Some(&not_first),
+            Some(&chained),
         );
 
-        // The claims, by the class of the row index modulo 8: a period is 8 blocks of 17 lanes, 17 claims of 8.
+        // The claims: the first two places start where the row's class says, the third at lane 16.
         let extended: Vec<Expr> = message.iter().chain(&next).cloned().collect();
-        for class in 0..8u64 {
-            let selector = Recipe::pattern(class, 3);
-            let first_claim = (17 * class).div_ceil(8);
-            let last_claim = (17 * class + 16) / 8;
-            for within in first_claim..=last_claim {
-                let offset = (8 * within - 17 * class) as usize;
-                // Claim `17 q + within` exists while `q < ceil((claims - within) / 17)`, the rows below 8 times that.
-                let periods = claims.clone().less(within).div_ceil(17);
-                let gate = selector.times(&Recipe::below(periods * 8));
-                let gate = t.structure(format!("claim gate {class}.{within}"), gate);
-                let id = t.structure(format!("claim id {class}.{within}"), Recipe::gpow_high(within, 3, 17));
-                let coords = [
-                    vec![Expr::constant(claim_channel), id],
-                    extended[offset..offset + CLAIM_LANES].to_vec(),
-                ];
-                t.flush(
-                    Direction::Push,
-                    format!("claim {class}.{within}"),
-                    coords.concat(),
-                    Some(&gate),
-                );
-            }
+        let slots: [[Expr; CLAIM_LANES]; 2] = std::array::from_fn(|k| {
+            std::array::from_fn(|j| {
+                let lane = t.committed(format!("claim {k} lane {j}"));
+                let placed = (classes.iter().enumerate()).fold(Expr::zero(), |sum, (class, is)| {
+                    &sum + &(is * &extended[first_claim(class) + CLAIM_LANES * k + j])
+                });
+                t.constrain(&(&placed + &lane));
+                lane
+            })
+        });
+        for (k, emit) in emits.iter().enumerate() {
+            let lanes = match slots.get(k) {
+                Some(slot) => slot.to_vec(),
+                None => extended[2 * CLAIM_LANES..].to_vec(),
+            };
+            let key = &index * gpow(k as u64);
+            t.flush(
+                Direction::Push,
+                format!("claim {k}"),
+                [vec![c(claim_channel), key], lanes].concat(),
+                Some(emit),
+            );
         }
+        // The list's end: the request of its last call, to who started it.
+        t.flush(
+            Direction::Push,
+            "claim list: end".into(),
+            vec![c(back), ret, req],
+            Some(&stop),
+        );
         let table = tables.len();
         tables.push(t.build());
         Self {
@@ -268,15 +369,49 @@ impl ClaimList {
             blocks,
             requests: base,
             table,
+            wire,
+            back,
             message,
             next,
             state,
+            act,
+            starts,
+            chained,
+            cont,
+            stop,
+            classes,
+            emits,
+            left,
+            left_next,
+            index,
+            index_next,
+            ends,
+            slots,
         }
     }
 
     /// The request identifier of the last block's call, whose first four output lanes are the list's digest.
     pub fn final_request(&self) -> Count {
         self.blocks.clone() + (self.requests - 1)
+    }
+
+    /// The tuple that starts a list of `count` claims, a power of `g`, at the table's first row.
+    fn start(&self, count: Expr) -> Vec<Expr> {
+        vec![
+            Expr::constant(self.wire),
+            Expr::one(),
+            Expr::zero(),
+            Expr::one(),
+            Expr::one(),
+            Expr::one(),
+            count,
+            Expr::one(),
+        ]
+    }
+
+    /// The tuple the list returns: its last call's request.
+    fn end(&self, req: Expr) -> Vec<Expr> {
+        vec![Expr::constant(self.back), Expr::zero(), req]
     }
 
     /// Fill the sponge's rows from the claims' lanes and record its calls.
@@ -289,12 +424,20 @@ impl ClaimList {
         bytes.resize(blocks * RATE + 7 * 8, 0);
         bytes[n] ^= PAD_FIRST as u8;
         bytes[blocks * RATE - 1] ^= 0x80;
-        // The lanes past the last block stay zero: the last row's next lanes are free.
+        // The lanes past the last block are zero.
         bytes[blocks * RATE..].fill(0);
         let mut state = [0u64; STATE_LANES];
+        let mut handed = 0;
         for b in 0..blocks {
             let block: [u64; RATE_LANES] = lanes(&bytes[b * RATE..]);
             let next: [u64; 7] = lanes(&bytes[(b + 1) * RATE..]);
+            let extended: Vec<u64> = block.iter().chain(&next).copied().collect();
+            let class = b % CLASSES;
+            let first = first_claim(class);
+            // The claims that start in the block, while claims are left.
+            let places = (RATE_LANES - first).div_ceil(CLAIM_LANES);
+            let emitted = places.min(claims.len() - handed);
+            let stops = emitted < places;
             let t = &mut witness.tables[self.table];
             for (lane, &v) in self.message.iter().zip(&block) {
                 t.set(b, lane, v);
@@ -305,25 +448,51 @@ impl ClaimList {
             for (lane, &v) in self.state.iter().zip(&state) {
                 t.set(b, lane, v);
             }
+            t.set(b, &self.act, 1);
+            t.set(b, &self.starts, u64::from(b == 0));
+            t.set(b, &self.chained, u64::from(b > 0));
+            t.set(b, &self.cont, u64::from(!stops));
+            t.set(b, &self.stop, u64::from(stops));
+            t.set(b, &self.classes[class], 1);
+            for emit in &self.emits[..emitted] {
+                t.set(b, emit, 1);
+            }
+            let left = (claims.len() - handed) as u64;
+            t.set(b, &self.left, gpow(left).0);
+            t.set(b, &self.left_next, gpow(left - emitted as u64).0);
+            t.set(b, &self.index, gpow(handed as u64).0);
+            t.set(b, &self.index_next, gpow((handed + emitted) as u64).0);
+            if stops {
+                t.set(b, &self.ends[first + CLAIM_LANES * emitted], 1);
+            }
+            for (k, slot) in self.slots.iter().enumerate() {
+                for (j, lane) in slot.iter().enumerate() {
+                    t.set(b, lane, extended[first + CLAIM_LANES * k + j]);
+                }
+            }
+            handed += emitted;
             let mut input = state;
             for (slot, &m) in input.iter_mut().zip(&block) {
                 *slot ^= m;
             }
-            let last = b + 1 == blocks;
-            state = witness.keccak(gpow(self.requests + b as u64).0, input, true, !last);
+            assert_eq!(stops, b + 1 == blocks, "the list ends on its last block");
+            state = witness.keccak(gpow(self.requests + b as u64).0, input, true, !stops);
         }
+        assert_eq!(handed, claims.len(), "every claim handed out");
         let out = lanes::<4>(&digest);
         assert_eq!(&state[..4], &out, "the sponge is Keccak-256");
         out
     }
 }
 
-/// What a part of the statement is: a constant, or a claim list's digest, pulled from the list's last call.
+/// What a part of the statement is: a constant, or a digest pulled from a call.
 #[derive(Clone, Debug)]
 pub enum Part {
     Constant([u64; 4]),
-    /// The exponent of the request identifier of the list's last call.
+    /// The exponent of the request identifier of the call.
     List(Count),
+    /// A claim list's digest: the statement starts the list, which returns its last call's request.
+    Claims(Box<ClaimList>),
 }
 
 /// The statement: one row that pulls the public tuple and the claim lists' digests and hashes them.
@@ -335,6 +504,8 @@ pub struct Statement {
     pub request: u64,
     parts: [Part; 3],
     pulled: Vec<[Expr; 16]>,
+    /// The request a claim list returned, a column a list.
+    returned: Vec<Expr>,
     output: [Expr; 16],
 }
 
@@ -363,20 +534,32 @@ impl Statement {
         public.extend(output[..4].iter().cloned());
         t.pull("statement: public", public);
         let mut pulled = Vec::new();
+        let mut returned = Vec::new();
         let mut message: Vec<Expr> = statement_seed().map(|l| Expr::constant(K(l))).to_vec();
         for (p, part) in parts.iter().enumerate() {
-            match part {
-                Part::Constant(lanes) => message.extend(lanes.map(|l| Expr::constant(K(l)))),
-                Part::List(req) => {
-                    let digest: [Expr; 16] = t.committed_array(&format!("digest {p}"));
-                    // Which call is the list's last depends on its length: a scalar of the kind, not a constant.
-                    let req = t.structure(format!("list request {p}"), Recipe::scalar(Scalar::Gpow(req.clone())));
-                    let wide = CallOutput::Wide(Box::new(digest.clone()));
-                    verifier::circuit::keccak_outputs(&mut t, &shared.keccak, "statement: list", &req, &wide, None);
-                    message.extend(digest[..4].iter().cloned());
-                    pulled.push(digest);
+            let req = match part {
+                Part::Constant(lanes) => {
+                    message.extend(lanes.map(|l| Expr::constant(K(l))));
+                    continue;
                 }
-            }
+                Part::List(req) => t.structure(format!("list request {p}"), Recipe::scalar(Scalar::Gpow(req.clone()))),
+                Part::Claims(list) => {
+                    // The list's length is the kind's parameter: the statement starts the list from it, and the
+                    // list says which call is its last.
+                    let count = Recipe::scalar(Scalar::Gpow(list.claims.clone()));
+                    let count = t.structure(format!("list length {p}"), count);
+                    let req = t.committed(format!("list request {p}"));
+                    t.push("statement: list's start", list.start(count));
+                    t.pull("statement: list's end", list.end(req.clone()));
+                    returned.push(req.clone());
+                    req
+                }
+            };
+            let digest: [Expr; 16] = t.committed_array(&format!("digest {p}"));
+            let wide = CallOutput::Wide(Box::new(digest.clone()));
+            verifier::circuit::keccak_outputs(&mut t, &shared.keccak, "statement: list", &req, &wide, None);
+            message.extend(digest[..4].iter().cloned());
+            pulled.push(digest);
         }
         let req = Expr::constant(gpow(request));
         let input = one_block_expr(&message);
@@ -396,6 +579,7 @@ impl Statement {
             request,
             parts,
             pulled,
+            returned,
             output,
         }
     }
@@ -405,22 +589,30 @@ impl Statement {
     pub fn fill(&self, witness: &mut CircuitWitness, digests: [[u64; 4]; 3], params: &[u64]) -> [u8; 32] {
         let mut message: Vec<u64> = statement_seed().to_vec();
         let mut pulled = self.pulled.iter();
+        let mut returned = self.returned.iter();
         for (part, digest) in self.parts.iter().zip(digests) {
-            if let Part::Constant(lanes) = part {
-                assert_eq!(*lanes, digest, "a constant part is what it says");
-            }
             message.extend(digest);
-            if let Part::List(req) = part {
-                let columns = pulled.next().expect("a column set per list");
-                let req = gpow(req.eval(params).expect("the instance's parameters")).0;
-                let call = witness
-                    .keccak
-                    .iter()
-                    .find(|c| c.req == req)
-                    .expect("the list was filled first");
-                let out = call.output;
-                fill_lanes(&mut witness.tables[self.table], 0, columns, &out[..16]);
+            let req = match part {
+                Part::Constant(lanes) => {
+                    assert_eq!(*lanes, digest, "a constant part is what it says");
+                    continue;
+                }
+                Part::List(req) => req.clone(),
+                Part::Claims(list) => list.final_request(),
+            };
+            let columns = pulled.next().expect("a column set per list");
+            let req = gpow(req.eval(params).expect("the instance's parameters")).0;
+            if matches!(part, Part::Claims(_)) {
+                let column = returned.next().expect("a column per claim list");
+                witness.tables[self.table].set(0, column, req);
             }
+            let call = witness
+                .keccak
+                .iter()
+                .find(|c| c.req == req)
+                .expect("the list was filled first");
+            let out = call.output;
+            fill_lanes(&mut witness.tables[self.table], 0, columns, &out[..16]);
         }
         let out = witness.keccak(gpow(self.request).0, one_block_lanes(&message), true, false);
         fill_lanes(&mut witness.tables[self.table], 0, &self.output, &out[..16]);

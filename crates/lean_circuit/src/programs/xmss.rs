@@ -350,7 +350,7 @@ impl XmssCircuit {
         // The claim list, the statement, and the Keccak component.
         let claims = ClaimList::build(&mut tables, &shared, &mut channels, claim_ch, &mut requests, &groups);
         let parts = [
-            Part::List(claims.final_request()),
+            Part::Claims(Box::new(claims.clone())),
             Part::Constant(empty_list_digest()),
             Part::Constant([0; 4]),
         ];
