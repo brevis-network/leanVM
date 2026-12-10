@@ -470,6 +470,33 @@ fn node_over_node_cost() {
         layout.stack_log,
         bus_depth(&first.circuit)
     );
+    // What each of the child's tables asks of the node above: a row of a program a term of a constraint, and a
+    // row a term of a flush's coordinates.
+    for table in &first.circuit.tables {
+        let terms = |exprs: &mut dyn Iterator<Item = &verifier::circuit::Expr>| -> usize {
+            exprs.map(|expr| expr.terms().len()).sum()
+        };
+        println!(
+            "  child's {:<28} columns {:>4}  constraints {:>4} of {:>5} terms  flushes {:>3} of {:>5} terms",
+            table.name,
+            table.width(),
+            table.constraints.len(),
+            terms(&mut table.constraints.iter()),
+            table.flushes.len(),
+            terms(&mut table.flushes.iter().flat_map(|flush| flush.coords.iter()))
+        );
+    }
+    println!(
+        "child: {} tables, {} columns, {} constraints",
+        first.circuit.tables.len(),
+        first.circuit.tables.iter().map(|table| table.width()).sum::<usize>(),
+        first
+            .circuit
+            .tables
+            .iter()
+            .map(|table| table.constraints.len())
+            .sum::<usize>()
+    );
     let child = ChildProof {
         kind: &node.kind,
         iv: node.kind.iv(),
