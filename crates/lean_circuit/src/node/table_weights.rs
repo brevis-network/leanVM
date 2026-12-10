@@ -88,6 +88,8 @@ impl TableWeights {
         ]
         .map(|name| t.committed(name));
         let [cont, last, later] = ["cont", "last", "later"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let [zeta, point, before, after_next] =
             ["zeta", "point", "before", "after next"].map(|name| Ext::committed(&mut t, name));
         let [end_id, end_reads, same_id, same_reads, same_top_reads] =

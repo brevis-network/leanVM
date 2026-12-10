@@ -45,6 +45,8 @@ impl Plain {
         let [sid, cid, wr, cnt, ret, act, sid_next] =
             ["sid", "cid", "wr", "cnt", "ret", "act", "sid'"].map(|name| t.committed(name));
         let [cubic, cont, last] = ["cubic", "cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let [constant, square, cube, r] = ["c0", "c2", "c3", "r"].map(|name| Ext::committed(&mut t, name));
         // A message of degree two has no cube, and reads one scalar fewer.
         for limb in cube.coords() {

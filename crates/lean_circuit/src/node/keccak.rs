@@ -327,6 +327,8 @@ impl KeccakLayers {
         let [sid, cid, rd, wr, cnt, len, ret, act] =
             ["sid", "cid", "rd", "wr", "cnt", "len", "ret", "act"].map(|name| t.committed(name));
         let [cont, last] = ["cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let mu: [Ext; PACK] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("mu {i}")));
         let product: Vec<Ext> = (0..PRODUCT_BITS)
             .map(|c| Ext::committed(&mut t, &format!("product {c}")))

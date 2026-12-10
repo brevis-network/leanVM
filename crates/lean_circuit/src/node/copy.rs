@@ -33,6 +33,8 @@ impl Copy {
         let mut t = TableBuilder::new("node point copies", rows);
         let [src, index, cnt, ret, act] = ["src", "index", "cnt", "ret", "act"].map(|name| t.committed(name));
         let [cont, last] = ["cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let value = Ext::committed(&mut t, "value");
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
 

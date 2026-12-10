@@ -58,6 +58,8 @@ impl Evals {
             ["sid", "eid", "reads", "cnt", "ret", "act"].map(|name| t.committed(name));
         let [cont, last, first, later, placed] =
             ["cont", "last", "first", "later", "placed"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let [value, scale, after] = ["value", "scale", "after"].map(|name| Ext::committed(&mut t, name));
         let scaled = define(&mut t, "scaled", &scale.times(&after));
         let batched = define(

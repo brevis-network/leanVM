@@ -147,6 +147,8 @@ impl Scans {
         let out_reads = ["all reads", "above reads"].map(|name| t.committed(name));
         let [cont, last, head, walks, ends, keep, reset, bit, given] =
             ["cont", "last", "head", "walks", "ends", "keep", "reset", "bit", "given"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let gives = ["gives all", "gives above"].map(|name| t.boolean(name));
         let [zeta, all, above] = ["zeta", "all", "above"].map(|name| Ext::committed(&mut t, name));
         let all_times = define(&mut t, "all times", &zeta.times(&all));

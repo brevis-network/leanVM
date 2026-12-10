@@ -172,6 +172,8 @@ impl Shape {
         assert_eq(&mut t, &seed.times(&weight), &after);
         let chain = define(&mut t, "chain", &weight.times(&constraints));
         let [cont, last, keccak] = ["cont", "last", "keccak"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let bits = |t: &mut TableBuilder, name: &str| -> Vec<Expr> {
             (0..BITS).map(|j| t.boolean(format!("{name} {j}"))).collect()
         };

@@ -50,6 +50,8 @@ impl RingWeight {
         let [ret, index, pid, reads, cnt, act] =
             ["ret", "index", "pid", "reads", "cnt", "act"].map(|name| t.committed(name));
         let [later, cont, last, hop] = ["later", "cont", "last", "hop"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let [power, other, product] = ["power", "other", "product"].map(|name| Ext::committed(&mut t, name));
         let power_next = define(&mut t, "power'", &power.times(&power));
         let factor = Ext::base(&act).plus(&power).plus(&other);

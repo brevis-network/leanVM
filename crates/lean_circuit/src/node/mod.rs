@@ -14,10 +14,10 @@
 //! its table of kinds, a point and a value. A child of the node's own kind is verified under the IV the node
 //! states, so the root's verifier, which checks that IV and that claim, checks every node's below it.
 //!
-//! What a step takes of the child's kind, its programs, its tables, its flushes, its columns and its counts, the
-//! rows read among the node's kinds, a table of constants, where WHIR's configuration is too; the child's tables'
-//! rows are counts of its parameters, the first scalars of its transcript; and a child of another kind starts its
-//! transcript from that kind's IV.
+//! The rows read what a step takes of the child's kind among the node's kinds, a table of constants: the kind's
+//! programs, its tables, its flushes, its columns and its counts. WHIR's configuration is in that table too. The
+//! child's tables' rows are counts of its parameters, the first scalars of its transcript, and a child of another
+//! kind starts its transcript from that kind's IV.
 //!
 //! A child of the node's own kind has the node's table of kinds, whose constants no node can afford to evaluate.
 //! Its proof gives their evaluations at one point, and it states a claim on the table itself: the node batches the
@@ -95,6 +95,11 @@ use crate::witness::{CircuitWitness, KeccakCall};
 /// The log of the identifiers a child keeps to itself on a channel: its scalars, its challenges, its points'
 /// coordinates.
 const CHILD_RANGE_LOG: u32 = 32;
+/// The children a node's identifiers have room for. A child's base is its index times `2^CHILD_RANGE_LOG`, and the
+/// ranges that are no child's start at `2^48`: the last sumchecks' points, the Keccak reduction's, the node's own
+/// point, the names of some returns. The verifier takes no proof of that many children: a child's rows are far more
+/// than `2^14` words, and the stack would be past `MAX_STACKED_LOG`.
+const MAX_CHILDREN: usize = 1 << 16;
 /// The exponent, past a child's base, its table sumcheck's point starts from: clear of its GKR's points.
 const TABLE_POINT: u64 = 1 << 31;
 /// The exponent that sets a child row's return from the sink of the table sumcheck's point apart from its return
@@ -1541,6 +1546,13 @@ impl Node {
                 .all(|kind| kind.public_channel == node.kind.public_channel),
             "every kind's public tuple on one channel"
         );
+        // The stacked claims' weights take the Keccak table's columns after every other table's, as their batch
+        // has them when the Keccak table is the last.
+        assert!(
+            (std::iter::once(&node.kind).chain(others.iter().copied()))
+                .all(|kind| kind.keccak.table + 1 == kind.tables.len()),
+            "a kind's Keccak table is its last"
+        );
         let last = interp::HEADER as u64 - 1;
         assert!(
             node.kinds.entries.iter().all(|entry| {
@@ -1834,6 +1846,10 @@ impl Node {
     /// If a child's proof fails a check the walk makes, or is cut short, or there is no child.
     pub fn instance(&self, children: &[ChildProof]) -> NodeInstance {
         assert!(!children.is_empty(), "a node of a child at least");
+        assert!(
+            children.len() < MAX_CHILDREN,
+            "fewer children than their identifiers' ranges take"
+        );
         // The native verifier on every child, then the children's walks: side by side where the node knows where
         // each starts, one after another if a walk added what the node did not expect.
         let natives: Vec<Native> = parallel::map_collect(children.len(), |z| {
@@ -3222,11 +3238,14 @@ impl Node {
 }
 
 impl Loop {
-    /// The loop's own columns, in a table of `rows` rows.
+    /// The loop's own columns: its counter, its caller, whether the row is the loop's, and whether it goes on or is
+    /// the last.
     fn columns(t: &mut TableBuilder) -> (Expr, Expr, Expr, Expr, Expr) {
         let [cnt, ret, act] = ["cnt", "ret", "act"].map(|name| t.committed(name));
         let [cont, last] = ["cont", "last"].map(|name| t.boolean(name));
-        // The loop ends on the row its counter reaches one, and nowhere else.
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
+        // The loop ends on the row its counter reaches one.
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
         (cnt, ret, act, cont, last)
     }

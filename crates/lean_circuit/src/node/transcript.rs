@@ -86,6 +86,8 @@ impl Tr {
         ]
         .map(|name| t.committed(name));
         let [chal, grind, cont, last] = ["chal", "grind", "cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let used: [Expr; SLOTS] = std::array::from_fn(|i| &read[i] + &nonce[i]);
         let idle = |e: &Expr| &act + e;
 

@@ -1339,6 +1339,8 @@ impl Program {
         .map(|name| t.committed(name));
         let [cont, last, fold, keep_sum, hands, fetch, keep, reset] =
             ["cont", "last", "fold", "keep sum", "hands", "fetch", "keep", "reset"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let [first, second, sum] = ["first", "second", "sum"].map(|name| Ext::committed(&mut t, name));
         let product = define(&mut t, "product", &first.times(&second));
         // The first value is the sum, the leaf where the table has one, or a value the row reads.

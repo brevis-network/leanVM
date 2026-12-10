@@ -446,6 +446,33 @@ fn a_kind_with_a_registered_column_is_refused() {
     Node::new(&[&kind]);
 }
 
+/// The walk of the stacked columns' weights ends on a run's end: a last row that left its run open would return a
+/// weight without the run's later claims.
+#[test]
+fn the_column_weights_walk_ends_its_last_run() {
+    let node = Node::new(&[&XmssCircuit::kind()]);
+    let leaf = leaf(3);
+    let instance = node.instance(&[leaf.child()]);
+    let tables = &instance.circuit.tables;
+    let table = (tables.iter().position(|table| table.name == "node column weights")).expect("the table");
+    let column = |name: &str| (tables[table].names.iter().position(|column| column == name)).expect("the column");
+    let last = tables[table].rows as usize - 1;
+    let mut bad = instance.witness.clone();
+    let cells = &mut bad.tables[table].columns;
+    assert_eq!(cells[column("ends")][last], 1, "the honest walk's last row ends a run");
+    cells[column("ends")][last] = 0;
+    // What a row that ends no run leaves of the total: the total before it.
+    for limb in 0..2 {
+        cells[column(&format!("total'.{limb}"))][last] = cells[column(&format!("total.{limb}"))][last];
+    }
+    let errors = check(&instance.circuit, &bad, &instance.public).expect_err("a walk that ends inside a run");
+    assert!(
+        (errors.iter()).any(|error| error.to_string().contains("node column weights: constraint")),
+        "the walk's own table refuses: {}",
+        report(&errors)
+    );
+}
+
 /// A read under a count of zero takes and puts back one tuple: the bus cannot tell it from no read, and the row
 /// would hold what it likes. The count's inverse is what refuses it.
 #[test]

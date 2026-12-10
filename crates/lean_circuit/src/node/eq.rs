@@ -41,6 +41,8 @@ impl EqProducts {
         let [cid, sid, gbits, pid, cnt, ret, act, reads] =
             ["cid", "sid", "grind bits", "pid", "cnt", "ret", "act", "reads"].map(|name| t.committed(name));
         let [cont, last] = ["cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let [challenge, coordinate, product] =
             ["challenge", "coordinate", "product"].map(|name| Ext::committed(&mut t, name));
         let factor = Ext::base(&act).plus(&challenge).plus(&coordinate);

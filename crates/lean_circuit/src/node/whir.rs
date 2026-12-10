@@ -1047,6 +1047,8 @@ impl Folds {
         let claim = Ext::committed(&mut t, "claim");
         let [sid, cid, cnt, ret, act] = ["sid", "cid", "cnt", "ret", "act"].map(|name| t.committed(name));
         let [cont, last] = ["cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let scalars: [Ext; FOLD_SCALARS] = ["u0", "w", "c0", "c1"].map(|name| Ext::committed(&mut t, name));
         let alpha = Ext::committed(&mut t, "alpha");
         let beta = Ext::committed(&mut t, "beta");
@@ -1234,6 +1236,8 @@ impl Levels {
         let [key, key_reads] = ["key", "key reads"].map(|name| t.committed(name));
         let root: [Expr; DIGEST] = t.committed_array("root");
         let [first, cont, last] = ["first", "cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let claim = Ext::committed(&mut t, "claim");
         let claim_folded = Ext::committed(&mut t, "claim folded");
         let claim_next = Ext::committed(&mut t, "claim next");
@@ -1801,6 +1805,8 @@ impl Bits {
         let used: Vec<Expr> = (0..WORD).map(|i| t.boolean(format!("used {i}"))).collect();
         let [level0, deeper, full, cont, last] =
             ["level 0", "deeper", "full", "cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let challenges: [[Ext; 2]; FOLDS[1]] = std::array::from_fn(|follow| {
             ["alpha", "beta"].map(|name| Ext::committed(&mut t, &format!("{name} {follow}")))
         });
@@ -2045,6 +2051,8 @@ impl Queries {
         let entries: [Expr; 3] = t.committed_array("entry");
         let lanes: [Expr; READ] = t.committed_array("top lane");
         let [cont, last] = ["cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let words: Vec<Expr> = (0..n_words).map(|i| t.committed(format!("word {i}"))).collect();
         let challenges: Vec<[Ext; 2]> = (0..folds)
             .map(|follow| ["alpha", "beta"].map(|name| Ext::committed(&mut t, &format!("{name} {follow}"))))
@@ -2431,6 +2439,8 @@ impl Paths {
         let node: [Expr; READ] = t.committed_array("node");
         let sibling: [Expr; DIGEST] = t.committed_array("sibling");
         let [bit, cont, last] = ["bit", "cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
         // The position, as an element of `K`: bit `l` weighs `x^l`, the word `1 << l`.
         t.constrain(&(&(&x + &(&bit * &power)) + &x_next));
@@ -2720,6 +2730,8 @@ impl Leaves {
         let state: [Expr; STATE_LANES] = t.committed_array("state");
         let [not_first, last_wide, last_narrow, cont, last] =
             ["not first", "last of 64", "last of 32", "cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         t.constrain(&(&(&not_first + &first) + &act));
         for lane in &state {
             t.constrain(&(&first * lane));

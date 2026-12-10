@@ -19,7 +19,8 @@
 //! - The run ends on the block past its last. Its sum, times the `eq` its columns share, goes to the child's total.
 //!
 //! Any walk that ends there sums the same run: which nodes a row takes is the prover's choice, and no soundness
-//! hangs on it. The runs come in the order of the claims, a table after another, so the powers of `s` run on.
+//! hangs on it. The runs come in the order of the claims, a table after another and the Keccak table the last, so the
+//! powers of `s` run on.
 //!
 //! The runs a child has beside its tables' are the Keccak component's, which every kind has: the child's row gives
 //! them.
@@ -197,6 +198,8 @@ impl Columns {
             "cont", "last", "starts", "ends", "keep", "reset", "take", "up", "down", "moves",
         ]
         .map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let [scale, same, power, power_next, product, product_next] =
             ["scale", "same", "power", "power'", "product", "product'"].map(|name| Ext::committed(&mut t, name));
         let [coordinate, selector, weight, weight_next, sum, total] =
@@ -281,6 +284,9 @@ impl Columns {
         let weighted = define(&mut t, "weighted", &same.times(&sum_next));
         let total_next = define(&mut t, "total'", &total.plus(&weighted.times_base(&ends)));
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
+        // The walk's last row ends its run: a walk that stopped inside a run would leave the run's later claims out
+        // of the weight, and every claim past them a power short.
+        t.constrain(&(&last * &(&act + &ends)));
         t.constrain(&(&(&cont * &ends) + &reset));
         t.constrain(&(&(&keep + &cont) + &reset));
 

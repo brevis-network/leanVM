@@ -38,6 +38,8 @@ impl Power {
         let mut t = TableBuilder::new("node powers", rows);
         let [ret, cnt, act, exponent] = ["ret", "cnt", "act", "exponent"].map(|name| t.committed(name));
         let [cont, last, bit] = ["cont", "last", "bit"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let [base, power] = ["base", "power"].map(|name| Ext::committed(&mut t, name));
         let square = define(&mut t, "square", &power.times(&power));
         let times = define(&mut t, "times", &square.times(&base));

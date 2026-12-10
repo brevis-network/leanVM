@@ -103,6 +103,8 @@ impl Flushes {
             ["ret", "cnt", "act", "index", "of", "node", "level"].map(|name| t.committed(name));
         let [cont, last, pull, gated, starts, ends, keep, reset] =
             ["cont", "last", "pull", "gated", "starts", "ends", "keep", "reset"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let [beta, leaf, selector, pushed, pulled] =
             ["beta", "leaf", "selector", "pushed", "pulled"].map(|name| Ext::committed(&mut t, name));
         let free = ["free push node", "free pull node"].map(|name| t.committed(name));

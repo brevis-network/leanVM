@@ -62,6 +62,8 @@ impl Numbers {
         ]
         .map(|name| t.committed(name));
         let [cont, last, param] = ["cont", "last", "param"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let bits: [Expr; BITS] = std::array::from_fn(|i| t.boolean(format!("bit {i}")));
         t.constrain(&(&last * &(cnt.clone() + gpow(1))));
         // The word, and the power a bit at a time: bit `i` set multiplies by `g^(2^i)`.

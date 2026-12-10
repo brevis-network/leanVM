@@ -31,7 +31,7 @@ fn pick(act: &Expr, two: &Expr, low: u64, high: u64) -> Expr {
     &(act * gpow(low)) + &(two * (gpow(low) + gpow(high)))
 }
 
-/// The rounds' table: one round of a sumcheck with an `eq` factor, of messages of degree four.
+/// The rounds' table: one round of a sumcheck with an `eq` factor, of messages of degree four, or of degree two.
 #[derive(Clone, Debug)]
 pub struct Rounds {
     /// Its index among the circuit's tables.
@@ -68,6 +68,8 @@ impl Rounds {
         let [sid, cid, rd, wr, cnt, ret, act, sid_next] =
             ["sid", "cid", "rd", "wr", "cnt", "ret", "act", "sid'"].map(|name| t.committed(name));
         let [short, long, cont, last] = ["short", "long", "cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         // A message is of degree four, four coefficients read, or of degree two, two read and the others zero.
         t.constrain(&(&(&short + &long) + &act));
         for coefficient in &tail[SHORT_TAIL..] {
@@ -353,6 +355,8 @@ impl Layers {
         let act = t.boolean("act");
         let one = t.committed("one");
         let [two, has, cont, last] = ["two", "has", "cont", "last"].map(|name| t.boolean(name));
+        // A row goes on or is its loop's last, and not both.
+        t.constrain(&(&(&act + &cont) + &last));
         let idle = |e: &Expr| &act + e;
         // A step is of one layer or two; only the first may be of one, and the first has no point yet, so no round.
         t.constrain(&(&(&two + &one) + &act));
