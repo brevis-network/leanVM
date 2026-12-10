@@ -12,8 +12,9 @@
 //! A table's rows are a count of the proof's parameters, which the rows' program holds as a power of `g` on the relay
 //! channel: the row reads it, and it is `g` to its bits' number and one more.
 //!
-//! Not checked yet: where a table's rows are on the channel and the kind's least heights are free values, until
-//! the kind's description is bound.
+//! What a row holds of its table's kind, its least height, whether it is the Keccak table, whether it has flushes,
+//! how many of its columns are in the stack and where its rows are on the channel, is the table's entry among the
+//! node's kinds, which the row reads.
 
 use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
 use verifier::{K, MAX_TABLE_LOG};
@@ -24,8 +25,9 @@ use super::columns::Columns;
 use super::ext::{Ext, assert_eq, define};
 use super::flushes::Flushes;
 use super::interp::Program;
+use super::kinds::{self, Kinds, Section};
 use super::order::{Nodes, Order};
-use super::{Bus, Relay, Trace, g_inv, next_ids, row_ids};
+use super::{Bus, Relay, SHAPES, Trace, g_inv, next_ids, row_ids};
 
 /// Bits of a table's rows, less one, and of a height in unary: heights are at most that.
 const BITS: usize = MAX_TABLE_LOG + 1;
@@ -98,8 +100,12 @@ pub struct Shape {
     /// padding rows: where the tables' start there, and how often this one's is read.
     shapes_id: Expr,
     shape_reads: Expr,
-    /// `g` to the table's rows, which the row reads on the relay channel: where, and how often it was read before;
-    /// and `g` to the bits of the rows less one, up to bit `j + 1`.
+    /// The table's entry among the node's kinds: the identifier the child's kind's tables' entries start from,
+    /// and how often this one was read before.
+    entries: Expr,
+    entry_reads: Expr,
+    /// `g` to the table's rows, which the row reads on the relay channel: where, past the child's base, and how
+    /// often it was read before; and `g` to the bits of the rows less one, up to bit `j + 1`.
     rows_at: Expr,
     rows_reads: Expr,
     rows_power: Expr,
@@ -172,6 +178,7 @@ impl Shape {
         let low = bits(&mut t, "rows bit");
         // `g` to the table's rows is `g` to the rows less one, by their bits, times `g`.
         let [rows_at, rows_reads, rows_power] = ["rows at", "rows reads", "rows power"].map(|name| t.committed(name));
+        let [entries, entry_reads] = ["entries", "entry reads"].map(|name| t.committed(name));
         let factor = |j: usize| &act + &(&low[j] * (gpow(1 << j) + K(1)));
         let mut low_powers = Vec::with_capacity(BITS - 1);
         let mut low_power = factor(0);
@@ -236,11 +243,29 @@ impl Shape {
                     later,
                     xi_id.clone(),
                     shapes_id.clone(),
+                    entries.clone(),
                 ],
                 total.coords().to_vec(),
             ]
             .concat()
         };
+        // The table's entry among the node's kinds, by the table's index: the row's cells are its fields.
+        let entry = &entries * &index;
+        let fields = [
+            least_word.clone(),
+            keccak.clone(),
+            flushed.clone(),
+            columns.clone(),
+            rows_at.clone(),
+        ];
+        t.pull(
+            "shape: table's entry",
+            Kinds::read(bus, &entry, entry_reads.clone(), &fields),
+        );
+        t.push(
+            "shape: table's entry back",
+            Kinds::read(bus, &entry, &entry_reads * gpow(1), &fields),
+        );
         t.pull(
             "shape: state",
             state(
@@ -292,14 +317,16 @@ impl Shape {
             "shape: rows and height back",
             Relay::at(bus, &own, shape_reads.clone(), &shape),
         );
+        // The child's base is where its tables' rows of the shape start on the channel, less that offset.
         let rows = Ext(rows_power.clone(), Expr::zero());
+        let rows_id = &(&shapes_id * gpow(u64::MAX - SHAPES)) * &rows_at;
         t.pull(
             "shape: table's rows",
-            Relay::at(bus, &rows_at, rows_reads.clone(), &rows),
+            Relay::at(bus, &rows_id, rows_reads.clone(), &rows),
         );
         t.push(
             "shape: table's rows back",
-            Relay::at(bus, &rows_at, &rows_reads * gpow(1), &rows),
+            Relay::at(bus, &rows_id, &rows_reads * gpow(1), &rows),
         );
         // The table's blocks' nodes, by the tables' order: its flushes' rows take them one after another.
         t.pull(
@@ -429,6 +456,8 @@ impl Shape {
             stack_other,
             shapes_id,
             shape_reads,
+            entries,
+            entry_reads,
             rows_at,
             rows_reads,
             rows_power,
@@ -441,7 +470,9 @@ impl Shape {
 
     /// The tuple that calls the table at row `entry` for the caller `ret`, over `count` tables: the tables' weights
     /// are on the relay channel from the identifier `weights_id` on, by height, and `xi` at `xi_id`; the tables'
-    /// rows and heights go there from `shapes_id` on.
+    /// rows and heights go there from `shapes_id` on. The tables' entries among the node's kinds start at the
+    /// identifier `entries`.
+    #[allow(clippy::too_many_arguments)]
     pub fn call(
         bus: &Bus,
         entry: &Expr,
@@ -450,6 +481,7 @@ impl Shape {
         weights_id: Expr,
         xi_id: Expr,
         shapes_id: Expr,
+        entries: Expr,
     ) -> Vec<Expr> {
         vec![
             Expr::constant(bus.sh_wire),
@@ -463,6 +495,7 @@ impl Shape {
             Expr::zero(),
             xi_id,
             shapes_id,
+            entries,
             Expr::zero(),
             Expr::zero(),
         ]
@@ -510,6 +543,7 @@ impl Shape {
         rows: &[(u64, u64, E)],
         weights: &mut Relay,
         xi: &mut dyn FnMut() -> (u64, u64, E),
+        entries: (&Kinds, usize),
     ) -> (usize, Vec<E>, E) {
         let mut total = E::ZERO;
         let mut own = Vec::with_capacity(tables.len());
@@ -538,9 +572,24 @@ impl Shape {
             row.set(&self.keccak, u64::from(table.keccak));
             let bits: Vec<u64> = (0..BITS).map(|j| less >> j & 1).collect();
             set(&mut row, &self.low, &bits);
-            let (rows_at, rows_reads, rows_power) = rows[i];
+            let (_, rows_reads, rows_power) = rows[i];
             assert_eq!(rows_power, E::from(gpow(table.rows)), "table {i}: g to its rows");
-            row.set(&self.rows_at, rows_at);
+            // The table's entry among the node's kinds: what the row holds of the table's kind.
+            let (kinds, number) = entries;
+            let (_, entry_reads, fields) = kinds.take(trace, kinds::exponent(number, Section::Tables, i as u64));
+            row.set(&self.entries, gpow(kinds::exponent(number, Section::Tables, 0)).0);
+            row.set(&self.entry_reads, entry_reads);
+            assert_eq!(
+                fields[..4],
+                [
+                    K(word(table.least)),
+                    K(u64::from(table.keccak)),
+                    K(u64::from(forms[i].is_some())),
+                    gpow(stack[i][1][0] - stack[i][0][0]),
+                ],
+                "table {i}: its entry in the node's kinds"
+            );
+            row.set(&self.rows_at, fields[4].0);
             row.set(&self.rows_reads, rows_reads);
             row.set(&self.rows_power, rows_power.c0);
             for (j, column) in self.low_powers.iter().enumerate() {

@@ -11,12 +11,13 @@
 //! last: a row takes what the claims after it leave, `A`, and leaves `value + s A` where its column is in the
 //! stack, `A` where it is not.
 //!
-//! How many evaluations a child has is its kind's, a free value for now; so is which columns are in the stack.
+//! Which columns are in the stack is the child's kind's: a row reads its column's entry among the node's kinds.
 
 use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
 use verifier::{E, K};
 
 use super::ext::{Ext, define};
+use super::kinds::{self, Kinds, Section};
 use super::transcript::{Grind, Sponge, Tr};
 use super::{Bus, Relay, Trace, g_inv, next_ids, row_ids};
 
@@ -44,6 +45,9 @@ pub struct Evals {
     after: Ext,
     scaled: Ext,
     batched: Ext,
+    /// The column's entry among the node's kinds: its identifier, and how often it was read before.
+    entry: Expr,
+    entry_reads: Expr,
 }
 
 impl Evals {
@@ -68,16 +72,35 @@ impl Evals {
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
         let previous_id = t.structure("previous id", row_ids(u64::MAX - 1, 1));
-        let state = |id: Expr, sid: Expr, eid: Expr, cnt: Expr, later: Expr| {
+        let [entry, entry_reads] = ["entry", "entry reads"].map(|name| t.committed(name));
+        let state = |id: Expr, sid: Expr, eid: Expr, cnt: Expr, later: Expr, entry: Expr| {
             [
                 vec![c(bus.ev_wire), id, sid, eid, cnt, ret.clone(), act.clone(), later],
                 scale.coords().to_vec(),
+                vec![entry],
             ]
             .concat()
         };
         t.pull(
             "evaluation: state",
-            state(id.clone(), sid.clone(), eid.clone(), cnt.clone(), later.clone()),
+            state(
+                id.clone(),
+                sid.clone(),
+                eid.clone(),
+                cnt.clone(),
+                later.clone(),
+                entry.clone(),
+            ),
+        );
+        // The column's entry among the node's kinds says whether the column is in the stack.
+        let fields = std::slice::from_ref(&placed);
+        t.pull(
+            "evaluation: column's entry",
+            Kinds::read(bus, &entry, entry_reads.clone(), fields),
+        );
+        t.push(
+            "evaluation: column's entry back",
+            Kinds::read(bus, &entry, &entry_reads * gpow(1), fields),
         );
         // The batch comes back up the rows: a row takes what the row after leaves, the last what the claims past the
         // evaluations do, and the first hands the whole to the caller.
@@ -117,7 +140,14 @@ impl Evals {
         t.flush(
             Direction::Push,
             "evaluation: next state".into(),
-            state(next_id, &sid * gpow(1), &eid * gpow(1), &cnt * g_inv(), Expr::one()),
+            state(
+                next_id,
+                &sid * gpow(1),
+                &eid * gpow(1),
+                &cnt * g_inv(),
+                Expr::one(),
+                &entry * gpow(1),
+            ),
             Some(&cont),
         );
         t.flush(
@@ -146,12 +176,25 @@ impl Evals {
             after,
             scaled,
             batched,
+            entry,
+            entry_reads,
         }
     }
 
     /// The tuple that calls the table at row `entry` for the caller `ret`: `count` evaluations from the scalar `sid`
-    /// on, the first on the relay channel at the identifier `eid`, batched by the powers of `scale`.
-    pub fn call(bus: &Bus, entry: &Expr, sid: Expr, eid: Expr, count: Expr, ret: &Expr, scale: &Ext) -> Vec<Expr> {
+    /// on, the first on the relay channel at the identifier `eid`, batched by the powers of `scale`. The columns'
+    /// entries among the node's kinds start at the identifier `entries`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call(
+        bus: &Bus,
+        entry: &Expr,
+        sid: Expr,
+        eid: Expr,
+        count: Expr,
+        ret: &Expr,
+        scale: &Ext,
+        entries: Expr,
+    ) -> Vec<Expr> {
         [
             vec![
                 Expr::constant(bus.ev_wire),
@@ -164,6 +207,7 @@ impl Evals {
                 Expr::zero(),
             ],
             scale.coords().to_vec(),
+            vec![entries],
         ]
         .concat()
     }
@@ -200,6 +244,7 @@ impl Evals {
         count: usize,
         eid: u64,
         ret: u64,
+        entries: (&Kinds, usize),
     ) -> Relay {
         let mut values = Vec::with_capacity(count);
         for i in 0..count {
@@ -214,6 +259,10 @@ impl Evals {
             row.set(&self.last, u64::from(left == 1));
             row.set(&self.first, u64::from(i == 0));
             row.set(&self.later, u64::from(i > 0));
+            let (kinds, number) = entries;
+            let (entry, entry_reads, _) = kinds.take(trace, kinds::exponent(number, Section::Columns, i as u64));
+            row.set(&self.entry, entry);
+            row.set(&self.entry_reads, entry_reads);
             let value = next();
             tr.absorb(grind, trace, sponge, value, false);
             row.set_ext(&self.value, value);

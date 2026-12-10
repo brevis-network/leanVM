@@ -707,6 +707,7 @@ impl Node {
                     [
                         interp::header_entries(kind, number, iv),
                         interp::program_entries(kind, number),
+                        interp::shape_entries(kind, number),
                     ]
                     .concat()
                 })
@@ -1226,18 +1227,14 @@ impl Node {
         row.set_ext(&c.xi, xi);
         row.set(&c.sid_xi, sponge.sid());
         row.set(&c.table_rounds, gpow(script.table_rounds as u64).0);
-        // The child's shape: each table's rows and height. The kind's least height for a table is not in its
-        // instance: the witness takes the height where the rows alone give less.
+        // The child's shape: each table's rows and height, with the least height its kind gives it.
         let keccak_table = circuit.keccak.table;
         let shapes: Vec<TableShape> = (circuit.tables.iter().enumerate())
-            .map(|(t, table)| {
-                let alone = (u64::BITS - table.rows.saturating_sub(1).leading_zeros()) as usize;
-                TableShape {
-                    rows: table.rows,
-                    log_height: table.log_height,
-                    least: if alone < table.log_height { table.log_height } else { 0 },
-                    keccak: t == keccak_table,
-                }
+            .map(|(t, table)| TableShape {
+                rows: table.rows,
+                log_height: table.log_height,
+                least: child.kind.tables[t].min_log_height,
+                keccak: t == keccak_table,
             })
             .collect();
         row.set(&c.tables, gpow(shapes.len() as u64).0);
@@ -1305,6 +1302,7 @@ impl Node {
             script.evaluations,
             base + EVALS,
             id,
+            (&self.kinds, number),
         );
         row.set(&c.outputs_at, evaluations.id(script.outputs_at));
 
@@ -1605,7 +1603,7 @@ impl Node {
         row.set(&c.flushes, gpow(flushes.len() as u64).0);
         row.set(&c.entries[18], gpow(trace.len(self.flushes.table) as u64).0);
         let mut table_forms = vec![None; shapes.len()];
-        let (per_table, owed) = self.flushes.walk(trace, id, &flushes, beta, &table_nodes);
+        let (per_table, owed) = (self.flushes).walk(trace, id, &flushes, beta, &table_nodes, (&self.kinds, number));
         for (table, sums) in per_table {
             table_forms[table] = Some(sums);
         }
@@ -1653,6 +1651,7 @@ impl Node {
             &rows_read,
             &mut by_height,
             &mut || specials.read(interp::XI),
+            (&self.kinds, number),
         );
         let counts: Vec<u64> = (0..interp::SPECIALS).map(|j| specials.left(j)).collect();
         row.set(&c.one_beta_reads, counts[interp::ONE_BETA]);
@@ -2675,6 +2674,7 @@ impl Child {
                 &base * gpow(WEIGHTS),
                 &base * gpow(EVALS - 2),
                 &base * gpow(SHAPES),
+                &kind_base * kinds::section(Section::Tables),
             ),
         );
         t.pull("child: shape return", Shape::returned(bus, &id, &table_rounds));
@@ -2748,6 +2748,7 @@ impl Child {
                 evaluations_count.clone(),
                 &id,
                 &gamma,
+                &kind_base * kinds::section(Section::Columns),
             ),
         );
         // The claim WHIR starts from: the claims of the child's one opening, each under a power of the batching
@@ -2840,7 +2841,14 @@ impl Child {
         // The child's flushes, a row each, take the leaves the program hands out: how many is the kind's.
         t.push(
             "child: flushes",
-            Flushes::call(bus, &entries[18], &id, flushes_count.clone(), &beta),
+            Flushes::call(
+                bus,
+                &entries[18],
+                &id,
+                flushes_count.clone(),
+                &beta,
+                &kind_base * kinds::section(Section::Flushes),
+            ),
         );
         t.push("child: flushes owe nothing", Flushes::owes_nothing(bus, &entries[18]));
         t.pull("child: flushes return", Flushes::returned(bus, &id, &owed));

@@ -34,6 +34,10 @@ pub enum Section {
     Constraints = 1,
     /// The steps of the flushes' program.
     Leaves = 2,
+    /// The kind's tables, its flushes and its columns: what the node's rows hold of each.
+    Tables = 3,
+    Flushes = 4,
+    Columns = 5,
 }
 
 /// The exponent of the identifier of entry `at` of `section` of the kind of number `kind`.

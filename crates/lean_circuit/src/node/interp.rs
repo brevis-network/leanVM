@@ -990,6 +990,85 @@ fn step_fields(step: &Step, leaves: bool) -> [K; kinds::FIELDS] {
     [first, second, step.to_sum, step.to_leaf, out, K(flags)]
 }
 
+/// What the node's rows hold of each table, each flush and each column of `kind`, the kind of number `number` among
+/// a node's.
+///
+/// A table: its least height, in unary and packed, bit `j` saying the height is above `j`; whether it is the Keccak
+/// table; whether it has flushes; `g` to how many of its columns take a block of the stack; and where `g` to its
+/// rows is on the relay channel, past the child's base.
+/// A flush: `g` to its table's index; whether it pulls; whether it is gated; whether it is its table's first, and
+/// its last; and whether the program has a unit for what its padding rows add.
+/// A column: whether it is in the stack.
+pub fn shape_entries(kind: &CircuitKind, number: usize) -> Vec<Entry> {
+    let program = programs(kind);
+    let flag = |flag: bool| K(u64::from(flag));
+    let mut entries = Vec::new();
+    let mut entry = |section: Section, at: usize, fields: [K; kinds::FIELDS]| {
+        entries.push(Entry {
+            at: kinds::exponent(number, section, at as u64),
+            fields,
+        });
+    };
+    let padded: Vec<usize> = (program.steps.iter())
+        .filter_map(|step| match step.ends {
+            Ends::Padding(flush) => Some(flush),
+            _ => None,
+        })
+        .collect();
+    let (mut flush, mut column) = (0, 0);
+    for (t, table) in kind.tables.iter().enumerate() {
+        let keccak = t == kind.keccak.table;
+        let committed = (table.columns.iter())
+            .filter(|column| matches!(column, ColumnKind::Committed))
+            .count();
+        // The Keccak table's committed columns ride the spare slots of the Keccak states' block.
+        let own = if keccak {
+            committed.saturating_sub(verifier::layout::QKECCAK_SPARE)
+        } else {
+            committed
+        };
+        let (rows, coordinate) = relative(program.rows[t]);
+        assert!(!coordinate, "a table's rows are a number's power or the program's");
+        entry(
+            Section::Tables,
+            t,
+            [
+                K((1 << table.min_log_height) - 1),
+                flag(keccak),
+                flag(!table.flushes.is_empty()),
+                gpow(own as u64),
+                rows,
+                K(0),
+            ],
+        );
+        for (f, own) in table.flushes.iter().enumerate() {
+            entry(
+                Section::Flushes,
+                flush,
+                [
+                    gpow(t as u64),
+                    flag(own.direction == Direction::Pull),
+                    flag(own.gate.is_some()),
+                    flag(f == 0),
+                    flag(f + 1 == table.flushes.len()),
+                    flag(padded.contains(&flush)),
+                ],
+            );
+            flush += 1;
+        }
+        for own in &table.columns {
+            let placed = match own {
+                ColumnKind::Committed => true,
+                ColumnKind::KeccakIn(_) => keccak,
+                _ => false,
+            };
+            entry(Section::Columns, column, [flag(placed), K(0), K(0), K(0), K(0), K(0)]);
+            column += 1;
+        }
+    }
+    entries
+}
+
 /// Entries of a kind's header.
 pub const HEADER: usize = 3;
 

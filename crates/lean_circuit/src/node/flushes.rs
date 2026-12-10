@@ -18,14 +18,15 @@
 //! What a block's padding rows add comes from the rows of the child's program, for the flushes whose padding rows
 //! add something.
 //!
-//! Not sound yet: which table a flush is of, its side, whether it is gated and whether its padding rows add
-//! something are the kind's, and free values here.
+//! Which table a flush is of, its side, whether it is gated, whether it is its table's first or its last, and
+//! whether its padding rows add something are the flush's entry among the node's kinds, which the row reads.
 
 use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
 use verifier::{E, K};
 
 use super::ext::{Ext, define};
 use super::interp::Program;
+use super::kinds::{self, Kinds, Section};
 use super::order::Nodes;
 use super::selectors::Selectors;
 use super::{Bus, Trace, g_inv, next_ids, row_ids};
@@ -87,6 +88,10 @@ pub struct Flushes {
     padded: Ext,
     owed: [Ext; 2],
     owed_next: [Ext; 2],
+    /// The flush's entry among the node's kinds: the identifier the child's kind's flushes' entries start from,
+    /// and how often this one was read before.
+    entries: Expr,
+    entry_reads: Expr,
 }
 
 impl Flushes {
@@ -133,6 +138,7 @@ impl Flushes {
         let c = |channel: K| Expr::constant(channel);
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
+        let [entries, entry_reads] = ["entries", "entry reads"].map(|name| t.committed(name));
         let state = |id: Expr, cnt: Expr, index: Expr, sums: [&Ext; 2], of: Expr, free: [Expr; 2]| {
             [
                 vec![c(bus.fl_wire), id, ret.clone(), cnt, act.clone(), index],
@@ -141,9 +147,25 @@ impl Flushes {
                 beta.coords().to_vec(),
                 vec![of],
                 free.to_vec(),
+                vec![entries.clone()],
             ]
             .concat()
         };
+        // The flush's entry among the node's kinds, by the flush's index: the row's cells are its fields.
+        let entry = &entries * &index;
+        let fields = [
+            of.clone(),
+            pull.clone(),
+            gated.clone(),
+            starts.clone(),
+            ends.clone(),
+            pads.clone(),
+        ];
+        t.pull("flush: entry", Kinds::read(bus, &entry, entry_reads.clone(), &fields));
+        t.push(
+            "flush: entry back",
+            Kinds::read(bus, &entry, &entry_reads * gpow(1), &fields),
+        );
         // A table's first row takes its table and its nodes from the table's row of the shape, not from the row
         // before.
         let carried = |e: &Expr| e * &(&act + &starts);
@@ -263,6 +285,8 @@ impl Flushes {
             padded,
             owed,
             owed_next,
+            entries,
+            entry_reads,
         }
     }
 
@@ -282,8 +306,8 @@ impl Flushes {
     }
 
     /// The tuple that calls the table at row `entry` for the caller `ret`, over `count` flushes, with the bus's
-    /// `beta`.
-    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr, beta: &Ext) -> Vec<Expr> {
+    /// `beta`. The flushes' entries among the node's kinds start at the identifier `entries`.
+    pub fn call(bus: &Bus, entry: &Expr, ret: &Expr, count: Expr, beta: &Ext, entries: Expr) -> Vec<Expr> {
         [
             vec![
                 Expr::constant(bus.fl_wire),
@@ -296,6 +320,7 @@ impl Flushes {
             vec![Expr::zero(); 4],
             beta.coords().to_vec(),
             vec![Expr::zero(); 3],
+            vec![entries],
         ]
         .concat()
     }
@@ -337,6 +362,7 @@ impl Flushes {
         flushes: &[FlushAt],
         beta: E,
         nodes: &[Nodes],
+        entries: (&Kinds, usize),
     ) -> (Vec<(usize, [E; 2])>, [E; 2]) {
         let mut owed = [E::ZERO; 2];
         let mut forms = Vec::new();
@@ -389,6 +415,24 @@ impl Flushes {
             let padding = flush.padding.unwrap_or(E::ZERO);
             let padded = flush.selector * (E::ONE + padding);
             row.set(&self.pads, u64::from(flush.padding.is_some()));
+            // The flush's entry among the node's kinds: what the row holds of the flush's kind.
+            let (kinds, number) = entries;
+            let (_, entry_reads, fields) = kinds.take(trace, kinds::exponent(number, Section::Flushes, i as u64));
+            row.set(&self.entries, gpow(kinds::exponent(number, Section::Flushes, 0)).0);
+            row.set(&self.entry_reads, entry_reads);
+            let flag = |flag: bool| K(u64::from(flag));
+            assert_eq!(
+                fields,
+                [
+                    gpow(flush.table as u64),
+                    flag(flush.pull),
+                    flag(flush.gated),
+                    flag(starts),
+                    flag(ends),
+                    flag(flush.padding.is_some()),
+                ],
+                "flush {i}: its entry in the node's kinds"
+            );
             row.set_ext(&self.padding, padding);
             row.set_ext(&self.padded, padded);
             for (column, &sum) in self.owed.iter().zip(&owed) {
