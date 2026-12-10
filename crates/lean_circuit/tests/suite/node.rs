@@ -388,3 +388,45 @@ fn structure_cost() {
     let instance = node.instance(&[leaf.child()]);
     report("node over that leaf", &instance.circuit);
 }
+
+/// One node over leaves of two kinds, a leanXMSS aggregation and a leanSPHINCS one: each child's row names its kind
+/// among the node's, and reads that kind's data.
+#[test]
+fn one_node_walks_leaves_of_two_kinds() {
+    use lean_circuit::programs::sphincs::SphincsCircuit;
+    let sphincs = SphincsCircuit::new(1);
+    let signers = aggregation::signers_cache::get_lean_sphincs_signers::<StableProver>(1)[..1].to_vec();
+    let (witness, public) = sphincs.witness(&signers);
+    let sphincs_iv = sphincs.kind.iv();
+    let (sphincs_proof, _) =
+        prove_kind(sphincs_iv, &[1], &sphincs.circuit, &witness, &public, 2).expect("the leaf proves");
+    let xmss = leaf(3);
+    let node = Node::new(2, &[&xmss.kind, &sphincs.kind]);
+    let children = [
+        xmss.child(),
+        ChildProof {
+            kind: &sphincs.kind,
+            iv: sphincs_iv,
+            public_input: public,
+            proof: &sphincs_proof,
+        },
+    ];
+    let instance = node.instance(&children);
+    if let Err(errors) = check(&instance.circuit, &instance.witness, &instance.public) {
+        panic!("two kinds: {}", report(&errors));
+    }
+    let iv = node.kind.iv();
+    let (proof, _) = prove_kind(
+        iv,
+        &instance.params,
+        &instance.circuit,
+        &instance.witness,
+        &instance.public,
+        1,
+    )
+    .expect("the node proves");
+    assert_eq!(
+        verify_kind(&node.kind, iv, &instance.public, &proof).expect("the node verifies"),
+        instance.params
+    );
+}
