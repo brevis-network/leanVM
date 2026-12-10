@@ -420,22 +420,13 @@ pub fn run_node(
         "  verifying                   : {} ms",
         pretty_f64(verify_time.mean() * 1000.0)
     );
-    println!("  checked                     : the transcript, the bus's GKR, the rounds of the table sumcheck,");
-    println!("                                the Keccak reduction from its first claim's value to its two");
-    println!("                                openings, the ring switch's target, WHIR's folds, the queries'");
-    println!("                                leaves, Merkle paths and folds, the claim each level hands the next,");
-    println!("                                the final polynomial, the last sumcheck, the weights WHIR's own");
-    println!("                                claims leave and its last check");
-    println!("  computed, not yet bound     : what the table sumcheck starts from and its last check, from the");
-    println!("                                child's constraints, its flushes' leaves, the tables' weights, the");
-    println!("                                bus's blocks' selectors, the child's structure columns at the point");
-    println!("                                and what its padding rows add; the claim WHIR starts from and the");
-    println!("                                stacked claims' weight in its last check, from the stacked columns'");
-    println!("                                evaluations and places. By programs, tables' rows, a count of");
-    println!("                                constraints and a choice of columns that are free values still");
-    println!("  not checked yet             : the child's shape and IV, and the point the Keccak reduction starts");
-    println!("                                at. The node's public input is a chain over its children's IVs and");
-    println!("                                public inputs, not yet the list of their claims");
+    println!("  checked                     : every step of a child's proof, from its transcript's first scalar to");
+    println!("                                WHIR's last check, each against the next; what a step takes of the");
+    println!("                                child's kind, read among the node's kinds; the child's tables' rows,");
+    println!("                                from its parameters; WHIR's configuration, by its rate and stack.");
+    println!("                                The node states its children's claims");
+    println!("  not checked                 : of a child of the node's own kind, its IV and its table of kinds'");
+    println!("                                evaluations; of any child, the zero words a level-0 leaf leads with");
 }
 
 #[cfg(any())] // not ported to main's leanXMSS and proof format yet
