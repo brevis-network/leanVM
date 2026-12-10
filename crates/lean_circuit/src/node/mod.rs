@@ -380,16 +380,67 @@ pub struct Trace {
     keccak: Vec<KeccakCall>,
     /// How often each entry of the node's kinds was read so far.
     kinds: Vec<u64>,
+    /// The rows each table held, and the reads each entry had, before this trace: a trace goes on from another's.
+    before: Added,
+}
+
+/// What a walk adds to a trace: the rows of each table, and the reads of each entry of the node's kinds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Added {
+    rows: Vec<usize>,
+    reads: Vec<u64>,
+}
+
+impl Added {
+    fn and(&mut self, more: &Self) {
+        for (rows, more) in self.rows.iter_mut().zip(&more.rows) {
+            *rows += more;
+        }
+        for (reads, more) in self.reads.iter_mut().zip(&more.reads) {
+            *reads += more;
+        }
+    }
 }
 
 impl Trace {
-    fn new(widths: Vec<usize>) -> Self {
+    /// A trace of tables of `widths` columns, which goes on from one that held `before`: its rows' indices and its
+    /// entries' counts start there.
+    fn after(widths: Vec<usize>, before: Added) -> Self {
         Self {
             rows: vec![Vec::new(); widths.len()],
             widths,
             keccak: Vec::new(),
-            kinds: Vec::new(),
+            kinds: before.reads.clone(),
+            before,
         }
+    }
+
+    /// What this trace added to the one it goes on from.
+    fn added(&self) -> Added {
+        Added {
+            rows: self.rows.iter().map(Vec::len).collect(),
+            reads: (self.kinds.iter().zip(&self.before.reads))
+                .map(|(now, before)| now - before)
+                .collect(),
+        }
+    }
+
+    /// Append a trace that goes on from this one.
+    ///
+    /// # Panics
+    ///
+    /// If the trace goes on from another place.
+    fn append(&mut self, more: Self) {
+        for (table, rows) in more.rows.into_iter().enumerate() {
+            assert_eq!(
+                more.before.rows[table],
+                self.len(table),
+                "a trace that goes on from this one"
+            );
+            self.rows[table].extend(rows);
+        }
+        self.keccak.extend(more.keccak);
+        self.kinds = more.kinds;
     }
 
     /// A row of `table`, zero everywhere, not yet in it.
@@ -400,16 +451,16 @@ impl Trace {
     /// Append a row to `table`; its index.
     fn push(&mut self, table: usize, row: Row) -> usize {
         self.rows[table].push(row);
-        self.rows[table].len() - 1
+        self.len(table) - 1
     }
 
     /// The rows `table` holds so far: the index of its next row.
     fn len(&self, table: usize) -> usize {
-        self.rows[table].len()
+        self.before.rows[table] + self.rows[table].len()
     }
 
     fn row_mut(&mut self, table: usize, row: usize) -> &mut Row {
-        &mut self.rows[table][row]
+        &mut self.rows[table][row - self.before.rows[table]]
     }
 
     /// Record a call of the Keccak component and return its output.
@@ -1319,7 +1370,17 @@ pub struct Node {
     programs: Vec<Programs>,
     /// How many of the Keccak table's committed columns ride the spare slots of the Keccak states' block.
     spare: usize,
+    /// What the walk of a child adds to a trace, by the child's shape, as the walks so far found it: knowing it,
+    /// the children's walks start where the ones before will end, and run side by side.
+    shapes: Shapes,
 }
+
+/// A child's shape: its kind's IV, its parameters, and how many claims it states of each scheme.
+type ChildShape = ([u8; 32], Vec<u64>, [usize; 2]);
+type Shapes = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ChildShape, std::sync::Arc<Added>>>>;
+
+/// What the native verifier reads of a child's proof: its parameters, its circuit, and the values it walked.
+type Native = (Vec<u64>, Circuit, verifier::circuit::CircuitRead);
 
 /// The programs the node runs for a child of a kind: the constraints', the flushes', and what the flushes' holds
 /// past the flushes' leaves, with the scans and the numbers it reads.
@@ -1667,6 +1728,7 @@ impl Node {
             others: Vec::new(),
             programs: Vec::new(),
             spare,
+            shapes: Shapes::default(),
         }
     }
 
@@ -1692,11 +1754,15 @@ impl Node {
     /// If a child's proof fails a check the walk makes, or is cut short, or there is no child.
     pub fn instance(&self, children: &[ChildProof]) -> NodeInstance {
         assert!(!children.is_empty(), "a node of a child at least");
-        let widths = self.kind.tables.iter().map(TableKind::width).collect();
-        let mut trace = Trace::new(widths);
-        let carried: Vec<Carried> = (children.iter().enumerate())
-            .map(|(z, child)| self.walk(&mut trace, child, z))
-            .collect();
+        // The native verifier on every child, then the children's walks: side by side where the node knows where
+        // each starts, one after another if a walk added what the node did not expect.
+        let natives: Vec<Native> = parallel::map_collect(children.len(), |z| {
+            let child = &children[z];
+            read_kind(child.kind, child.iv, &child.public_input, child.proof).expect("the child's proof verifies")
+        });
+        let (mut trace, carried) = (self.walks(children, &natives, true))
+            .or_else(|| self.walks(children, &natives, false))
+            .expect("walks one after another add what they add");
         self.kinds.fill(&mut trace);
         // The batch of the children's claims on the table of kinds, and what the children's rows hold of it.
         let batched = self.batch(&carried);
@@ -1791,6 +1857,66 @@ impl Node {
             claims,
             deferred: (batched.point, batched.value),
         }
+    }
+
+    /// The children's walks, into one trace. A walk starts where the walks before it end: with `ahead`, a child
+    /// whose shape the node has walked before is taken to add what that walk added, so the walks of such children
+    /// run side by side; without, every child is walked in its turn. `None` if a walk added something else.
+    fn walks(&self, children: &[ChildProof], natives: &[Native], ahead: bool) -> Option<(Trace, Vec<Carried>)> {
+        let widths: Vec<usize> = self.kind.tables.iter().map(TableKind::width).collect();
+        let nothing = Added {
+            rows: vec![0; widths.len()],
+            reads: vec![0; self.kinds.entries.len()],
+        };
+        let walk = |z: usize, before: &Added| {
+            let mut trace = Trace::after(widths.clone(), before.clone());
+            let carried = self.walk(&mut trace, &children[z], z, &natives[z]);
+            (trace, carried)
+        };
+        let shape = |z: usize| -> ChildShape {
+            let child = &children[z];
+            (child.iv.0, natives[z].0.clone(), child.claims.map(<[_]>::len))
+        };
+        let known = |shape: &ChildShape| (self.shapes.lock().expect("the shapes")).get(shape).cloned();
+        // Where each child's walk starts, and what it is taken to add. A child of a shape not walked before is
+        // walked here, in its turn.
+        let mut before = nothing.clone();
+        let mut starts = Vec::with_capacity(children.len());
+        let mut walked: Vec<Option<(Trace, Carried)>> = Vec::with_capacity(children.len());
+        let mut expected = Vec::with_capacity(children.len());
+        for z in 0..children.len() {
+            starts.push(before.clone());
+            let (shape, taken) = (shape(z), if ahead { known(&shape(z)) } else { None });
+            let (own, added) = match taken {
+                Some(added) => (None, added),
+                None => {
+                    let own = walk(z, &before);
+                    let added = std::sync::Arc::new(own.0.added());
+                    (self.shapes.lock().expect("the shapes")).insert(shape, added.clone());
+                    (Some(own), added)
+                }
+            };
+            walked.push(own);
+            before.and(&added);
+            expected.push(added);
+        }
+        // The others, side by side.
+        let rest: Vec<usize> = (0..children.len()).filter(|&z| walked[z].is_none()).collect();
+        let others = parallel::map_collect(rest.len(), |i| walk(rest[i], &starts[rest[i]]));
+        for (&z, own) in rest.iter().zip(others) {
+            walked[z] = Some(own);
+        }
+        let mut trace = Trace::after(widths.clone(), nothing);
+        let mut carried = Vec::with_capacity(children.len());
+        for (own, expected) in walked.into_iter().zip(&expected) {
+            let (own, of_child) = own.expect("every child walked");
+            if own.added() != **expected {
+                return None;
+            }
+            trace.append(own);
+            carried.push(of_child);
+        }
+        Some((trace, carried))
     }
 
     /// The batch of the children's claims on the table of kinds, as the node's prover runs it: the chain of the
@@ -1940,15 +2066,13 @@ impl Node {
     }
 
     /// One child's rows: its row `z` of the child table, and the rows of every loop it calls.
-    fn walk(&self, trace: &mut Trace, child: &ChildProof, z: usize) -> Carried {
+    fn walk(&self, trace: &mut Trace, child: &ChildProof, z: usize, native: &Native) -> Carried {
         let (tr, grind) = (&self.tr, &self.grind);
         let c = &self.child;
         let iv = child.iv.words();
         let public = verifier::Digest(child.public_input).words();
         // The native verifier first: the child's proof verifies, and what it read is what the rows hold.
-        let (params, circuit, read) =
-            read_kind(child.kind, child.iv, &child.public_input, child.proof).expect("the child's proof verifies");
-        let circuit = &circuit;
+        let (params, circuit, read) = native;
         let layout = CircuitLayout::new(circuit).expect("a verified circuit has a layout");
         let (stack_log, depth) = (layout.stack_log, bus_depth(circuit));
         // The program past the flushes' leaves, which reads the child's kind alone: the structure columns at the
@@ -1957,7 +2081,7 @@ impl Node {
         let programs = &self.programs[self.number(child)];
         let program = &programs.program;
         let numbers: Vec<u64> = (params.iter().copied())
-            .chain(program.derived.iter().map(|number| number.eval(&params)))
+            .chain(program.derived.iter().map(|number| number.eval(params)))
             .collect();
         let mut scalars = read.scalars.iter().copied();
         let mut next = || scalars.next().expect("a scalar the native verifier read");
