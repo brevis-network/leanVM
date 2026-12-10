@@ -161,6 +161,7 @@ impl TableWeights {
             ("point", &point_id, &point_reads, &point),
             ("end", &end_id, &end_reads, &end),
         ] {
+            super::ext::nonzero(&mut t, reads, &act);
             t.pull(
                 format!("table weights: {label}"),
                 Relay::at(bus, at, reads.clone(), value),

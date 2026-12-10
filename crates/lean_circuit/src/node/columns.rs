@@ -391,6 +391,7 @@ impl Columns {
             Self::run(bus, &ret, index.clone(), top.clone(), &node, &past),
             Some(&starts),
         );
+        super::ext::nonzero_where(&mut t, &same_reads, &starts, &act);
         t.flush(
             Direction::Pull,
             "column weights: run's eq".into(),
@@ -404,6 +405,7 @@ impl Columns {
             Some(&starts),
         );
         // A move reads the lower level's variable of the point; to take a node takes its selector.
+        super::ext::nonzero_where(&mut t, &var_reads, &moves, &act);
         t.flush(
             Direction::Pull,
             "column weights: coordinate".into(),

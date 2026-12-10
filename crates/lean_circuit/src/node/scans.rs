@@ -269,6 +269,7 @@ impl Scans {
         );
         // The scan's entry among the node's kinds, which its first row reads: its table, its low factors' number,
         // its tail, and where which of its sums go. And a low bit's: its factor.
+        super::ext::nonzero_where(&mut t, &entry_reads, &(&head + &given), &act);
         for (gate, label, fields) in [
             (
                 &head,
@@ -347,6 +348,7 @@ impl Scans {
             sums(next_id, std::array::from_fn(|_| Expr::zero())),
             Some(&reset),
         );
+        super::ext::nonzero_where(&mut t, &reads, &walks, &act);
         t.flush(
             Direction::Pull,
             "scans: coordinate".into(),
@@ -360,6 +362,7 @@ impl Scans {
             Some(&walks),
         );
         let shape = Ext(word.clone(), top.clone());
+        super::ext::nonzero_where(&mut t, &shape_reads, &head, &act);
         t.flush(
             Direction::Pull,
             "scans: table's shape".into(),

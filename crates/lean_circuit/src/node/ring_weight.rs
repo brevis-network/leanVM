@@ -94,6 +94,7 @@ impl RingWeight {
             Copy::coordinate(bus, &ret, index.clone(), &power),
             Some(&head),
         );
+        super::ext::nonzero_where(&mut t, &reads, &head, &act);
         t.flush(
             Direction::Pull,
             "ring weight: other coordinate".into(),

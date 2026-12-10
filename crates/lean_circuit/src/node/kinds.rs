@@ -55,8 +55,18 @@ pub enum Section {
 }
 
 /// The exponent of the identifier of entry `at` of `section` of the kind of number `kind`.
+///
+/// # Panics
+///
+/// If the entry's place is past a section's exponents.
 pub const fn exponent(kind: usize, section: Section, at: u64) -> u64 {
+    assert!(at < 1 << SECTION_LOG, "an entry within its section");
     ((kind as u64 + 1) << KIND_LOG) + ((section as u64) << SECTION_LOG) + at
+}
+
+/// Whether `at` is the exponent of the identifier of entry `place` of `section` of some kind.
+pub const fn is(at: u64, section: Section, place: u64) -> bool {
+    at >> KIND_LOG > 0 && at % (1 << KIND_LOG) == ((section as u64) << SECTION_LOG) + place
 }
 
 /// The exponent of the identifier before a kind's first: the kind's base, which its sections' are multiples of.

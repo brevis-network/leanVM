@@ -1426,6 +1426,7 @@ impl Levels {
             last.clone(),
             Expr::zero(),
         ];
+        super::ext::nonzero(&mut t, &key_reads, &act);
         t.pull(
             "whir level: configuration",
             Kinds::read(bus, &key, key_reads.clone(), &configuration),
@@ -2580,6 +2581,7 @@ impl Subspace {
             .concat(),
             Some(&not_end),
         );
+        super::ext::nonzero_where(&mut t, &reads, &live, &act);
         t.flush(
             Direction::Pull,
             "whir subspace: coordinate".into(),

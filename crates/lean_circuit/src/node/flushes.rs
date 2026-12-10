@@ -161,6 +161,7 @@ impl Flushes {
             ends.clone(),
             pads.clone(),
         ];
+        super::ext::nonzero(&mut t, &entry_reads, &act);
         t.pull("flush: entry", Kinds::read(bus, &entry, entry_reads.clone(), &fields));
         t.push(
             "flush: entry back",

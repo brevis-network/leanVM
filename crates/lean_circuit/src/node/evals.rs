@@ -94,6 +94,7 @@ impl Evals {
         );
         // The column's entry among the node's kinds says whether the column is in the stack.
         let fields = std::slice::from_ref(&placed);
+        super::ext::nonzero(&mut t, &entry_reads, &act);
         t.pull(
             "evaluation: column's entry",
             Kinds::read(bus, &entry, entry_reads.clone(), fields),

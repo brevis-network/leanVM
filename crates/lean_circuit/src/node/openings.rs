@@ -240,6 +240,7 @@ impl KeccakOpenings {
         );
         for (j, (reads, coordinate)) in end_reads.iter().zip(&end_coords).enumerate() {
             let at = &end_at * gpow(j as u64);
+            super::ext::nonzero(&mut t, reads, &act);
             t.pull(
                 format!("keccak openings: end {j}"),
                 super::Relay::at(bus, &at, reads.clone(), coordinate),
@@ -269,6 +270,7 @@ impl KeccakOpenings {
             .collect();
         for (lane, (output, reads)) in outputs.iter().zip(&output_reads).enumerate() {
             let at = &out_id * gpow(lane as u64);
+            super::ext::nonzero(&mut t, reads, &act);
             t.pull(
                 format!("keccak openings: output {lane}"),
                 super::Relay::at(bus, &at, reads.clone(), output),

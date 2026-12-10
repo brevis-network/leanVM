@@ -1108,6 +1108,9 @@ pub fn scan_entries(kind: &CircuitKind, number: usize) -> Vec<Entry> {
 
 /// Entries of a kind's header.
 pub const HEADER: usize = 4;
+/// The last field of a header's last entry, which no other entry of a node's kinds has there: a row that reads it
+/// reads a header's entry, so the kind it names is a kind.
+pub const HEADER_MARK: K = K(0x6865_6164_6572_2033);
 
 /// The header of `kind`, the kind of number `number` among a node's: what a child's row reads of its kind.
 ///
@@ -1175,8 +1178,13 @@ pub fn header_entries(kind: &CircuitKind, number: usize, iv: Option<verifier::Di
             gpow(u64::from(ring_bits)),
             power(program.scans[1].len()),
         ],
-        [K(constraints_count as u64), K(0), K(0), K(0), K(0), K(0)],
+        [K(constraints_count as u64), K(0), K(0), K(0), K(0), HEADER_MARK],
     ];
+    // What a child's row calls runs at least a row: a kind of no number, or of no scan at a point, has no walk.
+    assert!(
+        kind.params + program.derived.len() > 0 && program.scans.iter().all(|scans| !scans.is_empty()),
+        "a kind with a number and a scan at each point"
+    );
     (fields.into_iter().enumerate())
         .map(|(at, fields)| Entry {
             at: kinds::exponent(number, Section::Header, at as u64),
@@ -1425,6 +1433,7 @@ impl Program {
                 }
             };
             fields.push((flags.iter()).fold(Expr::zero(), |word, (bit, flag)| &word + &(flag * K(1 << bit))));
+            super::ext::nonzero(&mut t, &reads, &act);
             t.pull("program: step", Kinds::read(bus, &at, reads.clone(), &fields));
             t.push("program: step back", Kinds::read(bus, &at, &reads * gpow(1), &fields));
             EntryCells {
@@ -1489,6 +1498,7 @@ impl Program {
                 Some(starts),
             );
         }
+        super::ext::nonzero_where(&mut t, &first_reads, &fetch, &act);
         t.flush(
             Direction::Pull,
             "program: first value".into(),
@@ -1501,6 +1511,7 @@ impl Program {
             Relay::at(bus, &first_id, &first_reads * gpow(1), &first),
             Some(&fetch),
         );
+        super::ext::nonzero(&mut t, &second_reads, &act);
         t.pull(
             "program: second value",
             Relay::at(bus, &second_id, second_reads.clone(), &second),

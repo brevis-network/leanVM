@@ -5,7 +5,7 @@ use lean_circuit::node::{ChildProof, Node};
 use lean_circuit::programs::xmss::XmssCircuit;
 use lean_circuit::{check, prove_kind};
 use lean_vm_core::StableProver;
-use verifier::circuit::{Circuit, CircuitKind, CircuitLayout, bus_depth, verify_kind};
+use verifier::circuit::{Circuit, CircuitKind, CircuitLayout, bus_depth, gpow, verify_kind};
 
 /// A leanXMSS leaf of `n` signatures at rate 1/4: its proof under the kind's key, and what a node needs of it.
 struct Leaf {
@@ -309,6 +309,49 @@ fn one_key_walks_a_tree() {
         node.verify([&above.claims[0], &[]], (&elsewhere, deferred.1), &proof)
             .is_err(),
         "the claim at another point"
+    );
+}
+
+/// A read under a count of zero takes and puts back one tuple: the bus cannot tell it from no read, and the row
+/// would hold what it likes. The count's inverse is what refuses it.
+#[test]
+fn a_read_under_no_count_fails() {
+    let node = Node::new(&[&XmssCircuit::kind()]);
+    let leaf = leaf(3);
+    let instance = node.instance(&[leaf.child()]);
+    let tables = &instance.circuit.tables;
+    let table = |name: &str| (tables.iter().position(|table| table.name == name)).expect("the table");
+    let column =
+        |table: usize, name: &str| (tables[table].names.iter().position(|column| column == name)).expect("the column");
+    let (child, kinds) = (table("node child"), table("node kinds"));
+    // The child's row reads the second entry of its kind's header, the leaf's kind being the node's second: the
+    // entry's row is the one of that identifier.
+    let verifier::circuit::ColumnKind::Structure(ids) = &node.kind.tables[kinds].columns[column(kinds, "id")] else {
+        panic!("the identifiers' column");
+    };
+    let ids = ids.registered.as_ref().expect("registered identifiers").values();
+    let entry = (ids.iter().position(|&id| id == gpow((2 << 44) + 1).0)).expect("the header's entry");
+    let reads = column(child, "header reads_1");
+    let inverse = column(child, &format!("inverse of column {reads}"));
+    let taken_back = column(kinds, "reads");
+    assert_eq!(
+        (
+            instance.witness.tables[child].columns[reads][0],
+            instance.witness.tables[kinds].columns[taken_back][entry]
+        ),
+        (1, gpow(1).0),
+        "one reader of the entry, under the first count"
+    );
+    // No count, and the entry's row takes its tuple back as it put it: every tuple still has its match.
+    let mut bad = instance.witness.clone();
+    bad.tables[child].columns[reads][0] = 0;
+    bad.tables[child].columns[inverse][0] = 0;
+    bad.tables[kinds].columns[taken_back][entry] = 1;
+    let errors = check(&instance.circuit, &bad, &instance.public).expect_err("a read under no count");
+    let errors = report(&errors);
+    assert!(
+        errors.contains("node child: constraint") && !errors.contains("pushed"),
+        "the count's inverse refuses, and nothing else: {errors}"
     );
 }
 

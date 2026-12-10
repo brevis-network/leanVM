@@ -66,6 +66,29 @@ pub fn define(t: &mut TableBuilder, name: &str, value: &Ext) -> Ext {
     out
 }
 
+/// What the name of the cell that holds a count's inverse starts with: the count's column follows.
+pub const INVERSE: &str = "inverse of column ";
+
+/// A count a row reads under is not zero on a row that reads, where `one` is one.
+///
+/// A reader takes a tuple under its count and puts it back under the next. Under a count of zero the two are one
+/// tuple, which reads nothing: the row would hold a value no one put there. The row holds the count's inverse.
+pub fn nonzero(t: &mut TableBuilder, count: &Expr, one: &Expr) {
+    let column = verifier::circuit::single_column(count);
+    let inverse = t.committed(format!("{INVERSE}{column}"));
+    t.constrain(&(&(count * &inverse) + one));
+}
+
+/// As [`nonzero`], of a read behind a gate: the count is not zero on a row of `act` where the gate is one, and the
+/// inverse is zero on a row that does not read. The gate may be a structure column, which goes on past the rows of
+/// `act`.
+pub fn nonzero_where(t: &mut TableBuilder, count: &Expr, gate: &Expr, act: &Expr) {
+    let column = verifier::circuit::single_column(count);
+    let inverse = t.committed(format!("{INVERSE}{column}"));
+    t.constrain(&(&(count * &inverse) + &(gate * act)));
+    t.constrain(&(&(act + gate) * &inverse));
+}
+
 /// A row's values, as its table's builder numbers the columns.
 #[derive(Clone, Debug, Default)]
 pub struct Row(pub Vec<u64>);

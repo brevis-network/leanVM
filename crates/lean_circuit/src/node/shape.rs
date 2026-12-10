@@ -29,8 +29,8 @@ use super::kinds::{self, Kinds, Section};
 use super::order::{Nodes, Order};
 use super::{Bus, Relay, SHAPES, Trace, g_inv, next_ids, row_ids};
 
-/// Bits of a table's rows, less one, and of a height in unary: heights are at most that.
-const BITS: usize = MAX_TABLE_LOG + 1;
+/// Bits of a table's rows, less one, and of a height in unary: heights are at most that, as the native verifier's.
+const BITS: usize = MAX_TABLE_LOG;
 
 /// A child's table, as the shape's rows take it: its rows, its height, the least the kind gives it, and whether it
 /// is the Keccak table.
@@ -258,6 +258,7 @@ impl Shape {
             columns.clone(),
             rows_at.clone(),
         ];
+        super::ext::nonzero(&mut t, &entry_reads, &act);
         t.pull(
             "shape: table's entry",
             Kinds::read(bus, &entry, entry_reads.clone(), &fields),
@@ -320,6 +321,7 @@ impl Shape {
         // The child's base is where its tables' rows of the shape start on the channel, less that offset.
         let rows = Ext(rows_power.clone(), Expr::zero());
         let rows_id = &(&shapes_id * gpow(u64::MAX - SHAPES)) * &rows_at;
+        super::ext::nonzero(&mut t, &rows_reads, &act);
         t.pull(
             "shape: table's rows",
             Relay::at(bus, &rows_id, rows_reads.clone(), &rows),
@@ -360,6 +362,7 @@ impl Shape {
             Flushes::first(bus, &ret, index.clone(), &nodes),
             Some(&flushed),
         );
+        super::ext::nonzero(&mut t, &xi_reads, &act);
         t.pull("shape: xi", Relay::at(bus, &xi_id, xi_reads.clone(), &xi));
         t.push("shape: xi back", Relay::at(bus, &xi_id, &xi_reads * gpow(1), &xi));
         // The tables' total is what the last table's constraints start from.
@@ -392,6 +395,7 @@ impl Shape {
         );
         // The table's weight is the one of its height.
         let weight_id = &weights_id * &power(&act, &height);
+        super::ext::nonzero(&mut t, &weight_reads, &act);
         t.pull(
             "shape: table's weight",
             Relay::at(bus, &weight_id, weight_reads.clone(), &weight),

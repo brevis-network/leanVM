@@ -439,6 +439,10 @@ impl Trace {
             );
             self.rows[table].extend(rows);
         }
+        assert_eq!(
+            more.before.reads, self.kinds,
+            "a trace that goes on from this one's counts"
+        );
         self.keccak.extend(more.keccak);
         self.kinds = more.kinds;
     }
@@ -761,10 +765,12 @@ struct Carried {
     value: E,
 }
 
-/// A node's batch, as its prover has it: the digest before each child and past the last, the two challenges, the
+/// A node's batch, as its prover has it: how many children are of the node's kind, the digest before each child
+/// and past the last, the two challenges, the
 /// sumcheck's messages and challenges, the sum it starts from, and the table's value at the challenges.
 #[derive(Clone, Debug)]
 struct Batched {
+    owns: usize,
     digests: Vec<[u64; 4]>,
     mu: E,
     lambda: E,
@@ -773,6 +779,29 @@ struct Batched {
     target: E,
     weight: E,
     value: E,
+}
+
+/// The inverse of each of `values`, and zero of a zero: one inversion, and three multiplications a value.
+fn inverses_of(values: &[K]) -> Vec<K> {
+    let mut product = K::ONE;
+    let before: Vec<K> = (values.iter())
+        .map(|&value| {
+            let so_far = product;
+            if value != K::ZERO {
+                product = product * value;
+            }
+            so_far
+        })
+        .collect();
+    let mut inverse = product.inv();
+    let mut inverses = vec![K::ZERO; values.len()];
+    for ((slot, &value), &so_far) in inverses.iter_mut().zip(values).zip(&before).rev() {
+        if value != K::ZERO {
+            *slot = inverse * so_far;
+            inverse = inverse * value;
+        }
+    }
+    inverses
 }
 
 /// Pairs a task of a round of the batch's sumcheck takes.
@@ -936,6 +965,7 @@ impl Batch {
             for cell in value.coords().iter().chain([&reads]) {
                 t.constrain(&(&other * cell));
             }
+            ext::nonzero_where(t, &reads, own, act);
             t.flush(
                 Direction::Pull,
                 format!("child: {name}"),
@@ -1373,10 +1403,14 @@ pub struct Node {
     /// What the walk of a child adds to a trace, by the child's shape, as the walks so far found it: knowing it,
     /// the children's walks start where the ones before will end, and run side by side.
     shapes: Shapes,
+    /// In each table, the cells that hold the inverse of a count a row reads under: the count's column, then the
+    /// inverse's.
+    inverses: Vec<Vec<(usize, usize)>>,
 }
 
-/// A child's shape: its kind's IV, its parameters, and how many claims it states of each scheme.
-type ChildShape = ([u8; 32], Vec<u64>, [usize; 2]);
+/// A child's shape: its kind's IV, its parameters, its rate as its transcript has it, and how many claims it states
+/// of each scheme.
+type ChildShape = ([u8; 32], Vec<u64>, E, [usize; 2]);
 type Shapes = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ChildShape, std::sync::Arc<Added>>>>;
 
 /// What the native verifier reads of a child's proof: its parameters, its circuit, and the values it walked.
@@ -1476,6 +1510,43 @@ impl Node {
         assert!(
             node.kinds.entries == entries(Some(&node.kind)),
             "the node's kind holds its own data"
+        );
+        // What the node's rows take as given of a kind. The public tuple is on the node's own public channel. A
+        // registered column's values are checked by no program: the node's own, its table of kinds', are what its
+        // batch is of, and another kind has none. And a header's mark is no other entry's.
+        let registered = |kind: &CircuitKind| -> Vec<(usize, usize)> {
+            (kind.tables.iter().enumerate())
+                .flat_map(|(t, table)| {
+                    (table.columns.iter().enumerate())
+                        .filter(|(_, column)| {
+                            matches!(column, verifier::circuit::ColumnKind::Structure(recipe) if recipe.registered.is_some())
+                        })
+                        .map(move |(c, _)| (t, c))
+                })
+                .collect()
+        };
+        assert!(
+            others.iter().all(|kind| registered(kind).is_empty()),
+            "a kind with a registered column, whose values no node checks"
+        );
+        assert!(
+            node.kinds.table == 0
+                && registered(&node.kind) == (1..=1 + kinds::FIELDS).map(|c| (0, c)).collect::<Vec<_>>(),
+            "the node's registered columns are its table of kinds', its first table's"
+        );
+        assert!(
+            others
+                .iter()
+                .all(|kind| kind.public_channel == node.kind.public_channel),
+            "every kind's public tuple on one channel"
+        );
+        let last = interp::HEADER as u64 - 1;
+        assert!(
+            node.kinds.entries.iter().all(|entry| {
+                let marked = entry.fields[kinds::FIELDS - 1] == interp::HEADER_MARK;
+                marked == kinds::is(entry.at, Section::Header, last)
+            }),
+            "a header's mark in a header's last entry and in no other"
         );
         node.iv = node.kind.iv();
         node.others = (others.iter().zip(ivs)).map(|(&kind, iv)| (kind.clone(), iv)).collect();
@@ -1680,6 +1751,13 @@ impl Node {
             |calls, _| calls + rows(0),
         );
         tables.push(keccak_component_kind(&shared.keccak, calls));
+        let inverses = (tables.iter())
+            .map(|table: &TableKind| {
+                (table.names.iter().enumerate())
+                    .filter_map(|(inverse, name)| Some((name.strip_prefix(ext::INVERSE)?.parse().ok()?, inverse)))
+                    .collect()
+            })
+            .collect();
         let kind = CircuitKind {
             name: "leanCircuit node v0".into(),
             params: 37,
@@ -1729,6 +1807,7 @@ impl Node {
             programs: Vec::new(),
             spare,
             shapes: Shapes::default(),
+            inverses,
         }
     }
 
@@ -1836,6 +1915,15 @@ impl Node {
         .iter()
         .map(|&t| trace.len(t) as u64)
         .collect();
+        // A count a row reads under has its inverse beside it.
+        for (rows, pairs) in trace.rows.iter_mut().zip(&self.inverses) {
+            for &(count, inverse) in pairs {
+                let counts: Vec<K> = rows.iter().map(|row| K(row.0[count])).collect();
+                for (row, inverted) in rows.iter_mut().zip(inverses_of(&counts)) {
+                    row.0[inverse] = inverted.0;
+                }
+            }
+        }
         let circuit = self.kind.instantiate(&params).expect("a node its tables hold");
         let mut witness = CircuitWitness::zeros(&circuit);
         for (t, rows) in trace.rows.iter().enumerate() {
@@ -1875,7 +1963,10 @@ impl Node {
         };
         let shape = |z: usize| -> ChildShape {
             let child = &children[z];
-            (child.iv.0, natives[z].0.clone(), child.claims.map(<[_]>::len))
+            let (params, _, read) = &natives[z];
+            // The rate is the scalar past the parameters.
+            let rate = read.scalars.get(params.len()).copied().unwrap_or_default();
+            (child.iv.0, params.clone(), rate, child.claims.map(<[_]>::len))
         };
         let known = |shape: &ChildShape| (self.shapes.lock().expect("the shapes")).get(shape).cloned();
         // Where each child's walk starts, and what it is taken to add. A child of a shape not walked before is
@@ -2023,6 +2114,7 @@ impl Node {
             "the table of kinds times the weights, at the batch's point"
         );
         Batched {
+            owns: owns.len(),
             digests,
             mu,
             lambda,
@@ -3327,6 +3419,7 @@ impl Source {
         let state =
             |id: Expr, wr: Expr, rd: Expr, cnt: Expr| vec![c(bus.ps_wire), id, wr, rd, cnt, ret.clone(), act.clone()];
         t.pull("source: state", state(id, wr.clone(), rd.clone(), cnt.clone()));
+        ext::nonzero(&mut t, &reads, &act);
         t.pull("source: the relay's value", Relay::at(bus, &rd, reads.clone(), &value));
         t.push(
             "source: the relay's value back",
@@ -3561,9 +3654,14 @@ impl Child {
         let count_inv = Ext::committed(&mut t, "count inverse");
         let values: [Ext; 3] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("value {i}")));
 
-        // The rate is one the verifier admits, which a flag says; the bus's count is not zero; the bus's grind is of
-        // its depth less three bits.
+        // The rate is one the verifier admits, which one flag says: their sum is the row's `act`, and no two are set.
+        // The bus's count is not zero; the bus's grind is of its depth less three bits.
         t.constrain(&rates.iter().fold(act.clone(), |sum, flag| &sum + flag));
+        for (k, flag) in rates.iter().enumerate() {
+            for other in &rates[..k] {
+                t.constrain(&(flag * other));
+            }
+        }
         let by_rate = |of: &dyn Fn(usize) -> K| {
             (rates.iter().enumerate()).fold(Expr::zero(), |sum, (k, flag)| {
                 &sum + &(flag * of(verifier::MIN_LOG_INV_RATE + k))
@@ -3618,10 +3716,18 @@ impl Child {
                 ring_bits.clone(),
                 table_scans_count.clone(),
             ],
-            vec![constraints_word.clone()],
+            vec![
+                constraints_word.clone(),
+                Expr::zero(),
+                Expr::zero(),
+                Expr::zero(),
+                Expr::zero(),
+                &act * interp::HEADER_MARK,
+            ],
         ];
         for (j, (fields, reads)) in header.iter().zip(&header_reads).enumerate() {
             let at = &kind_base * gpow(j as u64);
+            ext::nonzero(&mut t, reads, &act);
             t.pull(
                 format!("child: kind's header {j}"),
                 Kinds::read(bus, &at, reads.clone(), fields),
@@ -3981,6 +4087,7 @@ impl Child {
         let one = Ext(act.clone(), Expr::zero());
         // A gated flush's leaf takes one more than `beta`: the row reads `beta`, the last the sampling loop drew.
         let beta_id = before(4);
+        ext::nonzero(&mut t, &beta_at, &act);
         t.pull("child: beta", Relay::at(bus, &beta_id, beta_at.clone(), &beta));
         t.push("child: beta back", Relay::at(bus, &beta_id, &beta_at * gpow(1), &beta));
         let one_beta = Ext(&act + &beta.0, beta.1.clone());
@@ -4080,6 +4187,7 @@ impl Child {
         // tuple is the public channel and the public input's four words, under the bus's first five weights.
         for (j, (weight, reads)) in public_weights.iter().zip(&public_reads).enumerate() {
             let at = &base * gpow(EVALS - interp::SPECIALS as u64 + 1 + j as u64);
+            ext::nonzero(&mut t, reads, &act);
             t.pull("child: public weight", Relay::at(bus, &at, reads.clone(), weight));
             t.push(
                 "child: public weight back",
@@ -4217,6 +4325,7 @@ impl Child {
         // word's, `eq` of its point and that point under the states' selector, and the out-of-domain claim's under
         // one power more.
         let same_at = &(&base * &keccak_height) * gpow(SAMES);
+        ext::nonzero(&mut t, &keccak_same_reads, &act);
         t.pull(
             "child: keccak table's eq",
             Relay::at(bus, &same_at, keccak_same_reads.clone(), &keccak_same),
@@ -4907,8 +5016,7 @@ impl Statement {
         }
         row.set_ext(&self.target, batched.target);
         row.set_ext(&self.weight, batched.weight);
-        let owns = (batched.digests.windows(2)).filter(|pair| pair[0] != pair[1]).count();
-        let power_end = (0..2 * owns).fold(E::ONE, |power, _| power * batched.mu);
+        let power_end = (0..2 * batched.owns).fold(E::ONE, |power, _| power * batched.mu);
         row.set_ext(&self.power_end, power_end);
         let seeded: Vec<u64> = batch_seed().into_iter().chain(digest_end).collect();
         let mut state = trace.call(gpow(self.batch_requests[0]).0, one_block_lanes(&seeded), true, true);

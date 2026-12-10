@@ -69,6 +69,7 @@ impl Selectors {
             "selector: node",
             Self::node(bus, &ret, &side, &node, &level, &selector, &act),
         );
+        super::ext::nonzero(&mut t, &reads, &act);
         t.pull("selector: variable", Relay::at(bus, &level, reads.clone(), &zeta));
         t.push(
             "selector: variable back",

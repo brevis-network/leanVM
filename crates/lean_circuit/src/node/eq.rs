@@ -76,6 +76,7 @@ impl EqProducts {
             ]
             .concat(),
         );
+        super::ext::nonzero(&mut t, &reads, &act);
         t.pull(
             "eq product: coordinate",
             Relay::at(bus, &pid, reads.clone(), &coordinate),
