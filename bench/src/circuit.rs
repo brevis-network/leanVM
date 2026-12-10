@@ -426,9 +426,9 @@ pub fn run_node(
     println!("                                WHIR's last check, each against the next; what a step takes of the");
     println!("                                child's kind, read among the node's kinds; the child's tables' rows,");
     println!("                                from its parameters; WHIR's configuration, by its rate and stack.");
-    println!("                                The node states its children's claims");
-    println!("  not checked                 : of a child of the node's own kind, its IV and its table of kinds'");
-    println!("                                evaluations; of any child, the zero words a level-0 leaf leads with");
+    println!("                                The node states its children's claims, its kind's IV, and one");
+    println!("                                claim on its table of kinds, which batches its children's");
+    println!("  not checked                 : the zero words a level-0 leaf leads with");
 }
 
 #[cfg(any())] // not ported to main's leanXMSS and proof format yet

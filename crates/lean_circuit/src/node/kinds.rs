@@ -164,6 +164,17 @@ impl Kinds {
         })
     }
 
+    /// The table's constants on the cube of its variables: the value at a column and a row is at the index whose
+    /// low bits are the column's and whose others are the row's.
+    pub fn cube(&self) -> Vec<K> {
+        let mut cube = vec![K(0); 1 << self.variables()];
+        for (entry, cells) in self.entries.iter().zip(cube.chunks_mut(1 << COLUMNS_LOG)) {
+            cells[0] = gpow(entry.at);
+            cells[1..=FIELDS].copy_from_slice(&entry.fields);
+        }
+        cube
+    }
+
     /// The tuple of the entry of identifier `id` under `count`, its first fields `fields` and the others zero.
     pub fn read(bus: &Bus, id: &Expr, count: Expr, fields: &[Expr]) -> Vec<Expr> {
         assert!(fields.len() <= FIELDS, "an entry's fields");

@@ -216,17 +216,56 @@ fn one_key_walks_a_tree() {
     }
     assert_eq!(root.claims[0].len(), 5, "five signers, two of them under two leaves");
     // What binds the child of the node's kind, the root's first: the IV the root states, the IV its transcript
-    // starts from, and the claim its statement leads with.
-    let table = (root.circuit.tables.iter())
-        .position(|table| table.name == "node child")
-        .expect("the child table");
-    for prefix in ["node's iv", "iv", "carried value", "carried 0"] {
-        let column = (root.circuit.tables[table].names.iter())
-            .position(|name| name.starts_with(prefix))
-            .expect("a column of the name");
-        let mut bad = root.witness.clone();
-        bad.tables[table].columns[column][0] ^= 1 << 7;
-        assert!(check(&root.circuit, &bad, &root.public).is_err(), "{prefix} is free");
+    // starts from, the claim its statement leads with, and what the batch of the claims on the table of kinds reads
+    // and sums. And, in the statement's row, the batch's sumcheck and the claim the root states.
+    let prefixes = [
+        (
+            "node child",
+            &[
+                "node's iv",
+                "iv",
+                "carried value",
+                "carried 0",
+                "kinds column 0",
+                "kinds column 6",
+                "kinds point 0",
+                "node point 0",
+                "batch digest before",
+                "mu power",
+                "batch target",
+                "batch weight",
+                "batch table eq 1",
+                "batch carried eq 1",
+                "batch columns",
+            ][..],
+        ),
+        (
+            "node statement",
+            &[
+                "value",
+                "batch digest",
+                "batch state",
+                "batch low 0",
+                "batch high 3",
+                "batch claim 5",
+            ][..],
+        ),
+    ];
+    for (name, prefixes) in prefixes {
+        let table = (root.circuit.tables.iter())
+            .position(|table| table.name == name)
+            .expect("the table");
+        for prefix in prefixes {
+            let column = (root.circuit.tables[table].names.iter())
+                .position(|name| name.starts_with(prefix))
+                .expect("a column of the name");
+            let mut bad = root.witness.clone();
+            bad.tables[table].columns[column][0] ^= 1 << 7;
+            assert!(
+                check(&root.circuit, &bad, &root.public).is_err(),
+                "{name}: {prefix} is free"
+            );
+        }
     }
     let (proof, _) = prove_kind(
         node.kind.iv(),
@@ -239,6 +278,38 @@ fn one_key_walks_a_tree() {
     .expect("the root proves");
     node.verify([&root.claims[0], &[]], (&root.deferred.0, root.deferred.1), &proof)
         .expect("the root verifies on the tree's claims");
+    // A level more: a node over the root's proof, whose claim on the table of kinds is itself a batch.
+    let child = ChildProof {
+        kind: &node.kind,
+        iv: node.kind.iv(),
+        public_input: root.public,
+        proof: &proof,
+        claims: [&root.claims[0], &root.claims[1]],
+        deferred: Some((&root.deferred.0, root.deferred.1)),
+    };
+    let above = node.instance(&[child, child]);
+    if let Err(errors) = check(&above.circuit, &above.witness, &above.public) {
+        panic!("the node above the root: {}", report(&errors));
+    }
+    let (proof, _) = prove_kind(
+        node.kind.iv(),
+        &above.params,
+        &above.circuit,
+        &above.witness,
+        &above.public,
+        1,
+    )
+    .expect("the node above the root proves");
+    let deferred = (&above.deferred.0[..], above.deferred.1);
+    node.verify([&above.claims[0], &[]], deferred, &proof)
+        .expect("the node above the root verifies on the tree's claims");
+    let mut elsewhere = above.deferred.0.clone();
+    elsewhere[2] += verifier::E::ONE;
+    assert!(
+        node.verify([&above.claims[0], &[]], (&elsewhere, deferred.1), &proof)
+            .is_err(),
+        "the claim at another point"
+    );
 }
 
 /// What the tables check: a changed value in a row of each fails the circuit.

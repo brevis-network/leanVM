@@ -19,8 +19,10 @@
 //! rows are counts of its parameters, the first scalars of its transcript; and a child of another kind starts its
 //! transcript from that kind's IV.
 //!
-//! **It is not a sound verifier of its own kind yet.** Of a child of the node's own kind these are free values
-//! still: the evaluations of its table of kinds' constant columns, and the claim it states on that table.
+//! A child of the node's own kind has the node's table of kinds, whose constants no node can afford to evaluate.
+//! Its proof gives their evaluations at one point, and it states a claim on the table itself: the node batches the
+//! two, of every such child, into the one claim it states, by a sumcheck over the table. So the root's verifier
+//! checks every node's.
 //! Of any child, the node does not check the zero words a level-0 leaf leads with.
 //!
 //! The node is one kind of circuit: its parameters are its tables' rows, and one key takes children of every size.
@@ -128,6 +130,9 @@ const SHAPES: u64 = 1 << 27;
 const SUFFIXES: u64 = 1 << 28;
 /// Where `eq` of the table sumcheck's point and the point WHIR ends on is, by height.
 const SAMES: u64 = 1 << 29;
+/// The exponent the identifiers of the coordinates of the node's own point start from on the relay channel: past
+/// every child's.
+const OWN_POINT: u64 = 1 << 62;
 /// The rates the verifier admits.
 const RATES: usize = verifier::MAX_LOG_INV_RATE - verifier::MIN_LOG_INV_RATE + 1;
 /// Bits of the number of a child's constraints.
@@ -305,6 +310,8 @@ pub struct Bus {
     nm_ret: K,
     /// The entries of the node's kinds, which rows read as often as they ask.
     kinds: K,
+    /// What the children's rows hand on beside their chain: the batch of the claims on the table of kinds.
+    child_side: K,
     /// The claims the children's lists put and the node's lists take.
     cover: K,
     /// The rows that scan a child's tables: their state, their sums beside it, and their return; and what a
@@ -490,6 +497,7 @@ struct Child {
     carried_point: Vec<Ext>,
     tag: Tag,
     tag_requests: Vec<u64>,
+    batch: Batch,
     iv: [Expr; 4],
     public: [Expr; 4],
     init_out: Ext,
@@ -655,9 +663,426 @@ struct Statement {
     /// value and a point, under one digest.
     iv: [Expr; 4],
     value: Ext,
-    point: Vec<Ext>,
     tag: Tag,
     tag_requests: Vec<u64>,
+    /// The batch of its children's claims on the table of kinds: what the chain's end hands back, the state the
+    /// challenges come from, and the sumcheck's rounds. The claim the node states is at the rounds' challenges.
+    digest_end: [Expr; 4],
+    power_end: Ext,
+    target: Ext,
+    weight: Ext,
+    batch_requests: Vec<u64>,
+    state: [Expr; STATE_LANES],
+    rounds: Vec<BatchRound>,
+}
+
+/// A round of the statement's sumcheck: the message's constant and high coefficients, the state its challenge is
+/// the first lanes of, the two products of the next claim, and how often the challenge was read.
+#[derive(Clone, Debug)]
+struct BatchRound {
+    low: Ext,
+    high: Ext,
+    state: [Expr; STATE_LANES],
+    partial: Ext,
+    claim: Ext,
+    reads: Expr,
+}
+
+/// The seed of the digest the children's rows chain, and of the state a batch's challenges come from.
+fn chain_seed() -> [u64; 4] {
+    lanes(&keccak256::hash(b"leanCircuit node chain v1"))
+}
+
+fn batch_seed() -> [u64; 4] {
+    lanes(&keccak256::hash(b"leanCircuit node batch v1"))
+}
+
+/// What a child's walk leaves for the batch: whether it is of the node's kind, the challenge its Keccak reduction
+/// starts with, and, of a child of the node's kind, its table of kinds' constants at its point, that point, and the
+/// claim it states. Zeros of a child of another kind.
+#[derive(Clone, Debug)]
+struct Carried {
+    own: bool,
+    sigma: E,
+    evals: Vec<E>,
+    at_table: Vec<E>,
+    point: Vec<E>,
+    value: E,
+}
+
+/// A node's batch, as its prover has it: the digest before each child and past the last, the two challenges, the
+/// sumcheck's messages and challenges, the sum it starts from, and the table's value at the challenges.
+#[derive(Clone, Debug)]
+struct Batched {
+    digests: Vec<[u64; 4]>,
+    mu: E,
+    lambda: E,
+    messages: Vec<(E, E)>,
+    point: Vec<E>,
+    target: E,
+    weight: E,
+    value: E,
+}
+
+/// `eq` of every index of a cube and `point`, from the low bit.
+fn eq_cube(point: &[E]) -> Vec<E> {
+    let mut cube = vec![E::ONE];
+    for &coordinate in point {
+        let high: Vec<E> = cube.iter().map(|&low| low * coordinate).collect();
+        for (low, &high) in cube.iter_mut().zip(&high) {
+            *low += high;
+        }
+        cube.extend(high);
+    }
+    cube
+}
+
+/// What a child's row holds of the batch.
+#[derive(Clone, Debug)]
+struct Batch {
+    request: u64,
+    digest_before: [Expr; 4],
+    digest: [Expr; 16],
+    mu: Ext,
+    lambda: Ext,
+    power: Ext,
+    target: Ext,
+    weight: Ext,
+    top: Expr,
+    /// Read on the relay channel, a value and the count it is read under: the table of kinds' columns at the
+    /// child's point, that point's coordinates, and the node's point's.
+    evals: Vec<(Ext, Expr)>,
+    at_table: Vec<(Ext, Expr)>,
+    point: Vec<(Ext, Expr)>,
+    /// The products, in the order the row defines them.
+    eq_table: Vec<Ext>,
+    lambdas: [Ext; 2],
+    scaled: [Ext; kinds::COLUMNS_LOG],
+    columns: [Ext; 2],
+    eq_carried: Vec<Ext>,
+    horner: Vec<Ext>,
+    sums: [Ext; 7],
+}
+
+/// The cells of a child's row the batch reads.
+struct BatchRow<'a> {
+    own: &'a Expr,
+    act: &'a Expr,
+    id: &'a Expr,
+    base: &'a Expr,
+    table_rounds: &'a Expr,
+    sigma: &'a Ext,
+    node_iv: &'a [Expr; 4],
+    carried_point: &'a [Ext],
+    carried_value: &'a Ext,
+}
+
+impl Batch {
+    /// The batch's part of a child's row. The row takes the chain's two tuples and hands them on: a child of the
+    /// node's kind adds its challenge to the digest, and its two claims, under the next two powers of `mu`, to the
+    /// sum and to the weight at the node's point.
+    ///
+    /// The child's proof gives the table of kinds' columns at the table sumcheck's point, `e_c`: its new claim is
+    /// `sum_c lambda^c e_c`, of weight `eq(point, row) prod_b ((1 + y_b) + lambda^(2^b) y_b)` over a column's bits
+    /// `y`. The claim it states is a value at a point, of weight `eq` of that point.
+    #[allow(clippy::too_many_lines)]
+    fn build(
+        t: &mut TableBuilder,
+        shared: &SharedChannels,
+        bus: &Bus,
+        requests: &mut Requests,
+        row: &BatchRow,
+        variables: usize,
+    ) -> Self {
+        let &BatchRow {
+            own,
+            act,
+            id,
+            base,
+            table_rounds,
+            sigma,
+            node_iv,
+            carried_point,
+            carried_value,
+        } = row;
+        let height = variables - kinds::COLUMNS_LOG;
+        let request = requests.take();
+        let digest_before: [Expr; 4] = t.committed_array("batch digest before");
+        let digest: [Expr; 16] = t.committed_array("batch digest");
+        let [mu, lambda, power, target, weight] =
+            ["mu", "lambda", "mu power", "batch target", "batch weight"].map(|name| Ext::committed(t, name));
+        // The chain: the digest of the challenges of the children of the node's kind so far.
+        t.pull(
+            "child: from the row before",
+            Statement::link(bus, id.clone(), act.clone(), node_iv, &digest_before),
+        );
+        let digest_after: [Expr; 4] =
+            std::array::from_fn(|l| &digest_before[l] + &(own * &(&digest[l] + &digest_before[l])));
+        t.push(
+            "child: to the row after",
+            Statement::link(bus, id * gpow(1), act.clone(), node_iv, &digest_after),
+        );
+        let message: Vec<Expr> = (chain_seed().iter().map(|&l| act * K(l)))
+            .chain(digest_before.iter().cloned())
+            .chain(sigma.coords())
+            .collect();
+        let req = t.structure("batch req", row_ids(request, 1));
+        keccak_call(
+            t,
+            &shared.keccak,
+            "child: batch digest",
+            &req,
+            &one_block_expr(&message),
+            &CallOutput::Wide(Box::new(digest.clone())),
+            None,
+        );
+        // What a child of the node's kind reads on the relay channel.
+        let top = t.committed("last table challenge");
+        t.constrain(&(&top + &(&(base * table_rounds) * gpow(TABLE_CHALLENGES - 1))));
+        // A row of a child of another kind reads nothing: its cells are zero.
+        let other = act + own;
+        let read = |t: &mut TableBuilder, name: String, at: Expr| -> (Ext, Expr) {
+            let value = Ext::committed(t, &name);
+            let reads = t.committed(format!("{name} reads"));
+            for cell in value.coords().iter().chain([&reads]) {
+                t.constrain(&(&other * cell));
+            }
+            t.flush(
+                Direction::Pull,
+                format!("child: {name}"),
+                Relay::at(bus, &at, reads.clone(), &value),
+                Some(own),
+            );
+            t.flush(
+                Direction::Push,
+                format!("child: {name} back"),
+                Relay::at(bus, &at, &reads * gpow(1), &value),
+                Some(own),
+            );
+            (value, reads)
+        };
+        // The table of kinds is a node's first table: its identifiers' column and its fields' follow one committed
+        // column. Its point is the table sumcheck's from its last challenge back.
+        let evals: Vec<(Ext, Expr)> = (0..=kinds::FIELDS)
+            .map(|column| {
+                read(
+                    t,
+                    format!("kinds column {column}"),
+                    base * gpow(EVALS + 1 + column as u64),
+                )
+            })
+            .collect();
+        let at_table: Vec<(Ext, Expr)> = (0..height)
+            .map(|k| read(t, format!("kinds point {k}"), &top * gpow(u64::MAX - k as u64)))
+            .collect();
+        let point: Vec<(Ext, Expr)> = (0..variables)
+            .map(|k| {
+                let at = Expr::constant(gpow(OWN_POINT + k as u64));
+                read(t, format!("node point {k}"), at)
+            })
+            .collect();
+        // `eq` of two coordinates, on a row of a child of the node's kind.
+        let one = Ext::base(own);
+        let eq = |a: &Ext, b: &Ext| one.plus(a).plus(b);
+        let mut eq_table = Vec::new();
+        let mut running = eq(&at_table[0].0, &point[kinds::COLUMNS_LOG].0);
+        for k in 1..height {
+            let factor = eq(&at_table[k].0, &point[kinds::COLUMNS_LOG + k].0);
+            running = define(t, &format!("batch table eq {k}"), &running.times(&factor));
+            eq_table.push(running.clone());
+        }
+        let table_eq = running;
+        let lambda2 = define(t, "lambda 2", &lambda.times(&lambda));
+        let lambda4 = define(t, "lambda 4", &lambda2.times(&lambda2));
+        let powers = [lambda.clone(), lambda2.clone(), lambda4.clone()];
+        let scaled: [Ext; kinds::COLUMNS_LOG] =
+            std::array::from_fn(|b| define(t, &format!("batch column {b}"), &powers[b].times(&point[b].0)));
+        let factor = |b: usize| one.plus(&point[b].0).plus(&scaled[b]);
+        let columns01 = define(t, "batch columns 01", &factor(0).times(&factor(1)));
+        let columns = define(t, "batch columns", &columns01.times(&factor(2)));
+        let mut eq_carried = Vec::new();
+        let mut running = eq(&carried_point[0], &point[0].0);
+        for k in 1..variables {
+            let factor = eq(&carried_point[k], &point[k].0);
+            running = define(t, &format!("batch carried eq {k}"), &running.times(&factor));
+            eq_carried.push(running.clone());
+        }
+        let carried_eq = running;
+        let mut horner = Vec::new();
+        let mut sum = evals[kinds::FIELDS].0.clone();
+        for column in (0..kinds::FIELDS).rev() {
+            let above = define(t, &format!("batch evals {column}"), &lambda.times(&sum));
+            sum = evals[column].0.plus(&above);
+            horner.push(above);
+        }
+        let new_target = define(t, "batch new target", &power.times(&sum));
+        let power1 = define(t, "mu power 1", &power.times(&mu));
+        let carried_target = define(t, "batch carried target", &power1.times(carried_value));
+        let power2 = define(t, "mu power 2", &power1.times(&mu));
+        let table_weight = define(t, "batch table weight", &table_eq.times(&columns));
+        let new_weight = define(t, "batch new weight", &power.times(&table_weight));
+        let carried_weight = define(t, "batch carried weight", &power1.times(&carried_eq));
+        // The sums, which only a child of the node's kind adds to.
+        let adds = |before: &Ext, more: &Ext| -> [Expr; 2] {
+            let (before, more) = (before.coords(), more.coords());
+            std::array::from_fn(|i| &before[i] + &(own * &more[i]))
+        };
+        t.pull(
+            "child: batch before",
+            Statement::side(
+                bus,
+                id.clone(),
+                &mu,
+                &lambda,
+                [power.coords(), target.coords(), weight.coords()],
+            ),
+        );
+        t.push(
+            "child: batch after",
+            Statement::side(
+                bus,
+                id * gpow(1),
+                &mu,
+                &lambda,
+                [
+                    adds(&power, &power2.plus(&power)),
+                    adds(&target, &new_target.plus(&carried_target)),
+                    adds(&weight, &new_weight.plus(&carried_weight)),
+                ],
+            ),
+        );
+        Self {
+            request,
+            digest_before,
+            digest,
+            mu,
+            lambda,
+            power,
+            target,
+            weight,
+            top,
+            evals,
+            at_table,
+            point,
+            eq_table,
+            lambdas: [lambda2, lambda4],
+            scaled,
+            columns: [columns01, columns],
+            eq_carried,
+            horner,
+            sums: [
+                new_target,
+                power1,
+                carried_target,
+                power2,
+                table_weight,
+                new_weight,
+                carried_weight,
+            ],
+        }
+    }
+
+    /// Fill the batch's cells of the children's rows, the first row of `table` on, once the batch is known: each
+    /// row's digest, the sums before it, and what a child of the node's kind reads and multiplies. The node's point
+    /// is on the relay `relay`.
+    fn fill(&self, trace: &mut Trace, table: usize, carried: &[Carried], batched: &Batched, relay: &mut Relay) {
+        let (mu, lambda) = (batched.mu, batched.lambda);
+        let (mut power, mut target, mut weight) = (E::ONE, E::ZERO, E::ZERO);
+        for (z, child) in carried.iter().enumerate() {
+            let before = batched.digests[z];
+            let message: Vec<u64> = (chain_seed().into_iter())
+                .chain(before)
+                .chain([child.sigma.c0, child.sigma.c1])
+                .collect();
+            let request = gpow(self.request + z as u64).0;
+            let digest = trace.call(request, one_block_lanes(&message), true, false);
+            let one = if child.own { E::ONE } else { E::ZERO };
+            let point: Vec<(u64, E)> = (0..self.point.len())
+                .map(|k| {
+                    if child.own {
+                        let (_, reads, value) = relay.read(k);
+                        (reads, value)
+                    } else {
+                        (0, E::ZERO)
+                    }
+                })
+                .collect();
+            let row = trace.row_mut(table, z);
+            for (column, word) in self.digest_before.iter().zip(before) {
+                row.set(column, word);
+            }
+            for (column, &lane) in self.digest.iter().zip(&digest[..16]) {
+                row.set(column, lane);
+            }
+            row.set_ext(&self.mu, mu);
+            row.set_ext(&self.lambda, lambda);
+            row.set_ext(&self.power, power);
+            row.set_ext(&self.target, target);
+            row.set_ext(&self.weight, weight);
+            for ((value, reads), &(count, coordinate)) in self.point.iter().zip(&point) {
+                row.set_ext(value, coordinate);
+                row.set(reads, count);
+            }
+            let columns = kinds::COLUMNS_LOG;
+            let mut table_eq = one + child.at_table[0] + point[columns].1;
+            for (k, cell) in self.eq_table.iter().enumerate() {
+                table_eq *= one + child.at_table[1 + k] + point[columns + 1 + k].1;
+                row.set_ext(cell, table_eq);
+            }
+            let lambda2 = lambda * lambda;
+            let lambda4 = lambda2 * lambda2;
+            row.set_ext(&self.lambdas[0], lambda2);
+            row.set_ext(&self.lambdas[1], lambda4);
+            let scaled: Vec<E> = ([lambda, lambda2, lambda4].iter().zip(&point))
+                .map(|(&power, &(_, coordinate))| power * coordinate)
+                .collect();
+            for (cell, &value) in self.scaled.iter().zip(&scaled) {
+                row.set_ext(cell, value);
+            }
+            let factor = |b: usize| one + point[b].1 + scaled[b];
+            let columns01 = factor(0) * factor(1);
+            let of_columns = columns01 * factor(2);
+            row.set_ext(&self.columns[0], columns01);
+            row.set_ext(&self.columns[1], of_columns);
+            let mut carried_eq = one + child.point[0] + point[0].1;
+            for (k, cell) in self.eq_carried.iter().enumerate() {
+                carried_eq *= one + child.point[1 + k] + point[1 + k].1;
+                row.set_ext(cell, carried_eq);
+            }
+            let mut sum = child.evals[kinds::FIELDS];
+            for (cell, column) in self.horner.iter().zip((0..kinds::FIELDS).rev()) {
+                let above = lambda * sum;
+                row.set_ext(cell, above);
+                sum = child.evals[column] + above;
+            }
+            let new_target = power * sum;
+            let power1 = power * mu;
+            let carried_target = power1 * child.value;
+            let power2 = power1 * mu;
+            let table_weight = table_eq * of_columns;
+            let new_weight = power * table_weight;
+            let carried_weight = power1 * carried_eq;
+            let sums = [
+                new_target,
+                power1,
+                carried_target,
+                power2,
+                table_weight,
+                new_weight,
+                carried_weight,
+            ];
+            for (cell, value) in self.sums.iter().zip(sums) {
+                row.set_ext(cell, value);
+            }
+            if child.own {
+                power = power2;
+                target += new_target + carried_target;
+                weight += new_weight + carried_weight;
+            }
+        }
+        assert_eq!(target, batched.target, "the sum the batch starts from");
+        assert_eq!(weight, batched.weight, "the batch's weight at the node's point");
+    }
 }
 
 /// The digest a node's statement leads with, in a row: a sponge over the node's seed, an IV, a value and a point.
@@ -1040,6 +1465,7 @@ impl Node {
             nm_wire: fresh(),
             nm_ret: fresh(),
             kinds: fresh(),
+            child_side: fresh(),
             cover: fresh(),
             sf_wire: fresh(),
             sf_sums: fresh(),
@@ -1144,13 +1570,14 @@ impl Node {
         let scans = Scans::build(&mut tables, &bus, rows(33));
         let columns = Columns::build(&mut tables, &bus, rows(34));
         let numbers = Numbers::build(&mut tables, &bus, rows(35));
-        // The calls: each child's first permutation, the one that opens its public input and its digest's, a call
-        // a row of the transcript, the paths, the leaves and the lists of claims, and the statement's with its
-        // digest's.
+        // The calls: each child's first permutation, the one that opens its public input, its digest's and the
+        // one that chains the batch's digest; a call a row of the transcript, the paths, the leaves and the lists
+        // of claims; and the statement's, with its digest's and its batch's.
         let keccak = tables.len();
         let digest_calls = child.tag_requests.len();
-        let calls = (0..digest_calls).fold(
-            rows(0) + rows(0) + rows(1) + rows(11) + rows(12) + rows(36) + (1 + digest_calls as u64),
+        let statement_calls = 1 + digest_calls + statement.batch_requests.len();
+        let calls = (0..=digest_calls).fold(
+            rows(0) + rows(0) + rows(1) + rows(11) + rows(12) + rows(36) + statement_calls as u64,
             |calls, _| calls + rows(0),
         );
         tables.push(keccak_component_kind(&shared.keccak, calls));
@@ -1229,10 +1656,14 @@ impl Node {
         assert!(!children.is_empty(), "a node of a child at least");
         let widths = self.kind.tables.iter().map(TableKind::width).collect();
         let mut trace = Trace::new(widths);
-        for (z, child) in children.iter().enumerate() {
-            self.walk(&mut trace, child, z);
-        }
+        let carried: Vec<Carried> = (children.iter().enumerate())
+            .map(|(z, child)| self.walk(&mut trace, child, z))
+            .collect();
         self.kinds.fill(&mut trace);
+        // The batch of the children's claims on the table of kinds, and what the children's rows hold of it.
+        let batched = self.batch(&carried);
+        let mut own_point = Relay::new(OWN_POINT, batched.point.clone());
+        (self.child.batch).fill(&mut trace, self.child.table, &carried, &batched, &mut own_point);
         // The lists the node states: its children's claims of each scheme, in order, each once. The others its
         // children state are taken beside them.
         let mut claims: [Vec<[u64; CLAIM_LANES]>; 2] = [Vec::new(), Vec::new()];
@@ -1250,16 +1681,13 @@ impl Node {
                 }
             }
         }
-        // The claim the node states on its table of kinds.
-        let point = vec![E::ZERO; self.kinds.variables()];
-        let deferred = (self.kinds.value(&point), point);
         let statement = (self.statement).fill(
             &mut trace,
             &self.lists,
             children.len(),
             [&claims, &others],
             self.iv.words(),
-            (&deferred.1, deferred.0),
+            (&batched, &own_point),
         );
 
         let params: Vec<u64> = [
@@ -1323,7 +1751,105 @@ impl Node {
             witness,
             public: statement,
             claims,
-            deferred: (deferred.1, deferred.0),
+            deferred: (batched.point, batched.value),
+        }
+    }
+
+    /// The batch of the children's claims on the table of kinds, as the node's prover runs it: the chain of the
+    /// digest, the two challenges, and the sumcheck of the table times the claims' weights.
+    fn batch(&self, carried: &[Carried]) -> Batched {
+        let variables = self.kinds.variables();
+        let columns = 1 << kinds::COLUMNS_LOG;
+        let mut digests = vec![[0u64; 4]];
+        for child in carried {
+            let before = digests[digests.len() - 1];
+            let mut after = before;
+            if child.own {
+                let message: Vec<u64> = (chain_seed().into_iter())
+                    .chain(before)
+                    .chain([child.sigma.c0, child.sigma.c1])
+                    .collect();
+                let mut state = one_block_lanes(&message);
+                keccak256::keccak_f(&mut state);
+                after.copy_from_slice(&state[..4]);
+            }
+            digests.push(after);
+        }
+        let seeded: Vec<u64> = (batch_seed().into_iter()).chain(digests[carried.len()]).collect();
+        let mut state = one_block_lanes(&seeded);
+        keccak256::keccak_f(&mut state);
+        let (mu, lambda) = (E::new(state[0], state[1]), E::new(state[2], state[3]));
+        // The claims' weights on the cube, and their sum: a child's new claim under a power of `mu`, the claim it
+        // states under the next.
+        let owns: Vec<&Carried> = carried.iter().filter(|child| child.own).collect();
+        let mut weights = vec![E::ZERO; if owns.is_empty() { 0 } else { 1 << variables }];
+        let (mut target, mut power) = (E::ZERO, E::ONE);
+        let of_columns: Vec<E> = std::iter::successors(Some(E::ONE), |&above| Some(above * lambda))
+            .take(columns)
+            .collect();
+        for child in &owns {
+            let scaled: Vec<E> = of_columns.iter().map(|&of_column| power * of_column).collect();
+            for (cells, &of_row) in weights.chunks_mut(columns).zip(&eq_cube(&child.at_table)) {
+                for (cell, &of_column) in cells.iter_mut().zip(&scaled) {
+                    *cell += of_row * of_column;
+                }
+            }
+            let evals = (child.evals.iter().zip(&scaled)).fold(E::ZERO, |sum, (&eval, &power)| sum + power * eval);
+            power *= mu;
+            for (cell, &of_point) in weights.iter_mut().zip(&eq_cube(&child.point)) {
+                *cell += power * of_point;
+            }
+            target += evals + power * child.value;
+            power *= mu;
+        }
+        // The rounds: a variable a round, from the cube's low bit.
+        let mut table: Vec<E> = if owns.is_empty() {
+            Vec::new()
+        } else {
+            self.kinds.cube().into_iter().map(E::from).collect()
+        };
+        let (mut messages, mut point) = (Vec::with_capacity(variables), Vec::with_capacity(variables));
+        let mut claim = target;
+        for _ in 0..variables {
+            let (mut low, mut high) = (E::ZERO, E::ZERO);
+            for (values, weighed) in table.chunks(2).zip(weights.chunks(2)) {
+                low += values[0] * weighed[0];
+                high += (values[0] + values[1]) * (weighed[0] + weighed[1]);
+            }
+            for (lane, word) in state.iter_mut().zip([low.c0, low.c1, high.c0, high.c1]) {
+                *lane ^= word;
+            }
+            keccak256::keccak_f(&mut state);
+            let challenge = E::new(state[0], state[1]);
+            let fold = |cube: &mut Vec<E>| {
+                *cube = (cube.chunks(2))
+                    .map(|pair| pair[0] + challenge * (pair[0] + pair[1]))
+                    .collect();
+            };
+            fold(&mut table);
+            fold(&mut weights);
+            claim = low + challenge * (claim + high + high * challenge);
+            messages.push((low, high));
+            point.push(challenge);
+        }
+        let (value, weight) = match (table.first(), weights.first()) {
+            (Some(&value), Some(&weight)) => (value, weight),
+            _ => (self.kinds.value(&point), E::ZERO),
+        };
+        assert_eq!(
+            value * weight,
+            claim,
+            "the table of kinds times the weights, at the batch's point"
+        );
+        Batched {
+            digests,
+            mu,
+            lambda,
+            messages,
+            point,
+            target,
+            weight,
+            value,
         }
     }
 
@@ -1359,7 +1885,7 @@ impl Node {
     }
 
     /// One child's rows: its row `z` of the child table, and the rows of every loop it calls.
-    fn walk(&self, trace: &mut Trace, child: &ChildProof, z: usize) {
+    fn walk(&self, trace: &mut Trace, child: &ChildProof, z: usize) -> Carried {
         let (tr, grind) = (&self.tr, &self.grind);
         let c = &self.child;
         let iv = child.iv.words();
@@ -1675,20 +2201,25 @@ impl Node {
             (&self.kinds, number),
         );
         row.set(&c.outputs_at, evaluations.id(script.outputs_at));
-        // Of a child of the node's kind, the table of kinds' constants at the table sumcheck's point: the table is
-        // the child's first, its identifiers' column and its fields' after one committed column, and its point the
-        // sumcheck's from its last challenge back.
+        // Of a child of the node's kind, what the batch reads: the table of kinds' constants at the table
+        // sumcheck's point, and that point. The table is the child's first, its identifiers' column and its fields'
+        // after one committed column, and its point the sumcheck's from its last challenge back.
+        let last_challenge = script.table_rounds - 1;
+        row.set(&c.batch.top, challenges.id(last_challenge));
+        let height = self.kinds.variables() - kinds::COLUMNS_LOG;
+        let (mut batch_evals, mut batch_at) = (vec![E::ZERO; 1 + kinds::FIELDS], vec![E::ZERO; height]);
         if own {
-            let height = self.kinds.variables() - kinds::COLUMNS_LOG;
-            let at_table: Vec<E> = (challenges.values.iter().rev().take(height).copied()).collect();
-            for column in 0..=kinds::FIELDS {
-                let bits = (0..kinds::COLUMNS_LOG).map(|bit| E::new((column >> bit & 1) as u64, 0));
-                let point: Vec<E> = bits.chain(at_table.iter().copied()).collect();
-                assert_eq!(
-                    self.kinds.value(&point),
-                    evaluations.values[1 + column],
-                    "the child's table of kinds at the sumcheck's point"
-                );
+            for (column, (cell, reads)) in c.batch.evals.iter().enumerate() {
+                let (_, count, value) = evaluations.read(1 + column);
+                row.set_ext(cell, value);
+                row.set(reads, count);
+                batch_evals[column] = value;
+            }
+            for (k, (cell, reads)) in c.batch.at_table.iter().enumerate() {
+                let (_, count, value) = challenges.read(last_challenge - k);
+                row.set_ext(cell, value);
+                row.set(reads, count);
+                batch_at[k] = value;
             }
         }
 
@@ -2394,6 +2925,14 @@ impl Node {
             }
         }
         trace.push(c.table, row);
+        Carried {
+            own,
+            sigma,
+            evals: batch_evals,
+            at_table: batch_at,
+            point: carried_point.to_vec(),
+            value: carried_value,
+        }
     }
 }
 
@@ -2916,14 +3455,6 @@ impl Child {
         // The children's rows are a chain from the statement's row, which each takes its `act` on, and the node's
         // kind's IV. A child of that kind starts its transcript from it.
         let node_iv: [Expr; 4] = t.committed_array("node's iv");
-        t.pull(
-            "child: from the row before",
-            Statement::link(bus, id.clone(), act.clone(), &node_iv),
-        );
-        t.push(
-            "child: to the row after",
-            Statement::link(bus, &id * gpow(1), act.clone(), &node_iv),
-        );
         for (word, node_word) in iv.iter().zip(&node_iv) {
             t.constrain(&(&own * &(word + node_word)));
         }
@@ -2944,6 +3475,25 @@ impl Child {
             .map(|(k, &request)| t.structure(format!("digest req {k}"), row_ids(request, 1)))
             .collect();
         let tag = Tag::build(&mut t, shared, "child: digest", &tag_ids, &tag_message, &act);
+        // The batch of the claims on the table of kinds, which the chain carries from row to row.
+        let batch = Batch::build(
+            &mut t,
+            shared,
+            bus,
+            requests,
+            &BatchRow {
+                own: &own,
+                act: &act,
+                id: &id,
+                base: &base,
+                table_rounds: &table_rounds,
+                sigma: &keccak_sigma,
+                node_iv: &node_iv,
+                carried_point: &carried_point,
+                carried_value: &carried_value,
+            },
+            variables,
+        );
         // The child's two lists of claims, a scheme each. A list the child has is hashed by the lists' rows, which
         // put its claims on the channel, and its digest is what its last call leaves; a scheme the child has no
         // claim of has the empty list's digest, and no row of the lists.
@@ -3796,6 +4346,7 @@ impl Child {
             carried_point,
             tag,
             tag_requests,
+            batch,
             iv,
             public,
             init_out,
@@ -3926,9 +4477,9 @@ impl Statement {
         let count = t.committed("children");
         let iv: [Expr; 4] = t.committed_array("iv");
         let value = Ext::committed(&mut t, "value");
-        let point: Vec<Ext> = (0..variables)
-            .map(|i| Ext::committed(&mut t, &format!("point {i}")))
-            .collect();
+        let digest_end: [Expr; 4] = t.committed_array("batch digest");
+        let [power_end, target, weight] =
+            ["mu power", "batch target", "batch weight"].map(|name| Ext::committed(&mut t, name));
         let entries: [Expr; 4] = t.committed_array("list entry");
         let counts: [Expr; 4] = t.committed_array("list claims");
         let list_requests: [Expr; 4] = t.committed_array("list request");
@@ -3941,20 +4492,114 @@ impl Statement {
         );
         // The children's rows are a chain from this row to the row past the last, which hands on the node's kind's
         // IV.
+        let nothing: [Expr; 4] = std::array::from_fn(|_| Expr::zero());
         t.push(
             "node statement: the first child",
-            Self::link(bus, Expr::one(), Expr::one(), &iv),
+            Self::link(bus, Expr::one(), Expr::one(), &iv, &nothing),
         );
         t.pull(
             "node statement: past the last child",
-            Self::link(bus, count.clone(), Expr::one(), &iv),
+            Self::link(bus, count.clone(), Expr::one(), &iv, &digest_end),
         );
         let constant = |value: u64| Expr::constant(K(value));
+        // The batch of the children's claims on the table of kinds. Its two challenges come from the digest the
+        // chain ends on, of the challenges of the children of the node's kind: each of those is drawn after the
+        // child's point and evaluations, and under the claim the child states.
+        let batch_requests: Vec<u64> = (0..=variables).map(|_| requests.take()).collect();
+        let state: [Expr; STATE_LANES] = t.committed_array("batch state");
+        let seeded: Vec<Expr> = (batch_seed().iter().map(|&l| constant(l)))
+            .chain(digest_end.iter().cloned())
+            .collect();
+        keccak_call(
+            &mut t,
+            &shared.keccak,
+            "node statement: batch",
+            &Expr::constant(gpow(batch_requests[0])),
+            &one_block_expr(&seeded),
+            &CallOutput::Full(Box::new(state.clone())),
+            None,
+        );
+        let mu = Ext(state[0].clone(), state[1].clone());
+        let lambda = Ext(state[2].clone(), state[3].clone());
+        // The chain's other tuple: the two challenges, the power of `mu` the next claim takes, and the claims' sum
+        // and their weight at the node's point so far.
+        let (zero, one) = (Ext::zero().coords(), Ext::base(&Expr::one()).coords());
+        t.push(
+            "node statement: batch from nothing",
+            Self::side(bus, Expr::one(), &mu, &lambda, [one, zero.clone(), zero]),
+        );
+        t.pull(
+            "node statement: the batch",
+            Self::side(
+                bus,
+                count.clone(),
+                &mu,
+                &lambda,
+                [power_end.coords(), target.coords(), weight.coords()],
+            ),
+        );
+        // The sumcheck of the table of kinds times the claims' weights, from the claims' sum: a round's message is
+        // of degree two, its linear coefficient the claim's, and its challenge the first lanes of the state past
+        // its two other coefficients. The challenges are the node's point, which its children's rows read.
+        let mut rounds: Vec<BatchRound> = Vec::with_capacity(variables);
+        let (mut before, mut claim) = (state.clone(), target.clone());
+        for i in 0..variables {
+            let low = Ext::committed(&mut t, &format!("batch low {i}"));
+            let high = Ext::committed(&mut t, &format!("batch high {i}"));
+            let absorbed = [low.coords(), high.coords()].concat();
+            let input: [Expr; STATE_LANES] = std::array::from_fn(|l| match absorbed.get(l) {
+                Some(lane) => &before[l] + lane,
+                None => before[l].clone(),
+            });
+            let next: [Expr; STATE_LANES] = t.committed_array(&format!("batch state {i}"));
+            keccak_call(
+                &mut t,
+                &shared.keccak,
+                &format!("node statement: batch round {i}"),
+                &Expr::constant(gpow(batch_requests[1 + i])),
+                &input,
+                &CallOutput::Full(Box::new(next.clone())),
+                None,
+            );
+            let challenge = Ext(next[0].clone(), next[1].clone());
+            let partial = define(
+                &mut t,
+                &format!("batch partial {i}"),
+                &claim.plus(&high).plus(&high.times(&challenge)),
+            );
+            let after = define(
+                &mut t,
+                &format!("batch claim {i}"),
+                &low.plus(&challenge.times(&partial)),
+            );
+            let reads = t.committed(format!("batch point reads {i}"));
+            let at = Expr::constant(gpow(OWN_POINT + i as u64));
+            t.push(
+                format!("node statement: point {i}"),
+                Relay::at(bus, &at, Expr::one(), &challenge),
+            );
+            t.pull(
+                format!("node statement: point {i} back"),
+                Relay::at(bus, &at, reads.clone(), &challenge),
+            );
+            rounds.push(BatchRound {
+                low,
+                high,
+                state: next.clone(),
+                partial,
+                claim: after.clone(),
+                reads,
+            });
+            (before, claim) = (next, after);
+        }
+        // The sumcheck ends on the table's value at the node's point times the claims' weight there: that value is
+        // the claim the node states.
+        assert_eq(&mut t, &value.times(&weight), &claim);
         // What the statement leads with: the digest of the IV and of the claim on the table of kinds.
         let tag_message: Vec<Expr> = (node_seed().iter().map(|&l| constant(l)))
             .chain(iv.iter().cloned())
             .chain(value.coords())
-            .chain(point.iter().flat_map(Ext::coords))
+            .chain(rounds.iter().flat_map(|round| round.state[..2].to_vec()))
             .collect();
         let tag_requests: Vec<u64> = (0..tag_blocks(tag_message.len()).0).map(|_| requests.take()).collect();
         let tag_ids: Vec<Expr> = (tag_requests.iter())
@@ -4027,16 +4672,34 @@ impl Statement {
             others,
             iv,
             value,
-            point,
             tag,
             tag_requests,
+            digest_end,
+            power_end,
+            target,
+            weight,
+            batch_requests,
+            state,
+            rounds,
         }
     }
 
-    /// The chain's tuple before the child of identifier `id`: the `act` a child's row takes, and the node's kind's
-    /// IV.
-    fn link(bus: &Bus, id: Expr, act: Expr, iv: &[Expr; 4]) -> Vec<Expr> {
-        [vec![Expr::constant(bus.child), id, act], iv.to_vec()].concat()
+    /// The chain's tuple before the child of identifier `id`: the `act` a child's row takes, the node's kind's
+    /// IV, and the digest of the challenges of the children of the node's kind before it.
+    fn link(bus: &Bus, id: Expr, act: Expr, iv: &[Expr; 4], digest: &[Expr; 4]) -> Vec<Expr> {
+        [vec![Expr::constant(bus.child), id, act], iv.to_vec(), digest.to_vec()].concat()
+    }
+
+    /// The chain's other tuple before the child of identifier `id`: the batch's two challenges, then the power of
+    /// `mu` the next claim takes, the claims' sum and their weight at the node's point.
+    fn side(bus: &Bus, id: Expr, mu: &Ext, lambda: &Ext, sums: [[Expr; 2]; 3]) -> Vec<Expr> {
+        [
+            vec![Expr::constant(bus.child_side), id],
+            mu.coords().to_vec(),
+            lambda.coords().to_vec(),
+            sums.concat(),
+        ]
+        .concat()
     }
 
     /// Fill the row for `children` children: the lists of the claims the node states, a scheme each, and of the
@@ -4049,17 +4712,55 @@ impl Statement {
         children: usize,
         [stated, others]: [&[Vec<[u64; CLAIM_LANES]>; 2]; 2],
         iv: [u64; 4],
-        (point, value): (&[E], E),
+        (batched, relay): (&Batched, &Relay),
     ) -> [u8; 32] {
+        let (point, value) = (&batched.point[..], batched.value);
         let mut row = trace.row(self.table);
         row.set(&self.count, gpow(children as u64).0);
         for (column, word) in self.iv.iter().zip(iv) {
             row.set(column, word);
         }
         row.set_ext(&self.value, value);
-        for (column, &coordinate) in self.point.iter().zip(point) {
-            row.set_ext(column, coordinate);
+        // The batch: the digest the chain ends on, the state its challenges come from, and the sumcheck's rounds.
+        let digest_end = batched.digests[children];
+        for (column, word) in self.digest_end.iter().zip(digest_end) {
+            row.set(column, word);
         }
+        row.set_ext(&self.target, batched.target);
+        row.set_ext(&self.weight, batched.weight);
+        let owns = (batched.digests.windows(2)).filter(|pair| pair[0] != pair[1]).count();
+        let power_end = (0..2 * owns).fold(E::ONE, |power, _| power * batched.mu);
+        row.set_ext(&self.power_end, power_end);
+        let seeded: Vec<u64> = batch_seed().into_iter().chain(digest_end).collect();
+        let mut state = trace.call(gpow(self.batch_requests[0]).0, one_block_lanes(&seeded), true, true);
+        for (column, &lane) in self.state.iter().zip(&state) {
+            row.set(column, lane);
+        }
+        assert_eq!(
+            (E::new(state[0], state[1]), E::new(state[2], state[3])),
+            (batched.mu, batched.lambda),
+            "the batch's challenges"
+        );
+        let mut claim = batched.target;
+        for (i, (round, &(low, high))) in self.rounds.iter().zip(&batched.messages).enumerate() {
+            row.set_ext(&round.low, low);
+            row.set_ext(&round.high, high);
+            for (lane, word) in state.iter_mut().zip([low.c0, low.c1, high.c0, high.c1]) {
+                *lane ^= word;
+            }
+            state = trace.call(gpow(self.batch_requests[1 + i]).0, state, true, true);
+            for (column, &lane) in round.state.iter().zip(&state) {
+                row.set(column, lane);
+            }
+            let challenge = E::new(state[0], state[1]);
+            assert_eq!(challenge, point[i], "the batch's point");
+            let partial = claim + high + high * challenge;
+            claim = low + challenge * partial;
+            row.set_ext(&round.partial, partial);
+            row.set_ext(&round.claim, claim);
+            row.set(&round.reads, relay.left(i));
+        }
+        assert_eq!(value * batched.weight, claim, "the batch's last check");
         let tag_requests: Vec<u64> = self.tag_requests.iter().map(|&request| gpow(request).0).collect();
         let tag = (self.tag).fill(trace, &mut row, &tag_requests, &tag_message(iv, point, value));
         let mut message: Vec<u64> = tag.to_vec();
