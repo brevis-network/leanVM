@@ -152,6 +152,8 @@ pub struct ProvingKey<'a> {
     circuit: &'a Circuit,
     layout: CircuitLayout,
     iv: verifier::Digest,
+    /// What a proof leads with: nothing, or the parameters of a kind's instance.
+    params: Vec<u64>,
     /// The structure columns over their tables' heights, in the order of the tables and of their columns.
     structure: Vec<Vec<F64>>,
 }
@@ -192,7 +194,21 @@ impl<'a> ProvingKey<'a> {
             circuit,
             layout,
             iv,
+            params: Vec::new(),
             structure,
+        })
+    }
+
+    /// The key of `circuit` as the instance at `params` of the kind of IV `kind_iv`: its proofs start from the
+    /// kind's IV and lead with the parameters.
+    ///
+    /// # Errors
+    ///
+    /// If the circuit is not well formed, or its witness is too large to commit.
+    pub fn of_kind(circuit: &'a Circuit, kind_iv: verifier::Digest, params: &[u64]) -> Result<Self, ProveError> {
+        Ok(Self {
+            params: params.to_vec(),
+            ..Self::with_iv(circuit, kind_iv)?
         })
     }
 
@@ -223,8 +239,8 @@ pub fn prove(
 
 /// Prove the instance at `params` of the kind of IV `kind_iv` satisfied by `witness`: the proof `verify_kind` checks
 /// against the kind's IV alone.
-/// It leads with the parameters, then holds the proof of `circuit`, the kind's instance at them, under the IV that
-/// binds both.
+/// Its transcript starts from the kind's IV and leads with the parameters, then goes on as the proof of `circuit`,
+/// the kind's instance at them.
 ///
 /// # Errors
 ///
@@ -241,9 +257,12 @@ pub fn prove_kind(
     public_input: &[u8; 32],
     log_inv_rate: usize,
 ) -> Result<(Vec<u8>, Stats), ProveError> {
-    let key = ProvingKey::with_iv(circuit, verifier::circuit::instance_iv(kind_iv, params))?;
-    let (proof, stats) = prove_with_key(&key, witness, public_input, log_inv_rate)?;
-    Ok(([verifier::circuit::instance_header(params), proof].concat(), stats))
+    prove_with_key(
+        &ProvingKey::of_kind(circuit, kind_iv, params)?,
+        witness,
+        public_input,
+        log_inv_rate,
+    )
 }
 
 /// The proof of a circuit whose key was built beforehand, once per circuit.
@@ -344,6 +363,9 @@ pub fn prove_with_key(
     });
 
     let mut ps = ProverState::new(iv.words(), verifier::Digest(*public_input).words());
+    for &param in &key.params {
+        ps.add_scalar(F128::new(param, 0));
+    }
     ps.add_scalar(F128::new(log_inv_rate as u64, 0));
     let committed = crate::stage!("Commit", || pcs::commit(&mut ps, &stack, mu, log_inv_rate));
 

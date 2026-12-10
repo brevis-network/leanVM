@@ -28,8 +28,8 @@ pub use keccak::{
     keccak_component_kind, keccak_inputs, keccak_output_part, keccak_outputs,
 };
 pub use kind::{
-    Atom, CircuitKind, ColumnKind, Count, KIND_TAG, Recipe, RecipeTerm, Scalar, TableKind, instance_header,
-    instance_iv, verify_kind,
+    Atom, CircuitKind, ColumnKind, Count, KIND_TAG, PARAM_BITS, Recipe, RecipeTerm, Scalar, TableKind, read_kind,
+    verify_kind,
 };
 pub use layout::CircuitLayout;
 pub use structure::{G, Separable, Structure, gpow};

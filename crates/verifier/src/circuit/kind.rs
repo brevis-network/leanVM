@@ -7,23 +7,27 @@
 //! so one recipe gives the column of every instance.
 //!
 //! An instance is a circuit like any other, built from the kind and the parameters alone.
-//! A proof of an instance leads with its parameters, and its Fiat-Shamir IV binds the kind and the parameters: one
-//! key, the kind's IV, verifies every instance.
+//! A proof of an instance starts its transcript from the kind's IV and leads with its parameters, the first scalars
+//! the transcript absorbs: one key, the kind's IV, verifies every instance.
 
 use std::sync::Arc;
 
 use super::structure::Registered;
+use super::verify::{CircuitRead, read_circuit};
 use super::{
     Circuit, Column, Flush, KeccakSpec, MalformedCircuit, Separable, Structure, Table, gpow, put, put_expr, put_str,
-    verify_circuit_with_iv,
 };
 use crate::field::K;
 use crate::hash::{Digest, keccak_hash};
 use crate::multilinear::log2_ceil;
+use crate::transcript::Transcript;
 use crate::{VerifierError, require};
 
 /// The protocol version a kind's IV leads with.
 pub const KIND_TAG: &[u8] = b"leancircuit-kind-v1";
+
+/// Bits of a parameter: a proof announces each as a scalar below `2^PARAM_BITS`.
+pub const PARAM_BITS: u32 = 32;
 
 /// A number the parameters of a kind determine: a table's rows, a threshold, an exponent.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -659,25 +663,9 @@ impl CircuitKind {
     }
 }
 
-/// The Fiat-Shamir IV of the instance at `params` of the kind of IV `kind_iv`: it binds both, so a proof of one
-/// instance verifies for no other.
-pub fn instance_iv(kind_iv: Digest, params: &[u64]) -> Digest {
-    let mut out = kind_iv.0.to_vec();
-    put(&mut out, params.len() as u64);
-    for &p in params {
-        put(&mut out, p);
-    }
-    keccak_hash(&out)
-}
-
-/// The bytes a proof of an instance leads with: its parameters.
-pub fn instance_header(params: &[u64]) -> Vec<u8> {
-    params.iter().flat_map(|p| p.to_le_bytes()).collect()
-}
-
 /// Verify that `proof` shows an instance of `kind` satisfied on the 32-byte `public_input`, with the kind's IV
 /// computed beforehand: its verification key.
-/// The proof names its instance: it leads with the parameters, which the instance's IV binds.
+/// The proof names its instance: its transcript starts from the kind's IV and leads with the parameters.
 /// Returns them.
 ///
 /// # Errors
@@ -690,15 +678,32 @@ pub fn verify_kind(
     public_input: &[u8; 32],
     proof: &[u8],
 ) -> Result<Vec<u64>, VerifierError> {
-    let header = 8 * kind.params;
-    require(proof.len() >= header, VerifierError::CircuitShape)?;
-    let (head, proof) = proof.split_at(header);
-    let params: Vec<u64> = (head.as_chunks::<8>().0.iter())
-        .map(|word| u64::from_le_bytes(*word))
-        .collect();
+    read_kind(kind, kind_iv, public_input, proof).map(|(params, ..)| params)
+}
+
+/// Verify as `verify_kind` does, and return the parameters, the instance at them, and what the walk read and
+/// derived: the parameters are the first scalars it read.
+///
+/// # Errors
+///
+/// As `verify_kind`.
+pub fn read_kind(
+    kind: &CircuitKind,
+    kind_iv: Digest,
+    public_input: &[u8; 32],
+    proof: &[u8],
+) -> Result<(Vec<u64>, Circuit, CircuitRead), VerifierError> {
+    let mut transcript = Transcript::new(proof, kind_iv, Digest(*public_input), true);
+    let mut params = Vec::with_capacity(kind.params);
+    for _ in 0..kind.params {
+        let param = transcript.next_scalar()?;
+        require(param.c1 == 0, VerifierError::AnnouncedHighLimb)?;
+        require(param.c0 >> PARAM_BITS == 0, VerifierError::CircuitShape)?;
+        params.push(param.c0);
+    }
     let circuit = kind.instantiate(&params).map_err(|_| VerifierError::CircuitShape)?;
-    verify_circuit_with_iv(&circuit, instance_iv(kind_iv, &params), public_input, proof)?;
-    Ok(params)
+    let read = read_circuit(&circuit, transcript, public_input)?;
+    Ok((params, circuit, read))
 }
 
 #[cfg(test)]

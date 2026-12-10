@@ -90,14 +90,22 @@ fn one_key_verifies_every_size() {
         );
         proofs.push((n as u64, public, proof));
     }
-    // A proof that names another size is the proof of no instance: the IV binds the size it was made for.
+    // A proof that names another size is the proof of no instance: its transcript absorbed the size it was made
+    // for.
     let (n, public, proof) = &proofs[2];
     for other in [n - 1, n + 1, 0, u64::MAX] {
         let mut renamed = proof.clone();
         renamed[..8].copy_from_slice(&other.to_le_bytes());
         assert!(verify_kind(&kind, iv, public, &renamed).is_err(), "{n} renamed {other}");
     }
-    // Another statement, another key, a cut header.
+    // A parameter is a scalar whose high half is zero.
+    let mut high = proof.clone();
+    high[8] = 1;
+    assert!(
+        verify_kind(&kind, iv, public, &high).is_err(),
+        "a parameter's high half"
+    );
+    // Another statement, another key, a proof cut inside its parameter.
     assert!(
         verify_kind(&kind, iv, &proofs[1].1, proof).is_err(),
         "another statement"
@@ -105,5 +113,5 @@ fn one_key_verifies_every_size() {
     let mut other_iv = iv;
     other_iv.0[0] ^= 1;
     assert!(verify_kind(&kind, other_iv, public, proof).is_err(), "another key");
-    assert!(verify_kind(&kind, iv, public, &proof[..7]).is_err(), "a cut header");
+    assert!(verify_kind(&kind, iv, public, &proof[..7]).is_err(), "a cut parameter");
 }

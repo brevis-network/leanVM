@@ -10,7 +10,7 @@ use lean_circuit::programs::sphincs::SphincsCircuit;
 use lean_circuit::programs::xmss::XmssCircuit;
 use lean_circuit::{ProvingKey, Stats, prove_with_key};
 use stable_lean_vm_core::StableProver;
-use verifier::circuit::{CircuitKind, instance_header, instance_iv, verify_circuit, verify_kind};
+use verifier::circuit::{CircuitKind, verify_circuit, verify_kind};
 
 fn report(label: &str, stats: &Stats, proof_bytes: usize, prove_time: &Timing) {
     println!("{label}");
@@ -269,7 +269,7 @@ pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate
     let kind = program.kind().map(|(kind, params)| (kind, kind.iv(), params));
     let started = std::time::Instant::now();
     let key = match &kind {
-        Some((_, iv, params)) => ProvingKey::with_iv(program.circuit(), instance_iv(*iv, params)),
+        Some((_, iv, params)) => ProvingKey::of_kind(program.circuit(), *iv, params),
         None => ProvingKey::new(program.circuit()),
     }
     .expect("a well-formed circuit");
@@ -278,10 +278,7 @@ pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate
         let _quiet = (!last).then(bench_harness::suppress_tracing);
         let (witness, public) = program.witness();
         let (proof, stats) = prove_with_key(&key, &witness, &public, log_inv_rate).expect("the circuit proves");
-        let header = kind
-            .as_ref()
-            .map_or(Vec::new(), |(_, _, params)| instance_header(params));
-        ([header, proof].concat(), stats, public)
+        (proof, stats, public)
     });
     let (_, verify_time) = Plan::new(plan.repeat, 0).measure_quiet(|_| {
         let (circuit, statement) = program.verifier_side();
@@ -344,11 +341,10 @@ pub fn run_node(
     )
     .expect("the leaf proves");
     let child = ChildProof {
-        circuit: &leaf.circuit,
-        iv: instance_iv(leaf_iv, &leaf_params),
+        kind: &leaf.kind,
+        iv: leaf_iv,
         public_input: leaf_public,
-        // The node walks the instance's proof: past the parameters the proof leads with.
-        proof: &leaf_proof[8 * leaf_params.len()..],
+        proof: &leaf_proof,
     };
     // The node over the leaf, once: its proof is the child of the node above it, which walks the node's rate.
     let below = Node::new(leaf_log_inv_rate);
@@ -364,10 +360,10 @@ pub fn run_node(
     .expect("the node proves");
     let (child, node) = if over_node {
         let child = ChildProof {
-            circuit: &first.circuit,
-            iv: instance_iv(below.kind.iv(), &first.params),
+            kind: &below.kind,
+            iv: below.kind.iv(),
             public_input: first.public,
-            proof: &first_proof[8 * first.params.len()..],
+            proof: &first_proof,
         };
         (child, Node::new(log_inv_rate))
     } else {

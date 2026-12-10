@@ -191,9 +191,22 @@ pub fn read_circuit_with_iv(
     public_input: &[u8; 32],
     proof: &[u8],
 ) -> Result<CircuitRead, VerifierError> {
+    read_circuit(
+        circuit,
+        Transcript::new(proof, iv, Digest(*public_input), true),
+        public_input,
+    )
+}
+
+/// The walk of a circuit's proof from a transcript that has read what leads the proof: nothing of a circuit's, the
+/// parameters of a kind's instance.
+pub(super) fn read_circuit(
+    circuit: &Circuit,
+    mut transcript: Transcript<'_>,
+    public_input: &[u8; 32],
+) -> Result<CircuitRead, VerifierError> {
     require(circuit.validate().is_ok(), VerifierError::CircuitShape)?;
     let layout = CircuitLayout::new(circuit)?;
-    let mut transcript = Transcript::new(proof, iv, Digest(*public_input), true);
 
     // 1] the PCS rate, then the commitment and its OOD sample.
     let rate = transcript.next_scalar()?;

@@ -11,9 +11,9 @@
 //!
 //! **It is not a sound verifier yet.** Every step is checked against the next, but from inputs that are free
 //! values still: the programs and the other data of the child's kind (its tables' least heights, which table and
-//! side a flush is of, which columns are in the stack, how many constraints it has); the tables' rows, which are to
-//! come from the proof's parameters; and the child's Fiat-Shamir IV, which is to be the kind's with those
-//! parameters.
+//! side a flush is of, which columns are in the stack, how many constraints and parameters it has); the tables'
+//! rows, which are to come from the proof's parameters, the first scalars the node reads; and the child's
+//! Fiat-Shamir IV, which is to be its kind's.
 //!
 //! The node is one kind of circuit: its parameters are its tables' rows, and one key takes children of every size.
 
@@ -26,6 +26,7 @@ mod flushes;
 mod gkr;
 mod interp;
 mod keccak;
+mod numbers;
 mod openings;
 mod order;
 mod power;
@@ -46,7 +47,7 @@ use keccak256::STATE_LANES;
 use verifier::circuit::{
     CallOutput, Channels, Circuit, CircuitKind, CircuitLayout, Count, Direction, Expr, KeccakSpec, Recipe,
     TableBuilder, TableKind, bus_depth, gpow, keccak_call, keccak_component_kind, keccak_inputs, keccak_output_part,
-    read_circuit_with_iv,
+    read_kind,
 };
 use verifier::{E, K};
 
@@ -59,6 +60,7 @@ use self::flushes::{FlushAt, Flushes};
 use self::gkr::{Layers, Rounds};
 use self::interp::Program;
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
+use self::numbers::Numbers;
 use self::openings::KeccakOpenings;
 use self::order::Order;
 use self::power::Power;
@@ -100,6 +102,9 @@ const WEIGHTS: u64 = 1 << 24;
 /// The exponent, past a child's base, its evaluations' identifiers on the relay channel start from: clear of the
 /// coordinates of the point WHIR ends on.
 const EVALS: u64 = 1 << 20;
+/// The exponent, past a child's base, its numbers' identifiers on the relay channel start from: clear of the
+/// evaluations'.
+const NUMBERS: u64 = 1 << 21;
 /// Where a child's structure columns' program finds, past the child's base: the products of powers of `g`, 64 a
 /// family, and the values the program puts on the channel itself.
 const PRODUCTS: u64 = 1 << 25;
@@ -282,6 +287,9 @@ pub struct Bus {
     /// The powers' rows' state and return.
     pw_wire: K,
     pw_ret: K,
+    /// The numbers' rows' state and return.
+    nm_wire: K,
+    nm_ret: K,
     /// The rows that multiply the powers of `g` at the table sumcheck's point: their state and return.
     tl_wire: K,
     tl_ret: K,
@@ -469,7 +477,12 @@ struct Child {
     shared: Ext,
     count: Ext,
     count_inv: Ext,
-    entries: [Expr; 27],
+    entries: [Expr; 28],
+    /// How many parameters the child's proof leads with and how many numbers its shape takes, as powers of `g`,
+    /// and the identifier of the first scalar past the parameters.
+    params: Expr,
+    numbers: Expr,
+    first: Expr,
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -595,10 +608,8 @@ fn statement_seed() -> [u64; 4] {
 /// The node: its kind, which reads no child's size, and its tables' columns.
 #[derive(Clone, Debug)]
 pub struct Node {
-    /// The kind: its parameters are the rows of the child, transcript, grind, sampling, layer, round, sink and evaluations
-    /// tables, then of WHIR's levels, bits, queries of 32 words, paths, leaves, folds, subspace values and queries
-    /// of 64 words, then of the plain sumcheck rounds, the Keccak reduction's layers, the point source and the
-    /// Keccak claims' bit weights.
+    /// The kind: its parameters are its tables' rows, a table each in the tables' order, but for the statement's
+    /// one row and the Keccak table's, which are the calls the others make.
     pub kind: CircuitKind,
     /// The rate a child's proof must announce.
     pub log_inv_rate: usize,
@@ -632,20 +643,21 @@ pub struct Node {
     tails: Tails,
     suffixes: Suffixes,
     columns: Columns,
+    numbers: Numbers,
     /// How many of the Keccak table's committed columns ride the spare slots of the Keccak states' block.
     spare: usize,
 }
 
-/// A child of the node: a circuit, and a proof of it.
+/// A child of the node: a kind of circuit, and a proof of an instance of it.
 #[derive(Clone, Copy, Debug)]
 pub struct ChildProof<'a> {
-    /// The child's circuit: the instance its proof is of.
-    pub circuit: &'a Circuit,
-    /// The IV the child's transcript starts from.
+    /// The child's kind.
+    pub kind: &'a CircuitKind,
+    /// The IV the child's transcript starts from: the kind's.
     pub iv: verifier::Digest,
     /// The child's public input.
     pub public_input: [u8; 32],
-    /// The child's proof, from its first scalar.
+    /// The child's proof, which leads with its parameters.
     pub proof: &'a [u8],
 }
 
@@ -739,6 +751,8 @@ impl Node {
             fl_owed: fresh(),
             pw_wire: fresh(),
             pw_ret: fresh(),
+            nm_wire: fresh(),
+            nm_ret: fresh(),
             tl_wire: fresh(),
             tl_ret: fresh(),
             sf_wire: fresh(),
@@ -830,6 +844,7 @@ impl Node {
         let tails = Tails::build(&mut tables, &bus, rows(33));
         let suffixes = Suffixes::build(&mut tables, &bus, rows(34));
         let columns = Columns::build(&mut tables, &bus, rows(35));
+        let numbers = Numbers::build(&mut tables, &bus, rows(36));
         // The calls: each child's first permutation and its link of the statement's chain, and a call a row of the
         // transcript, the paths and the leaves.
         let keccak = tables.len();
@@ -837,7 +852,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 36,
+            params: 37,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -878,6 +893,7 @@ impl Node {
             tails,
             suffixes,
             columns,
+            numbers,
             spare,
         }
     }
@@ -934,6 +950,7 @@ impl Node {
             self.tails.table,
             self.suffixes.table,
             self.columns.table,
+            self.numbers.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -966,10 +983,11 @@ impl Node {
         let iv = child.iv.words();
         let public = verifier::Digest(child.public_input).words();
         // The native verifier first: the child's proof verifies, and what it read is what the rows hold.
-        let read = read_circuit_with_iv(child.circuit, child.iv, &child.public_input, child.proof)
-            .expect("the child's proof verifies");
-        let layout = CircuitLayout::new(child.circuit).expect("a verified circuit has a layout");
-        let (stack_log, depth) = (layout.stack_log, bus_depth(child.circuit));
+        let (params, circuit, read) =
+            read_kind(child.kind, child.iv, &child.public_input, child.proof).expect("the child's proof verifies");
+        let circuit = &circuit;
+        let layout = CircuitLayout::new(circuit).expect("a verified circuit has a layout");
+        let (stack_log, depth) = (layout.stack_log, bus_depth(circuit));
         let mut scalars = read.scalars.iter().copied();
         let mut next = || scalars.next().expect("a scalar the native verifier read");
         let id = gpow(z as u64).0;
@@ -1001,6 +1019,24 @@ impl Node {
         row.set_ext(&c.init_out, E::new(state[0], state[1]));
         let mut sponge = Sponge::new(tr, trace, base, state, init_req, id);
         row.set(&c.entries[0], gpow(sponge.first_row as u64).0);
+
+        // The parameters the proof leads with: the first of the child's numbers.
+        let first_number = trace.len(self.numbers.table);
+        row.set(&c.entries[27], gpow(first_number as u64).0);
+        let numbers = self.numbers.walk(
+            tr,
+            grind,
+            trace,
+            &mut sponge,
+            &mut next,
+            id,
+            &params,
+            params.len(),
+            base + NUMBERS,
+        );
+        row.set(&c.params, gpow(params.len() as u64).0);
+        row.set(&c.numbers, gpow(params.len() as u64).0);
+        row.set(&c.first, sponge.sid());
 
         // The rate, the root, the out-of-domain point under its grind, and the value there.
         let read_scalar = |trace: &mut Trace, sponge: &mut Sponge, next: &mut dyn FnMut() -> E| {
@@ -1088,7 +1124,7 @@ impl Node {
 
         // The table sumcheck: its challenge, under a grind if its batching needs one, then its rounds from the claim
         // the bus leaves. The point goes to the point channel, and a sink takes it off for now.
-        let script = Script::after_gkr(child.circuit, &layout, self.log_inv_rate);
+        let script = Script::after_gkr(circuit, &layout, self.log_inv_rate);
         let ground = script.xi_bits > 0;
         row.set(&c.xi_ground, u64::from(ground));
         row.set(&c.xi_bits, gpow(u64::from(script.xi_bits)).0);
@@ -1103,8 +1139,8 @@ impl Node {
         row.set(&c.table_rounds, gpow(script.table_rounds as u64).0);
         // The child's shape: each table's rows and height. The kind's least height for a table is not in its
         // instance: the witness takes the height where the rows alone give less.
-        let keccak_table = child.circuit.keccak.table;
-        let shapes: Vec<TableShape> = (child.circuit.tables.iter().enumerate())
+        let keccak_table = circuit.keccak.table;
+        let shapes: Vec<TableShape> = (circuit.tables.iter().enumerate())
             .map(|(t, table)| {
                 let alone = (u64::BITS - table.rows.saturating_sub(1).leading_zeros()) as usize;
                 TableShape {
@@ -1201,7 +1237,7 @@ impl Node {
         let mut offset = 0;
         let mut native_leaves = Vec::new();
         let mut paddings_native = Vec::new();
-        for (t, table) in child.circuit.tables.iter().enumerate() {
+        for (t, table) in circuit.tables.iter().enumerate() {
             let column = |c: usize| evaluations.values[offset + c];
             for flush in &table.flushes {
                 let fingerprint =
@@ -1261,8 +1297,8 @@ impl Node {
         });
         let mut chain = vec![(E::ZERO, E::ZERO, E::ZERO); shapes.len()];
         let mut after = forms;
-        let mut offset: usize = child.circuit.tables.iter().map(verifier::circuit::Table::width).sum();
-        for (t, table) in child.circuit.tables.iter().enumerate().rev() {
+        let mut offset: usize = circuit.tables.iter().map(verifier::circuit::Table::width).sum();
+        for (t, table) in circuit.tables.iter().enumerate().rev() {
             offset -= table.width();
             let column = |c: usize| evaluations.values[offset + c];
             let seed = after * table_weights[t].inv();
@@ -1276,7 +1312,7 @@ impl Node {
         // The two programs, a row a multiplication: each table's constraints, by Horner's rule from its seed, go to
         // its row of the shape, each flush's leaf to the flush's row.
         let seeds: Vec<E> = chain.iter().map(|link| link.1).collect();
-        let steps = interp::constraints(child.circuit);
+        let steps = interp::constraints(circuit);
         row.set(&c.program, gpow(steps.len() as u64).0);
         row.set(&c.entries[17], gpow(trace.len(self.constraints.table) as u64).0);
         let sums = self
@@ -1287,7 +1323,7 @@ impl Node {
         }
         // The flushes' leaves, then the child's structure columns at the point, which read the products of powers of
         // `g` up to their tables' heights and must be the evaluations the proof gave.
-        let structures = interp::structures(child.circuit);
+        let structures = interp::structures(circuit);
         row.set(&c.entries[23], gpow(trace.len(self.tails.table) as u64).0);
         let (mut products, first_products) = self.tails.walk(
             trace,
@@ -1303,7 +1339,7 @@ impl Node {
         );
         // Then what the blocks' padding rows add: each table's rows less one and height go on the relay channel, the
         // scans read them and the bus's point, and the program's units read the scans' sums.
-        let paddings = interp::paddings(child.circuit, structures.published);
+        let paddings = interp::paddings(circuit, structures.published);
         let mut on_channel = Relay::new(
             base + SHAPES,
             (shapes.iter())
@@ -1321,7 +1357,7 @@ impl Node {
             &c.scans,
             gpow(paddings.scans.iter().map(|scan| scan.factors.len() as u64).sum()).0,
         );
-        let steps = [interp::flushes(child.circuit), structures.steps, paddings.steps].concat();
+        let steps = [interp::flushes(circuit), structures.steps, paddings.steps].concat();
         row.set(&c.leaf_program, gpow(steps.len() as u64).0);
         row.set(&c.entries[19], gpow(trace.len(self.leaves.table) as u64).0);
         let mut sources = interp::Sources {
@@ -1372,14 +1408,14 @@ impl Node {
         let (states, _) = layout.keccak;
         assert_eq!(
             states.variables,
-            heights[child.circuit.keccak.table] + SLOT_BITS,
+            heights[circuit.keccak.table] + SLOT_BITS,
             "the Keccak states' block is as many slots of the Keccak table's height"
         );
         let own_columns: Vec<Vec<u64>> = (layout.placements.iter().enumerate())
             .map(|(t, columns)| {
                 let inside = |index: u64| index >> states.variables == states.index >> states.variables;
                 (columns.iter().flatten())
-                    .filter(|p| !(t == child.circuit.keccak.table && inside(p.index)))
+                    .filter(|p| !(t == circuit.keccak.table && inside(p.index)))
                     .map(|p| (1 << (stack_log - p.variables)) + (p.index >> p.variables))
                     .collect()
             })
@@ -1443,7 +1479,7 @@ impl Node {
         }
         // What the table sumcheck starts from: what the tables owe the trees, under `xi`'s powers from the number of
         // the child's constraints on.
-        let words = child.circuit.public_tuple(&child.public_input).map(E::from);
+        let words = circuit.public_tuple(&child.public_input).map(E::from);
         let mut fingerprint = beta + weight_first * words[0];
         for j in 0..4 {
             let (_, reads, weight) = specials.read(1 + j);
@@ -1455,7 +1491,7 @@ impl Node {
         for (column, &sum) in c.owed.iter().zip(&owed) {
             row.set_ext(column, sum);
         }
-        let n_constraints: usize = child.circuit.tables.iter().map(|table| table.constraints.len()).sum();
+        let n_constraints: usize = circuit.tables.iter().map(|table| table.constraints.len()).sum();
         row.set(&c.entries[22], gpow(trace.len(self.power.table) as u64).0);
         let xi_power = self.power.walk(trace, id, xi, n_constraints as u64, POWER_BITS);
         let owed_all = end.values[0]
@@ -1614,7 +1650,7 @@ impl Node {
             &mut evaluations,
             script.outputs_at,
             &mut relay,
-            heights[child.circuit.keccak.table],
+            heights[circuit.keccak.table],
         );
         assert_eq!(opened.first_value, first.first_value, "the first claim's value");
         row.set(&c.sid_openings, sponge.sid());
@@ -1670,7 +1706,7 @@ impl Node {
         row.set_ext(&c.stacked, stacked);
         // The stacked columns' weights at the point WHIR ends on, under the same powers: a run a table, then the
         // two runs of the Keccak table's columns in the Keccak states' slots.
-        let keccak_table = child.circuit.keccak.table;
+        let keccak_table = circuit.keccak.table;
         assert_eq!(keccak_table + 1, heights.len(), "the Keccak table is the child's last");
         assert!(
             own_columns[keccak_table].is_empty(),
@@ -1802,6 +1838,7 @@ impl Node {
         self.sink.close(trace, &challenges, first_challenge);
         self.sink.close(trace, &zeta, first_zeta);
         self.table_weights.close(trace, &by_height, &sames, first_weight);
+        self.numbers.close(trace, &numbers, first_number);
         row.set(&c.sid_end, sponge.sid());
         row.set(&c.cid_end, sponge.cid());
         tr.finish(trace, &sponge);
@@ -2110,7 +2147,9 @@ impl Child {
         .map(|name| t.committed(name));
         let [sid_head, cid_head, levels, sid_end, cid_end, point] =
             ["sid head", "cid head", "levels", "sid end", "cid end", "point"].map(|name| t.committed(name));
-        let entries: [Expr; 27] = t.committed_array("entry");
+        let entries: [Expr; 28] = t.committed_array("entry");
+        let [params_count, numbers_count, first] =
+            ["parameters", "numbers", "first scalar"].map(|name| t.committed(name));
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -2232,7 +2271,23 @@ impl Child {
         let id = t.structure("id", row_ids(0, 1));
         // The child's identifiers: scalars, challenges and points' coordinates, each from `g^(z 2^32)`.
         let base = t.structure("base", row_ids(0, 1 << CHILD_RANGE_LOG));
-        let at = |k: u64| &base * gpow(k);
+        // The proof leads with the child's parameters: the scalars the row reads come after them, and how many
+        // they are is the child's kind's to say.
+        t.constrain(&(&(&base * &params_count) + &first));
+        let at = |k: u64| &first * gpow(k);
+        t.push(
+            "child: numbers",
+            Numbers::call(
+                bus,
+                &entries[27],
+                &id,
+                numbers_count.clone(),
+                params_count.clone(),
+                base.clone(),
+                &base * gpow(NUMBERS),
+            ),
+        );
+        t.pull("child: numbers return", Numbers::returned(bus, &id));
         // The node's statement is a chain over its children: the row takes the digest the child before left, hashes
         // it with the node's seed and the child's IV and public input, and leaves the hash to the next.
         t.pull(
@@ -2293,7 +2348,8 @@ impl Child {
                 Expr::one(),
             ],
         );
-        // What the row reads itself. Scalars 3 and 5 are the two grinds' nonces, which nobody reads.
+        // What the row reads itself, past the parameters. Scalars 3 and 5 are the two grinds' nonces, which nobody
+        // reads.
         let scalars: [(u64, &Ext); 6] = [
             (0, &rate),
             (1, &root[0]),
@@ -3011,6 +3067,9 @@ impl Child {
             count,
             count_inv,
             entries,
+            params: params_count,
+            numbers: numbers_count,
+            first,
             cid_ood,
             cid_bus,
             sid_gkr,

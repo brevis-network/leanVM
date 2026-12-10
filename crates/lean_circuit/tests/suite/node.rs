@@ -5,10 +5,11 @@ use lean_circuit::node::{ChildProof, Node};
 use lean_circuit::programs::xmss::XmssCircuit;
 use lean_circuit::{check, prove_kind};
 use lean_vm_core::StableProver;
-use verifier::circuit::{Circuit, CircuitLayout, bus_depth, instance_iv, verify_kind};
+use verifier::circuit::{Circuit, CircuitKind, CircuitLayout, bus_depth, verify_kind};
 
 /// A leanXMSS leaf of `n` signatures at rate 1/4: its proof under the kind's key, and what a node needs of it.
 struct Leaf {
+    kind: CircuitKind,
     circuit: Circuit,
     iv: verifier::Digest,
     public: [u8; 32],
@@ -26,11 +27,11 @@ fn leaf(n: usize) -> Leaf {
     let (proof, _) = prove_kind(kind_iv, &params, &xmss.circuit, &witness, &public, 2).expect("the leaf proves");
     verify_kind(&xmss.kind, kind_iv, &public, &proof).expect("the leaf verifies");
     Leaf {
+        kind: xmss.kind.clone(),
         circuit: xmss.circuit.clone(),
-        iv: instance_iv(kind_iv, &params),
+        iv: kind_iv,
         public,
-        // The node walks the instance's proof: past the parameters the proof leads with.
-        proof: proof[8..].to_vec(),
+        proof,
         stack_log: CircuitLayout::new(&xmss.circuit).expect("a leaf's layout").stack_log,
         bus_depth: bus_depth(&xmss.circuit),
     }
@@ -39,7 +40,7 @@ fn leaf(n: usize) -> Leaf {
 impl Leaf {
     fn child(&self) -> ChildProof<'_> {
         ChildProof {
-            circuit: &self.circuit,
+            kind: &self.kind,
             iv: self.iv,
             public_input: self.public,
             proof: &self.proof,
@@ -274,7 +275,6 @@ fn node_over_node_cost() {
         1,
     )
     .expect("the node proves");
-    let header = verifier::circuit::instance_header(&first.params).len();
     let layout = CircuitLayout::new(&first.circuit).expect("a node's layout");
     println!(
         "child: a node's proof over a leaf of 1300 signatures, {} bytes, stack 2^{}, bus depth {}",
@@ -285,10 +285,10 @@ fn node_over_node_cost() {
     // The child's proof is at rate 1/2: the node above it is the kind that walks that rate.
     let above = Node::new(1);
     let child = ChildProof {
-        circuit: &first.circuit,
-        iv: instance_iv(below.kind.iv(), &first.params),
+        kind: &below.kind,
+        iv: below.kind.iv(),
         public_input: first.public,
-        proof: &proof[header..],
+        proof: &proof,
     };
     let instance = above.instance(&[child]);
     check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
@@ -384,8 +384,7 @@ fn structure_cost() {
     }
     let node = Node::new(2);
     let leaf = leaf(1300);
-    let child = leaf.child();
-    report("leaf of 1300 signatures", child.circuit);
-    let instance = node.instance(&[child]);
+    report("leaf of 1300 signatures", &leaf.circuit);
+    let instance = node.instance(&[leaf.child()]);
     report("node over that leaf", &instance.circuit);
 }
