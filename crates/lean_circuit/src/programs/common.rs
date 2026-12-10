@@ -830,7 +830,12 @@ pub fn claim_lanes(public_key: &[u8; 32], message: &[u8; 32]) -> [u64; CLAIM_LAN
 
 /// The statement a verifier recomputes from the claims, the public input of their proof.
 pub fn native_statement(lists: [[u64; 4]; 2], da: [u64; 4]) -> [u8; 32] {
-    let mut message: Vec<u64> = statement_seed().to_vec();
+    statement_under(statement_seed(), lists, da)
+}
+
+/// The statement that leads with `lead` where a leaf's has its seed.
+pub fn statement_under(lead: [u64; 4], lists: [[u64; 4]; 2], da: [u64; 4]) -> [u8; 32] {
+    let mut message: Vec<u64> = lead.to_vec();
     message.extend(lists.iter().flatten());
     message.extend(da);
     let mut state = one_block_lanes(&message);

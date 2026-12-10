@@ -347,6 +347,7 @@ pub fn run_node(
         public_input: leaf_public,
         proof: &leaf_proof,
         claims: [&leaf_claims, &[]],
+        deferred: None,
     };
     // One node, whatever its children's rates: over the leaf, once, then over that proof.
     let node = Node::new(&[&leaf.kind]);
@@ -367,6 +368,7 @@ pub fn run_node(
             public_input: first.public,
             proof: &first_proof,
             claims: [&first.claims[0], &first.claims[1]],
+            deferred: Some((&first.deferred.0, first.deferred.1)),
         }
     } else {
         child

@@ -17,13 +17,18 @@
 
 use std::collections::BTreeMap;
 
-use verifier::K;
 use verifier::circuit::{Expr, Structure, TableBuilder, TableKind, gpow};
+use verifier::{E, K};
 
 use super::{Bus, Trace};
 
 /// Fields of an entry.
 pub const FIELDS: usize = 6;
+/// The log of the columns the table's constants are, as one polynomial: an entry's identifier, its fields, and a
+/// column of zeros.
+pub const COLUMNS_LOG: usize = 3;
+
+const _: () = assert!(1 + FIELDS < 1 << COLUMNS_LOG);
 /// The log of the exponents a kind's entries keep to themselves, and of those a section of them does.
 const KIND_LOG: u32 = 44;
 const SECTION_LOG: u32 = 24;
@@ -122,6 +127,41 @@ impl Kinds {
             entries,
             rows,
         }
+    }
+
+    /// The variables of the table's constants as one polynomial: a column's, then a row's.
+    pub fn variables(&self) -> usize {
+        COLUMNS_LOG + self.entries.len().next_power_of_two().trailing_zeros() as usize
+    }
+
+    /// The table's constants as one multilinear polynomial, at `point`: its first coordinates pick the column, the
+    /// identifier's then each field's, and the others the row, each from its low bit.
+    ///
+    /// # Panics
+    ///
+    /// If the point is not of the polynomial's variables.
+    pub fn value(&self, point: &[E]) -> E {
+        assert_eq!(point.len(), self.variables(), "a coordinate a variable");
+        let kernel = |point: &[E]| {
+            let mut kernel = vec![E::ONE];
+            for &coordinate in point {
+                let high: Vec<E> = kernel.iter().map(|&low| low * coordinate).collect();
+                for (low, &high) in kernel.iter_mut().zip(&high) {
+                    *low += high;
+                }
+                kernel.extend(high);
+            }
+            kernel
+        };
+        let (column, row) = point.split_at(COLUMNS_LOG);
+        let (columns, rows) = (kernel(column), kernel(row));
+        (self.entries.iter().zip(&rows)).fold(E::ZERO, |sum, (entry, &weight)| {
+            let constants = std::iter::once(gpow(entry.at)).chain(entry.fields);
+            let at_row = constants
+                .zip(&columns)
+                .fold(E::ZERO, |sum, (constant, &column)| sum + column * constant);
+            sum + weight * at_row
+        })
     }
 
     /// The tuple of the entry of identifier `id` under `count`, its first fields `fields` and the others zero.

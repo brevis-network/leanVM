@@ -53,6 +53,7 @@ impl Leaf {
             public_input: self.public,
             proof: &self.proof,
             claims: [&self.claims, &[]],
+            deferred: None,
         }
     }
 }
@@ -156,18 +157,30 @@ fn a_node_states_its_childrens_claims() {
         1,
     )
     .expect("the node proves");
-    node.verify([stated, &[]], &proof)
+    let deferred = (&instance.deferred.0[..], instance.deferred.1);
+    node.verify([stated, &[]], deferred, &proof)
         .expect("the node verifies on its claims");
+    let another = (deferred.0, deferred.1 + verifier::E::ONE);
+    assert!(
+        node.verify([stated, &[]], another, &proof).is_err(),
+        "another value of the table of kinds"
+    );
     let mut other = stated.clone();
     other[2][0] ^= 1;
-    assert!(node.verify([&other, &[]], &proof).is_err(), "another claim");
-    assert!(node.verify([&stated[..4], &[]], &proof).is_err(), "a claim less");
+    assert!(node.verify([&other, &[]], deferred, &proof).is_err(), "another claim");
+    assert!(
+        node.verify([&stated[..4], &[]], deferred, &proof).is_err(),
+        "a claim less"
+    );
     let mut swapped = stated.clone();
     swapped.swap(0, 1);
-    assert!(node.verify([&swapped, &[]], &proof).is_err(), "claims out of order");
+    assert!(
+        node.verify([&swapped, &[]], deferred, &proof).is_err(),
+        "claims out of order"
+    );
     let mut twice = stated.clone();
     twice.insert(1, stated[0]);
-    assert!(node.verify([&twice, &[]], &proof).is_err(), "a claim twice");
+    assert!(node.verify([&twice, &[]], deferred, &proof).is_err(), "a claim twice");
 }
 
 /// A tree under one key: the root is over a leaf and over a proof of its own kind, which is over two leaves, the
@@ -195,12 +208,26 @@ fn one_key_walks_a_tree() {
         public_input: below.public,
         proof: &below_proof,
         claims: [&below.claims[0], &below.claims[1]],
+        deferred: Some((&below.deferred.0, below.deferred.1)),
     };
     let root = node.instance(&[inner, leaves[2].child()]);
     if let Err(errors) = check(&root.circuit, &root.witness, &root.public) {
         panic!("the root: {}", report(&errors));
     }
     assert_eq!(root.claims[0].len(), 5, "five signers, two of them under two leaves");
+    // What binds the child of the node's kind, the root's first: the IV the root states, the IV its transcript
+    // starts from, and the claim its statement leads with.
+    let table = (root.circuit.tables.iter())
+        .position(|table| table.name == "node child")
+        .expect("the child table");
+    for prefix in ["node's iv", "iv", "carried value", "carried 0"] {
+        let column = (root.circuit.tables[table].names.iter())
+            .position(|name| name.starts_with(prefix))
+            .expect("a column of the name");
+        let mut bad = root.witness.clone();
+        bad.tables[table].columns[column][0] ^= 1 << 7;
+        assert!(check(&root.circuit, &bad, &root.public).is_err(), "{prefix} is free");
+    }
     let (proof, _) = prove_kind(
         node.kind.iv(),
         &root.params,
@@ -210,7 +237,7 @@ fn one_key_walks_a_tree() {
         1,
     )
     .expect("the root proves");
-    node.verify([&root.claims[0], &[]], &proof)
+    node.verify([&root.claims[0], &[]], (&root.deferred.0, root.deferred.1), &proof)
         .expect("the root verifies on the tree's claims");
 }
 
@@ -378,6 +405,7 @@ fn node_over_node_cost() {
         public_input: first.public,
         proof: &proof,
         claims: [&first.claims[0], &first.claims[1]],
+        deferred: Some((&first.deferred.0, first.deferred.1)),
     };
     let instance = node.instance(&[child]);
     check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
@@ -500,6 +528,7 @@ fn one_node_walks_leaves_of_two_kinds() {
             public_input: public,
             proof: &sphincs_proof,
             claims: [&[], &sphincs_claims],
+            deferred: None,
         },
     ];
     let instance = node.instance(&children);
