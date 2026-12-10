@@ -130,16 +130,20 @@ impl SharedChannels {
 /// A row holds its block's 17 lanes, the 7 lanes after them (a claim may run into the next block) and the state
 /// entering the block. A claim is 8 lanes, so the claims start at lane `8 - b mod 8` of block `b`, the row's class,
 /// and every 8 lanes after: three in a row of class 0, two in another. The rows carry the class, the claims left and
-/// the index of the next claim. A row hands out every claim that starts in it while claims are left, each keyed by
-/// its index on the claim channel. The row that leaves a place unused ends the list: the padding starts where its
-/// last claim ends, and it returns its call's request, whose output holds the list's digest.
+/// the index of the next claim. A row hands out every claim that starts in it while claims are left. The row that
+/// leaves a place unused ends the list: the padding starts where its last claim ends, and it returns its call's
+/// request, whose output holds the list's digest.
+///
+/// A leaf's list hands each claim out by its index, for the signature of that index to take. A node's lists hand
+/// theirs out by their scheme alone, and a list either puts its claims on the channel or takes them off: the lists
+/// that take are the claims the node states, and they are covered by those its children's lists put.
 #[derive(Clone, Debug)]
 pub struct ClaimList {
-    /// The number of claims.
+    /// The number of claims, of a leaf's one list.
     pub claims: Count,
     /// The number of Keccak-256 blocks, and rows.
     pub blocks: Count,
-    /// The request identifier exponent of block 0's call, block `b`'s the `b`-th after it.
+    /// The request identifier exponent of row 0's call, row `b`'s the `b`-th after it.
     pub requests: u64,
     /// The sponge's table.
     pub table: usize,
@@ -150,6 +154,7 @@ pub struct ClaimList {
     next: [Expr; 7],
     state: [Expr; STATE_LANES],
     act: Expr,
+    ret: Expr,
     starts: Expr,
     chained: Expr,
     cont: Expr,
@@ -162,6 +167,50 @@ pub struct ClaimList {
     index_next: Expr,
     ends: [Expr; RATE_LANES],
     slots: [[Expr; CLAIM_LANES]; 2],
+    cover: Option<Cover>,
+}
+
+/// What a node's lists hold past a leaf's: the list's scheme, whether it takes its claims off the channel, and for
+/// each place a row hands a claim out from, whether the claim is taken and whether it is put.
+#[derive(Clone, Debug)]
+struct Cover {
+    scheme: Expr,
+    pulls: Expr,
+    taken: [Expr; 3],
+    put: [Expr; 3],
+}
+
+/// What a list's rows do with its claims.
+#[derive(Clone, Copy, Debug)]
+enum Claims {
+    /// Put each on the channel by its index.
+    Indexed(K),
+    /// Put each on the channel by the list's scheme, or take it off, as the list's state says.
+    Covered(K),
+}
+
+/// Where a list's rows are filled: a table's cells, and the calls the rows make.
+pub trait ListRows {
+    /// Set `column` of row `row`.
+    fn set(&mut self, row: usize, column: &Expr, value: u64);
+    /// Record a call and return its output.
+    fn call(&mut self, req: u64, input: [u64; STATE_LANES], wide: bool, full: bool) -> [u64; STATE_LANES];
+}
+
+/// A table of a circuit's witness, as a list's rows.
+struct WitnessRows<'a> {
+    witness: &'a mut CircuitWitness,
+    table: usize,
+}
+
+impl ListRows for WitnessRows<'_> {
+    fn set(&mut self, row: usize, column: &Expr, value: u64) {
+        self.witness.tables[self.table].set(row, column, value);
+    }
+
+    fn call(&mut self, req: u64, input: [u64; STATE_LANES], wide: bool, full: bool) -> [u64; STATE_LANES] {
+        self.witness.keccak(req, input, wide, full)
+    }
 }
 
 /// Lanes a claim takes: the public key, then the message.
@@ -182,9 +231,9 @@ impl ClaimList {
         8 * CLAIM_LANES as u64 * claims / RATE as u64 + 1
     }
 
-    /// The sponge over `claims` claims: its table, appended to `tables`.
+    /// A leaf's sponge over its `claims` claims: its table, appended to `tables`. A claim goes on `claim_channel`
+    /// by its index.
     /// The table is one of a kind: only its rows read the number of claims.
-    #[allow(clippy::too_many_lines)]
     pub fn build(
         tables: &mut Vec<TableKind>,
         shared: &SharedChannels,
@@ -195,9 +244,53 @@ impl ClaimList {
     ) -> Self {
         let stream = claims.clone() * CLAIM_LANES as u64;
         let blocks = (stream * 8) / RATE as u64 + 1;
+        let mut list = Self::table(
+            tables,
+            shared,
+            channels,
+            requests,
+            "claim list",
+            blocks,
+            Claims::Indexed(claim_channel),
+        );
+        list.claims = claims.clone();
+        list
+    }
+
+    /// A node's lists, of `rows` rows in all: their table, appended to `tables`. A list puts its claims on
+    /// `cover_channel` by its scheme, or takes them off.
+    pub fn build_covered(
+        tables: &mut Vec<TableKind>,
+        shared: &SharedChannels,
+        channels: &mut Channels,
+        cover_channel: K,
+        requests: &mut Requests,
+        rows: Count,
+    ) -> Self {
+        Self::table(
+            tables,
+            shared,
+            channels,
+            requests,
+            "node claim lists",
+            rows,
+            Claims::Covered(cover_channel),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn table(
+        tables: &mut Vec<TableKind>,
+        shared: &SharedChannels,
+        channels: &mut Channels,
+        requests: &mut Requests,
+        name: &str,
+        blocks: Count,
+        claims: Claims,
+    ) -> Self {
         let base = requests.take();
         let [wire, back, lanes_wire] = std::array::from_fn(|_| channels.fresh());
-        let mut t = TableBuilder::new("claim list", blocks.clone());
+        let mut t = TableBuilder::new(name, blocks.clone());
         let message: [Expr; RATE_LANES] = t.committed_array("m");
         let next: [Expr; 7] = t.committed_array("next");
         let state: [Expr; STATE_LANES] = t.committed_array("state");
@@ -259,6 +352,26 @@ impl ClaimList {
             let last = if l == RATE_LANES - 1 { PAD_LAST } else { 0 };
             t.constrain(&(&(&past * &(lane.clone() + K(last))) + &(&ends[l] * K(PAD_FIRST))));
         }
+        // A node's list has a scheme, and puts its claims or takes them: a place's claim is one or the other.
+        let cover = match claims {
+            Claims::Indexed(_) => None,
+            Claims::Covered(_) => {
+                let scheme = t.committed("scheme");
+                let pulls = t.boolean("pulls");
+                let taken: [Expr; 3] = std::array::from_fn(|k| t.committed(format!("claim {k} taken")));
+                let put: [Expr; 3] = std::array::from_fn(|k| t.committed(format!("claim {k} put")));
+                for k in 0..3 {
+                    t.constrain(&(&(&emits[k] * &pulls) + &taken[k]));
+                    t.constrain(&(&(&emits[k] + &taken[k]) + &put[k]));
+                }
+                Some(Cover {
+                    scheme,
+                    pulls,
+                    taken,
+                    put,
+                })
+            }
+        };
 
         // The rows of a list: the state a row takes from the row before, or from who starts the list.
         let ids = t.structure("id", row_ids(0, 1));
@@ -269,32 +382,33 @@ impl ClaimList {
             })
         };
         let c = Expr::constant;
+        let kept: Vec<Expr> = (cover.iter())
+            .flat_map(|cover| [cover.scheme.clone(), cover.pulls.clone()])
+            .collect();
+        let state_tuple = |id: &Expr, starts: Expr, class: Expr, left: &Expr, index: &Expr| {
+            [
+                vec![
+                    c(wire),
+                    id.clone(),
+                    ret.clone(),
+                    act.clone(),
+                    starts,
+                    class,
+                    left.clone(),
+                    index.clone(),
+                ],
+                kept.clone(),
+            ]
+            .concat()
+        };
         t.pull(
             "claim list: state",
-            vec![
-                c(wire),
-                ids.clone(),
-                ret.clone(),
-                act.clone(),
-                starts.clone(),
-                class_word(0),
-                left.clone(),
-                index.clone(),
-            ],
+            state_tuple(&ids, starts.clone(), class_word(0), &left, &index),
         );
         t.flush(
             Direction::Push,
             "claim list: next state".into(),
-            vec![
-                c(wire),
-                next_ids.clone(),
-                ret.clone(),
-                act.clone(),
-                Expr::zero(),
-                class_word(1),
-                left_next.clone(),
-                index_next.clone(),
-            ],
+            state_tuple(&next_ids, Expr::zero(), class_word(1), &left_next, &index_next),
             Some(&cont),
         );
         // The seven lanes after a block are the next block's first seven.
@@ -347,25 +461,45 @@ impl ClaimList {
                 Some(slot) => slot.to_vec(),
                 None => extended[2 * CLAIM_LANES..].to_vec(),
             };
-            let key = &index * gpow(k as u64);
-            t.flush(
-                Direction::Push,
-                format!("claim {k}"),
-                [vec![c(claim_channel), key], lanes].concat(),
-                Some(emit),
-            );
+            match (claims, &cover) {
+                (Claims::Covered(channel), Some(cover)) => {
+                    let tuple = [vec![c(channel), cover.scheme.clone()], lanes].concat();
+                    t.flush(
+                        Direction::Push,
+                        format!("claim {k} put"),
+                        tuple.clone(),
+                        Some(&cover.put[k]),
+                    );
+                    t.flush(
+                        Direction::Pull,
+                        format!("claim {k} taken"),
+                        tuple,
+                        Some(&cover.taken[k]),
+                    );
+                }
+                (Claims::Indexed(channel), _) => {
+                    let key = &index * gpow(k as u64);
+                    t.flush(
+                        Direction::Push,
+                        format!("claim {k}"),
+                        [vec![c(channel), key], lanes].concat(),
+                        Some(emit),
+                    );
+                }
+                (Claims::Covered(_), None) => unreachable!("a covered list's cells"),
+            }
         }
         // The list's end: the request of its last call, to who started it.
         t.flush(
             Direction::Push,
             "claim list: end".into(),
-            vec![c(back), ret, req],
+            [vec![c(back), ret.clone()], kept, vec![req]].concat(),
             Some(&stop),
         );
         let table = tables.len();
         tables.push(t.build());
         Self {
-            claims: claims.clone(),
+            claims: Count::Const(0),
             blocks,
             requests: base,
             table,
@@ -375,6 +509,7 @@ impl ClaimList {
             next,
             state,
             act,
+            ret,
             starts,
             chained,
             cont,
@@ -387,6 +522,7 @@ impl ClaimList {
             index_next,
             ends,
             slots,
+            cover,
         }
     }
 
@@ -395,7 +531,7 @@ impl ClaimList {
         self.blocks.clone() + (self.requests - 1)
     }
 
-    /// The tuple that starts a list of `count` claims, a power of `g`, at the table's first row.
+    /// The tuple that starts a leaf's list of `count` claims, a power of `g`, at the table's first row.
     fn start(&self, count: Expr) -> Vec<Expr> {
         vec![
             Expr::constant(self.wire),
@@ -409,14 +545,57 @@ impl ClaimList {
         ]
     }
 
-    /// The tuple the list returns: its last call's request.
+    /// The tuple a leaf's list returns: its last call's request.
     fn end(&self, req: Expr) -> Vec<Expr> {
         vec![Expr::constant(self.back), Expr::zero(), req]
     }
 
-    /// Fill the sponge's rows from the claims' lanes and record its calls.
+    /// The tuple that starts one of a node's lists at row `entry` for the caller `ret`: `count` claims, a power
+    /// of `g`, of `scheme`, which the list takes off the channel if `pulls`, and puts there otherwise.
+    pub fn start_at(&self, entry: &Expr, ret: &Expr, count: Expr, scheme: Expr, pulls: Expr) -> Vec<Expr> {
+        vec![
+            Expr::constant(self.wire),
+            entry.clone(),
+            ret.clone(),
+            Expr::one(),
+            Expr::one(),
+            Expr::one(),
+            count,
+            Expr::one(),
+            scheme,
+            pulls,
+        ]
+    }
+
+    /// The tuple one of a node's lists returns to the caller `ret`: its last call's request.
+    pub fn end_of(&self, ret: &Expr, scheme: Expr, pulls: Expr, req: Expr) -> Vec<Expr> {
+        vec![Expr::constant(self.back), ret.clone(), scheme, pulls, req]
+    }
+
+    /// Fill a leaf's sponge from the claims' lanes and record its calls.
     /// Returns the digest's lanes.
     pub fn fill(&self, witness: &mut CircuitWitness, claims: &[[u64; CLAIM_LANES]]) -> [u64; 4] {
+        let mut rows = WitnessRows {
+            witness,
+            table: self.table,
+        };
+        self.fill_list(&mut rows, 0, claims, 0, None, true).0
+    }
+
+    /// Fill a list's rows, from row `first` on, from the claims' lanes, and record its calls: the list returns to
+    /// `ret`; a node's list has a scheme and takes its claims or puts them, as `cover` says; and `read` says whether
+    /// its digest is read off its last call.
+    /// Returns the digest's lanes, and the request of the list's last call.
+    pub fn fill_list(
+        &self,
+        rows: &mut dyn ListRows,
+        first: usize,
+        claims: &[[u64; CLAIM_LANES]],
+        ret: u64,
+        cover: Option<(u64, bool)>,
+        read: bool,
+    ) -> ([u64; 4], u64) {
+        assert_eq!(cover.is_some(), self.cover.is_some(), "a node's list in a node's table");
         let mut bytes: Vec<u8> = claims.iter().flatten().flat_map(|l| l.to_le_bytes()).collect();
         let digest = keccak256::hash(&bytes);
         let n = bytes.len();
@@ -428,46 +607,56 @@ impl ClaimList {
         bytes[blocks * RATE..].fill(0);
         let mut state = [0u64; STATE_LANES];
         let mut handed = 0;
+        let mut last_req = 0;
         for b in 0..blocks {
+            let row = first + b;
             let block: [u64; RATE_LANES] = lanes(&bytes[b * RATE..]);
             let next: [u64; 7] = lanes(&bytes[(b + 1) * RATE..]);
             let extended: Vec<u64> = block.iter().chain(&next).copied().collect();
             let class = b % CLASSES;
-            let first = first_claim(class);
+            let start = first_claim(class);
             // The claims that start in the block, while claims are left.
-            let places = (RATE_LANES - first).div_ceil(CLAIM_LANES);
+            let places = (RATE_LANES - start).div_ceil(CLAIM_LANES);
             let emitted = places.min(claims.len() - handed);
             let stops = emitted < places;
-            let t = &mut witness.tables[self.table];
             for (lane, &v) in self.message.iter().zip(&block) {
-                t.set(b, lane, v);
+                rows.set(row, lane, v);
             }
             for (lane, &v) in self.next.iter().zip(&next) {
-                t.set(b, lane, v);
+                rows.set(row, lane, v);
             }
             for (lane, &v) in self.state.iter().zip(&state) {
-                t.set(b, lane, v);
+                rows.set(row, lane, v);
             }
-            t.set(b, &self.act, 1);
-            t.set(b, &self.starts, u64::from(b == 0));
-            t.set(b, &self.chained, u64::from(b > 0));
-            t.set(b, &self.cont, u64::from(!stops));
-            t.set(b, &self.stop, u64::from(stops));
-            t.set(b, &self.classes[class], 1);
+            rows.set(row, &self.act, 1);
+            rows.set(row, &self.ret, ret);
+            rows.set(row, &self.starts, u64::from(b == 0));
+            rows.set(row, &self.chained, u64::from(b > 0));
+            rows.set(row, &self.cont, u64::from(!stops));
+            rows.set(row, &self.stop, u64::from(stops));
+            rows.set(row, &self.classes[class], 1);
             for emit in &self.emits[..emitted] {
-                t.set(b, emit, 1);
+                rows.set(row, emit, 1);
+            }
+            if let (Some(cells), Some((scheme, pulls))) = (&self.cover, cover) {
+                rows.set(row, &cells.scheme, scheme);
+                rows.set(row, &cells.pulls, u64::from(pulls));
+                let gates = if pulls { &cells.taken } else { &cells.put };
+                for gate in &gates[..emitted] {
+                    rows.set(row, gate, 1);
+                }
             }
             let left = (claims.len() - handed) as u64;
-            t.set(b, &self.left, gpow(left).0);
-            t.set(b, &self.left_next, gpow(left - emitted as u64).0);
-            t.set(b, &self.index, gpow(handed as u64).0);
-            t.set(b, &self.index_next, gpow((handed + emitted) as u64).0);
+            rows.set(row, &self.left, gpow(left).0);
+            rows.set(row, &self.left_next, gpow(left - emitted as u64).0);
+            rows.set(row, &self.index, gpow(handed as u64).0);
+            rows.set(row, &self.index_next, gpow((handed + emitted) as u64).0);
             if stops {
-                t.set(b, &self.ends[first + CLAIM_LANES * emitted], 1);
+                rows.set(row, &self.ends[start + CLAIM_LANES * emitted], 1);
             }
             for (k, slot) in self.slots.iter().enumerate() {
                 for (j, lane) in slot.iter().enumerate() {
-                    t.set(b, lane, extended[first + CLAIM_LANES * k + j]);
+                    rows.set(row, lane, extended[start + CLAIM_LANES * k + j]);
                 }
             }
             handed += emitted;
@@ -476,12 +665,13 @@ impl ClaimList {
                 *slot ^= m;
             }
             assert_eq!(stops, b + 1 == blocks, "the list ends on its last block");
-            state = witness.keccak(gpow(self.requests + b as u64).0, input, true, !stops);
+            last_req = gpow(self.requests + row as u64).0;
+            state = rows.call(last_req, input, read || !stops, !stops);
         }
         assert_eq!(handed, claims.len(), "every claim handed out");
         let out = lanes::<4>(&digest);
         assert_eq!(&state[..4], &out, "the sponge is Keccak-256");
-        out
+        (out, last_req)
     }
 }
 

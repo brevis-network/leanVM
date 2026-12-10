@@ -735,6 +735,12 @@ impl SphincsCircuit {
         }
     }
 
+    /// The claims of `signed`, as the circuit's list hashes them: a public key then a message each, in the
+    /// signatures' order.
+    pub fn claims(signed: &[(LeanSphincsPublicKey, Message, LeanSphincsSignature)]) -> Vec<[u64; CLAIM_LANES]> {
+        signed.iter().map(|(pk, m, _)| claim_lanes(&pk.to_bytes(), m)).collect()
+    }
+
     /// The witness of the claims `(pk, message)` and their signatures, and the public input.
     ///
     /// # Panics
@@ -755,7 +761,7 @@ impl SphincsCircuit {
         });
         let mut w = CircuitWitness::zeros(&self.circuit);
         crate::stage!("Fill", || assemble(&mut w, &self.circuit, &self.slots, &fragments));
-        let claims: Vec<[u64; CLAIM_LANES]> = signed.iter().map(|(pk, m, _)| claim_lanes(&pk.to_bytes(), m)).collect();
+        let claims = Self::claims(signed);
         let list = self.claims.fill(&mut w, &claims);
         let params = [self.signatures as u64];
         let public = self
