@@ -691,17 +691,21 @@ fn node_over_node_cost() {
             terms(&mut table.flushes.iter().flat_map(|flush| flush.coords.iter()))
         );
     }
-    println!(
-        "child: {} tables, {} columns, {} constraints",
-        first.circuit.tables.len(),
-        first.circuit.tables.iter().map(|table| table.width()).sum::<usize>(),
-        first
-            .circuit
-            .tables
-            .iter()
-            .map(|table| table.constraints.len())
-            .sum::<usize>()
-    );
+    for (name, circuit) in [("child", &first.circuit), ("a leaf", &leaf.circuit)] {
+        println!(
+            "{name}: {} tables, {} columns, {} constraints of {} terms",
+            circuit.tables.len(),
+            circuit.tables.iter().map(|table| table.width()).sum::<usize>(),
+            circuit
+                .tables
+                .iter()
+                .map(|table| table.constraints.len())
+                .sum::<usize>(),
+            (circuit.tables.iter().flat_map(|table| &table.constraints))
+                .map(|constraint| constraint.terms().len())
+                .sum::<usize>()
+        );
+    }
     let child = ChildProof {
         kind: &node.kind,
         iv: node.kind.iv(),
