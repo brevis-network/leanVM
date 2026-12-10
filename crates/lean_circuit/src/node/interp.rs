@@ -1106,7 +1106,7 @@ pub fn scan_entries(kind: &CircuitKind, number: usize) -> Vec<Entry> {
 }
 
 /// Entries of a kind's header.
-pub const HEADER: usize = 3;
+pub const HEADER: usize = 4;
 
 /// The header of `kind`, the kind of number `number` among a node's: what a child's row reads of its kind.
 ///
@@ -1116,7 +1116,7 @@ pub const HEADER: usize = 3;
 /// steps of its flushes' program, as a power of `g`; where its Keccak table's first output lane's evaluation is,
 /// past the child's base; whether the table sumcheck's challenge is drawn under a grind, and `g` to the grind's
 /// bits; `g` to the bits of the grind its opening's batching challenge is drawn under; and `g` to the scans the kind
-/// has at the table sumcheck's point.
+/// has at the table sumcheck's point. The fourth is how many constraints it has, as a word.
 ///
 /// # Panics
 ///
@@ -1174,6 +1174,7 @@ pub fn header_entries(kind: &CircuitKind, number: usize, iv: Option<verifier::Di
             gpow(u64::from(ring_bits)),
             power(program.scans[1].len()),
         ],
+        [K(constraints_count as u64), K(0), K(0), K(0), K(0), K(0)],
     ];
     (fields.into_iter().enumerate())
         .map(|(at, fields)| Entry {

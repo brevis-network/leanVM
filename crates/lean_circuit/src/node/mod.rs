@@ -493,6 +493,8 @@ struct Child {
     kind_iv: [Expr; 4],
     own: Expr,
     outputs_from: Expr,
+    /// How many constraints the kind has, as a word.
+    constraints: Expr,
     header_reads: [Expr; interp::HEADER],
     cid_ood: Expr,
     cid_bus: Expr,
@@ -1085,6 +1087,7 @@ impl Node {
         }
         row.set(&c.own, header[0][4].0);
         row.set(&c.outputs_from, header[2][1].0);
+        row.set(&c.constraints, header[3][0].0);
         for (column, value) in c.iv.iter().zip(iv).chain(c.public.iter().zip(public)) {
             row.set(column, value);
         }
@@ -1621,6 +1624,7 @@ impl Node {
         }
         let n_constraints: usize = circuit.tables.iter().map(|table| table.constraints.len()).sum();
         row.set(&c.entries[22], gpow(trace.len(self.power.table) as u64).0);
+        assert_eq!(K(n_constraints as u64), header[3][0], "the kind's header 3, field 0");
         let xi_power = self.power.walk(trace, id, xi, n_constraints as u64, POWER_BITS);
         let owed_all = end.values[0]
             + E::ONE
@@ -2316,7 +2320,8 @@ impl Child {
         // that kind's.
         let kind_base = t.committed("kind");
         let kind_iv: [Expr; 4] = t.committed_array("kind's iv");
-        let [own, outputs_from] = ["own kind", "outputs from"].map(|name| t.committed(name));
+        let [own, outputs_from, constraints_word] =
+            ["own kind", "outputs from", "constraints"].map(|name| t.committed(name));
         let header_reads: [Expr; interp::HEADER] = t.committed_array("header reads");
         // A child of another kind starts its transcript from that kind's IV. The node's own kind's IV is not in
         // the kind: a free value still.
@@ -2481,6 +2486,7 @@ impl Child {
                 ring_bits.clone(),
                 table_scans_count.clone(),
             ],
+            vec![constraints_word.clone()],
         ];
         for (j, (fields, reads)) in header.iter().zip(&header_reads).enumerate() {
             let at = &kind_base * gpow(j as u64);
@@ -2902,7 +2908,11 @@ impl Child {
             "child: xi's power",
             Power::call(bus, &entries[22], &id, c(gpow(POWER_BITS as u64)), &xi),
         );
-        t.pull("child: xi's power return", Power::returned(bus, &id, &xi_power));
+        // The exponent is how many constraints the child's kind has, as the kind's header says.
+        t.pull(
+            "child: xi's power return",
+            Power::returned(bus, &id, &xi_power, &constraints_word),
+        );
         assert_eq(&mut t, &table_claim, &xi_power.times(&owed_all));
         // The blocks of the bus's two trees: the rows that order them walk the heights from the bus's depth down and
         // the child's tables, and hand back the public tuple's node. A block's selector comes down its tree from the
@@ -3326,6 +3336,7 @@ impl Child {
             kind_iv,
             own,
             outputs_from,
+            constraints: constraints_word,
             header_reads,
             cid_ood,
             cid_bus,
