@@ -338,8 +338,8 @@ fn one_node_walks_children_at_every_rate() {
     if let Err(errors) = check(&below.circuit, &below.witness, &below.public) {
         panic!("leaves at four rates: {}", report(&errors));
     }
-    // The node's own proof, at a rate no leaf of the tests has but these.
-    for log_inv_rate in [3, 4] {
+    // The node's own proof, at each rate.
+    for log_inv_rate in 1..=4 {
         let (proof, _) = prove_kind(
             node.kind.iv(),
             &below.params,
