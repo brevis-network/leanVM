@@ -695,7 +695,7 @@ impl Node {
         let entries = |own: Option<&CircuitKind>| -> Vec<Entry> {
             (own.into_iter().chain(others.iter().copied()))
                 .enumerate()
-                .flat_map(|(number, kind)| interp::constraint_entries(kind, number + usize::from(own.is_none())))
+                .flat_map(|(number, kind)| interp::program_entries(kind, number + usize::from(own.is_none())))
                 .collect()
         };
         let mut node = Self::build(log_inv_rate, entries(None));
@@ -1386,7 +1386,7 @@ impl Node {
             &mut specials,
             &seeds,
             None,
-            Some((&self.kinds, number, base)),
+            (&self.kinds, number, base, 0),
         );
         for (t, (&sum, link)) in sums.iter().zip(&chain).enumerate() {
             assert_eq!(sum, link.2, "table {t}: its constraints at the point, from its seed");
@@ -1467,7 +1467,12 @@ impl Node {
             &mut specials,
             &[],
             Some(&mut sources),
-            None,
+            (
+                &self.kinds,
+                number,
+                base,
+                base + TABLE_CHALLENGES + script.table_rounds as u64 - 1,
+            ),
         );
         // The rows the program derived are the tables'.
         for (t, (&value, read)) in program.rows.iter().zip(&rows_read).enumerate() {
@@ -2697,13 +2702,24 @@ impl Child {
                 &entries[17],
                 &id,
                 program_steps.clone(),
-                Some([base.clone(), &kind_base * kinds::section(Section::Constraints)]),
+                &[base.clone(), &kind_base * kinds::section(Section::Constraints)],
             ),
         );
         t.pull("child: constraints return", Program::returned(bus, false, &id));
         t.push(
             "child: flushes' leaves",
-            Program::call(bus, true, &entries[19], &id, leaf_steps.clone(), None),
+            Program::call(
+                bus,
+                true,
+                &entries[19],
+                &id,
+                leaf_steps.clone(),
+                &[
+                    base.clone(),
+                    &(&base * &table_rounds) * gpow(TABLE_CHALLENGES - 1),
+                    &kind_base * kinds::section(Section::Leaves),
+                ],
+            ),
         );
         t.pull("child: flushes' leaves return", Program::returned(bus, true, &id));
         // The child's structure columns at the point are units of that program too, each the evaluation the proof

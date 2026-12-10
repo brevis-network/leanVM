@@ -20,7 +20,7 @@ use verifier::circuit::{Expr, Structure, TableBuilder, TableKind, gpow};
 use super::{Bus, Trace};
 
 /// Fields of an entry.
-pub const FIELDS: usize = 4;
+pub const FIELDS: usize = 6;
 /// The log of the exponents a kind's entries keep to themselves, and of those a section of them does.
 const KIND_LOG: u32 = 44;
 const SECTION_LOG: u32 = 24;
@@ -30,6 +30,8 @@ const SECTION_LOG: u32 = 24;
 pub enum Section {
     /// The steps of the constraints' program.
     Constraints = 1,
+    /// The steps of the flushes' program.
+    Leaves = 2,
 }
 
 /// The exponent of the identifier of entry `at` of `section` of the kind of number `kind`.

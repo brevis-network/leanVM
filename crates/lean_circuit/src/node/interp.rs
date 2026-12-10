@@ -934,52 +934,74 @@ pub fn programs(kind: &CircuitKind) -> KindProgram {
     }
 }
 
-/// `g` to where a value is on the relay channel, past the child's base.
-///
-/// # Panics
-///
-/// On a coordinate of the table sumcheck's point, which is not at a place the kind sets.
-fn relative(value: Value) -> K {
-    gpow(match value {
-        Value::Evaluation(at) => super::EVALS + at as u64,
-        Value::Special(at) => super::EVALS - SPECIALS as u64 + at as u64,
-        Value::Published(number) => super::PUBLISHED + number as u64,
-        Value::Number(index) => super::NUMBERS + index as u64,
+/// `g` to where a value is on the relay channel, past the child's base, and whether it is a coordinate of the table
+/// sumcheck's point: that one is past the point's base, the identifier of the first bit's coordinate, which the
+/// later bits' come before.
+fn relative(value: Value) -> (K, bool) {
+    let past = |exponent: u64| (gpow(exponent), false);
+    match value {
+        Value::Evaluation(at) => past(super::EVALS + at as u64),
+        Value::Special(at) => past(super::EVALS - SPECIALS as u64 + at as u64),
+        Value::Published(number) => past(super::PUBLISHED + number as u64),
+        Value::Number(index) => past(super::NUMBERS + index as u64),
         Value::Sum { at_table, scan, above } => {
             let from = if at_table { super::TABLE_SCANS } else { super::SUFFIXES };
-            from + 2 * scan as u64 + u64::from(above)
+            past(from + 2 * scan as u64 + u64::from(above))
         }
-        Value::Coordinate(_) => panic!("a coordinate's place is the shape's"),
-    })
+        Value::Coordinate(bit) => (gpow(u64::MAX - bit as u64), true),
+    }
 }
 
-/// What a step of the constraints' program is as an entry of the node's kinds: where its two values are, past the
-/// child's base, the first's nowhere if it is the sum; the constant; and its flags, a bit each: whether the first
-/// value is the sum, whether the sum goes on from its value, whether the row hands the sum out, and whether it is a
-/// table's first.
-fn constraint_fields(step: &Step) -> [K; kinds::FIELDS] {
-    let first = match step.first {
-        First::Read(value) => relative(value),
-        First::Sum => K(0),
-        First::Leaf => panic!("a step of the constraints' program"),
+/// What a step of a program is as an entry of the node's kinds. Where its two values are, past their bases, the
+/// first's nowhere if it is a running value. The two constants. Where the row's leaf goes: past the child's base
+/// for one put on the relay channel, the flush's index for one handed to a flush as what its padding rows add.
+/// And its flags, a bit each: whether the first value is the sum; whether the sum goes on from its value; whether
+/// the row hands its value out; whether the first value is the leaf; whether the leaf goes on from its value;
+/// whether the leaf goes on the channel, must be zero, or goes to a flush; whether each value is a coordinate of
+/// the table sumcheck's point; and whether the row is a table's first. A step of the constraints' program, whose rows
+/// have no leaf, says nothing of one.
+fn step_fields(step: &Step, leaves: bool) -> [K; kinds::FIELDS] {
+    let ((first, first_coordinate), (second, second_coordinate)) = (
+        match step.first {
+            First::Read(value) => relative(value),
+            First::Sum | First::Leaf => (K(0), false),
+        },
+        relative(step.second),
+    );
+    let out = match step.ends {
+        Ends::Publish(number) => gpow(super::PUBLISHED + number as u64),
+        Ends::Padding(flush) => gpow(flush as u64),
+        _ => K(0),
     };
     let flags = [
         step.first == First::Sum,
         step.keep_sum,
-        step.ends == Ends::Table,
+        matches!(step.ends, Ends::Table | Ends::Flush),
+        step.first == First::Leaf,
+        leaves && step.keep_leaf,
+        matches!(step.ends, Ends::Publish(_)),
+        step.ends == Ends::Zero,
+        matches!(step.ends, Ends::Padding(_)),
+        first_coordinate,
+        second_coordinate,
         step.starts,
     ];
     let flags = (flags.iter().enumerate()).fold(0, |word, (bit, &flag)| word | u64::from(flag) << bit);
-    [first, relative(step.second), step.to_sum, K(flags)]
+    [first, second, step.to_sum, step.to_leaf, out, K(flags)]
 }
 
-/// The entries of the constraints' program of `kind`, the kind of number `number` among a node's.
-pub fn constraint_entries(kind: &CircuitKind, number: usize) -> Vec<Entry> {
-    (constraints(kind).iter().enumerate())
-        .map(|(at, step)| Entry {
-            at: kinds::exponent(number, Section::Constraints, at as u64),
-            fields: constraint_fields(step),
+/// The entries of the two programs of `kind`, the kind of number `number` among a node's: the constraints', and
+/// the flushes', its leaves' steps then those past them.
+pub fn program_entries(kind: &CircuitKind, number: usize) -> Vec<Entry> {
+    let section = |section: Section, steps: Vec<Step>| {
+        (steps.into_iter().enumerate()).map(move |(at, step)| Entry {
+            at: kinds::exponent(number, section, at as u64),
+            fields: step_fields(&step, section == Section::Leaves),
         })
+    };
+    let leaves = [flushes(kind), programs(kind).steps].concat();
+    section(Section::Constraints, constraints(kind))
+        .chain(section(Section::Leaves, leaves))
         .collect()
 }
 
@@ -1031,12 +1053,11 @@ pub struct Program {
     leaf: Option<LeafCells>,
     /// The constraints' table has whether the row is a table's first, where the sum is the table's seed.
     starts: Option<Expr>,
-    /// And it reads its step in the node's kinds: the child's base, where the step's entry is and how often it was
-    /// read, and where the entry says the row's two values are, past the base.
-    entry: Option<EntryCells>,
+    entry: EntryCells,
 }
 
-/// The cells a row reads its step's entry by.
+/// The cells a row reads its step's entry by, in the node's kinds: the child's base, where the step's entry is and
+/// how often it was read, and where the entry says the row's two values are, past their bases.
 #[derive(Clone, Debug)]
 struct EntryCells {
     base: Expr,
@@ -1044,6 +1065,20 @@ struct EntryCells {
     reads: Expr,
     first: Expr,
     second: Expr,
+    /// The flushes' table has more.
+    leaf: Option<LeafEntry>,
+}
+
+/// What a row of the flushes' table reads its step's entry by, past the constraints' rows' cells: the base of the
+/// table sumcheck's point; whether each of the row's values is a coordinate of it; each value's base, the child's or
+/// the point's; and where the entry says the row's leaf goes, with the base that is past.
+#[derive(Clone, Debug)]
+struct LeafEntry {
+    point: Expr,
+    coordinates: [Expr; 2],
+    from: [Expr; 2],
+    out: Expr,
+    out_base: Expr,
 }
 
 /// The cells of the second running value: its constant, whether the first value is it, whether it goes on from its
@@ -1145,17 +1180,56 @@ impl Program {
             }
         });
         let starts = (!leaves).then(|| t.boolean("starts"));
-        // The constraints' table reads its steps in the node's kinds: the entry's fields are the row's own cells,
-        // and its two values are where the entry says, past the child's base.
-        let entry = starts.as_ref().map(|starts| {
+        // The rows read their steps in the node's kinds: an entry's fields are the row's own cells, and the row's
+        // values are where the entry says, past the child's base. A row of the flushes' table can read a coordinate
+        // of the table sumcheck's point, which is past the point's base, and it says where its leaf goes.
+        let entry = {
             let [base, at, reads, first_at, second_at] =
                 ["base", "entry at", "entry reads", "first at", "second at"].map(|name| t.committed(name));
-            t.constrain(&(&(&base * &first_at) + &first_id));
-            t.constrain(&(&(&base * &second_at) + &second_id));
-            let flags = [&fold, &keep_sum, &hands, starts];
-            let flags =
-                (flags.iter().enumerate()).fold(Expr::zero(), |word, (bit, &flag)| &word + &(flag * K(1 << bit)));
-            let fields = [first_at.clone(), second_at.clone(), to_sum.clone(), flags];
+            let mut flags = vec![(0, fold.clone()), (1, keep_sum.clone()), (2, hands.clone())];
+            flags.extend(starts.iter().map(|starts| (10, starts.clone())));
+            let mut fields = vec![first_at.clone(), second_at.clone(), to_sum.clone()];
+            let more = match &leaf {
+                None => {
+                    t.constrain(&(&(&base * &first_at) + &first_id));
+                    t.constrain(&(&(&base * &second_at) + &second_id));
+                    fields.extend([Expr::zero(), Expr::zero()]);
+                    None
+                }
+                Some(l) => {
+                    let [point, out, out_base] = ["point", "out at", "out base"].map(|name| t.committed(name));
+                    let coordinates = ["first is a coordinate", "second is a coordinate"].map(|name| t.boolean(name));
+                    let from = ["first from", "second from"].map(|name| t.committed(name));
+                    for ((from, is), (place, id)) in
+                        (from.iter().zip(&coordinates)).zip([(&first_at, &first_id), (&second_at, &second_id)])
+                    {
+                        t.constrain(&(&(from + &base) + &(is * &(&point + &base))));
+                        t.constrain(&(&(from * place) + id));
+                    }
+                    // A leaf on the channel goes past the child's base; one handed to a flush goes by the flush's
+                    // index.
+                    t.constrain(&(&(&out_base + &(&base * &l.publishes)) + &l.pads));
+                    t.constrain(&(&(&out_base * &out) + &l.out_id));
+                    flags.extend([
+                        (3, l.fold.clone()),
+                        (4, l.keep.clone()),
+                        (5, l.publishes.clone()),
+                        (6, l.zero.clone()),
+                        (7, l.pads.clone()),
+                        (8, coordinates[0].clone()),
+                        (9, coordinates[1].clone()),
+                    ]);
+                    fields.extend([l.to_leaf.clone(), out.clone()]);
+                    Some(LeafEntry {
+                        point,
+                        coordinates,
+                        from,
+                        out,
+                        out_base,
+                    })
+                }
+            };
+            fields.push((flags.iter()).fold(Expr::zero(), |word, (bit, flag)| &word + &(flag * K(1 << bit))));
             t.pull("program: step", Kinds::read(bus, &at, reads.clone(), &fields));
             t.push("program: step back", Kinds::read(bus, &at, &reads * gpow(1), &fields));
             EntryCells {
@@ -1164,8 +1238,9 @@ impl Program {
                 reads,
                 first: first_at,
                 second: second_at,
+                leaf: more,
             }
-        });
+        };
         let folds = leaf.as_ref().map_or(fold.clone(), |l| &fold + &l.fold);
         t.constrain(&(&(&fetch + &act) + &folds));
         for unread in [&first_reads, &first_id] {
@@ -1188,10 +1263,11 @@ impl Program {
                 vec![c(wire), id, ret.clone(), cnt, act.clone(), index],
                 sum.coords().to_vec(),
                 leaf.map_or(Vec::new(), |l| l.coords().to_vec()),
-                // The child's base, and the entry of the row's step: the next row's is the one after.
-                entry
-                    .as_ref()
-                    .map_or(Vec::new(), |e| vec![e.base.clone(), &e.at * gpow(step)]),
+                // The child's base and, in the flushes' table, the point's; and the entry of the row's step: the
+                // next row's is the one after.
+                vec![entry.base.clone()],
+                entry.leaf.iter().map(|l| l.point.clone()).collect(),
+                vec![&entry.at * gpow(step)],
             ]
             .concat()
         };
@@ -1325,11 +1401,12 @@ impl Program {
     }
 
     /// The tuple that calls the constraints' table, or with `leaves` the flushes', at row `entry` for the caller
-    /// `ret`, over `count` steps. The constraints' rows take the child's base and the identifier of its kind's first
-    /// step among the node's kinds, `step`.
-    pub fn call(bus: &Bus, leaves: bool, entry: &Expr, ret: &Expr, count: Expr, step: Option<[Expr; 2]>) -> Vec<Expr> {
+    /// `ret`, over `count` steps. The rows take `bases`: the child's base; for the flushes' table, the base of the
+    /// table sumcheck's point, the identifier of its first bit's coordinate; and the identifier of the program's
+    /// first step among the node's kinds.
+    pub fn call(bus: &Bus, leaves: bool, entry: &Expr, ret: &Expr, count: Expr, bases: &[Expr]) -> Vec<Expr> {
         let (wire, values) = if leaves { (bus.cf_wire, 4) } else { (bus.cn_wire, 2) };
-        assert_eq!(step.is_some(), !leaves, "the constraints' rows read their steps");
+        assert_eq!(bases.len(), if leaves { 3 } else { 2 }, "the bases the rows take");
         [
             vec![
                 Expr::constant(wire),
@@ -1340,7 +1417,7 @@ impl Program {
                 Expr::one(),
             ],
             vec![Expr::zero(); values],
-            step.map_or(Vec::new(), |step| step.to_vec()),
+            bases.to_vec(),
         ]
         .concat()
     }
@@ -1389,8 +1466,9 @@ impl Program {
 
     /// Walk a child's program for the caller `ret`: `evaluations` are the child's on the relay channel, `specials`
     /// the values beside them, `seeds` each table's seed, for the constraints' program, and `sources` what the
-    /// structure columns' units read, for the flushes'. The constraints' rows read their steps in `entries`, the
-    /// node's kinds, as the kind of that number, and the child's base is `g` to that exponent.
+    /// structure columns' units read, for the flushes'. The rows read their steps in `entries`, the node's kinds, as
+    /// the kind of that number; the child's base is `g` to the first exponent, and the base of the table sumcheck's
+    /// point `g` to the second.
     /// Returns what the rows hand out: each table's sum, or each flush's leaf.
     ///
     /// # Panics
@@ -1407,7 +1485,7 @@ impl Program {
         specials: &mut Relay,
         seeds: &[E],
         mut sources: Option<&mut Sources>,
-        entries: Option<(&Kinds, usize, u64)>,
+        entries: (&Kinds, usize, u64, u64),
     ) -> Vec<E> {
         let mut handed = Vec::new();
         let mut units = 0u64;
@@ -1490,19 +1568,39 @@ impl Program {
             let (id, reads, second) = read(step.second, &mut sources);
             row.set(&self.second_id, id);
             row.set(&self.second_reads, reads);
-            if let (Some(cells), Some((kinds, number, base))) = (&self.entry, entries) {
-                let at = kinds::exponent(number, Section::Constraints, i as u64);
-                let (at, reads, fields) = kinds.take(trace, at);
-                assert_eq!(
-                    fields,
-                    constraint_fields(step),
-                    "step {i}: its entry in the node's kinds"
-                );
-                row.set(&cells.base, gpow(base).0);
-                row.set(&cells.at, at);
-                row.set(&cells.reads, reads);
-                row.set(&cells.first, fields[0].0);
-                row.set(&cells.second, fields[1].0);
+            let (kinds, number, base, point) = entries;
+            let section = if self.leaf.is_some() {
+                Section::Leaves
+            } else {
+                Section::Constraints
+            };
+            let (at, reads, fields) = kinds.take(trace, kinds::exponent(number, section, i as u64));
+            assert_eq!(
+                fields,
+                step_fields(step, self.leaf.is_some()),
+                "step {i}: its entry in the node's kinds"
+            );
+            let cells = &self.entry;
+            row.set(&cells.base, gpow(base).0);
+            row.set(&cells.at, at);
+            row.set(&cells.reads, reads);
+            row.set(&cells.first, fields[0].0);
+            row.set(&cells.second, fields[1].0);
+            if let Some(more) = &cells.leaf {
+                row.set(&more.point, gpow(point).0);
+                let flags = fields[5].0;
+                for (which, bit) in [8, 9].into_iter().enumerate() {
+                    let is = flags >> bit & 1;
+                    row.set(&more.coordinates[which], is);
+                    row.set(&more.from[which], gpow(if is == 1 { point } else { base }).0);
+                }
+                row.set(&more.out, fields[4].0);
+                let out_base = match step.ends {
+                    Ends::Publish(_) => gpow(base).0,
+                    Ends::Padding(_) => 1,
+                    _ => 0,
+                };
+                row.set(&more.out_base, out_base);
             }
             let product = first * second;
             row.set_ext(&self.first, first);
