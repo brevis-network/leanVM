@@ -5098,3 +5098,53 @@ impl Statement {
         bytes_of([out[0], out[1], out[2], out[3]])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::programs::xmss::XmssCircuit;
+
+    /// A walk that adds something else than its shape's did: the children are walked again, one after another.
+    #[test]
+    fn a_walk_off_its_shape_is_walked_again() {
+        let signers = aggregation::signers_cache::get_signers::<lean_vm_core::StableProver>(2)[..2].to_vec();
+        let xmss = XmssCircuit::new(2);
+        let (witness, public) = xmss.witness(&signers);
+        let iv = xmss.kind.iv();
+        let (proof, _) = crate::prove_kind(iv, &[2], &xmss.circuit, &witness, &public, 2).expect("the leaf proves");
+        let claims = XmssCircuit::claims(&signers);
+        let child = ChildProof {
+            kind: &xmss.kind,
+            iv,
+            public_input: public,
+            proof: &proof,
+            claims: [&claims, &[]],
+            deferred: None,
+        };
+        let node = Node::new(&[&xmss.kind]);
+        let first = node.instance(&[child, child]);
+        // What the node remembers of the shape, made wrong: the walks side by side start at the wrong rows.
+        for added in node.shapes.lock().expect("the shapes").values_mut() {
+            let mut wrong = (**added).clone();
+            wrong.rows[node.child.table] += 1;
+            *added = std::sync::Arc::new(wrong);
+        }
+        assert!(
+            node.walks(&[child, child], &natives_of(&[child, child]), true)
+                .is_none(),
+            "walks side by side from the wrong rows"
+        );
+        let again = node.instance(&[child, child]);
+        assert_eq!((again.public, &again.params), (first.public, &first.params));
+        crate::check(&again.circuit, &again.witness, &again.public).expect("walked again, one after another");
+    }
+
+    /// The native verifier on each child.
+    fn natives_of(children: &[ChildProof]) -> Vec<Native> {
+        (children.iter())
+            .map(|child| {
+                read_kind(child.kind, child.iv, &child.public_input, child.proof).expect("the child's proof verifies")
+            })
+            .collect()
+    }
+}

@@ -25,13 +25,19 @@ fn leaf(n: usize) -> Leaf {
 
 /// The leaf over the signers of a range.
 fn leaf_of(signers: std::ops::Range<usize>) -> Leaf {
+    leaf_at(signers, 2)
+}
+
+/// The leaf over the signers of a range, its proof at rate `2^-log_inv_rate`.
+fn leaf_at(signers: std::ops::Range<usize>, log_inv_rate: usize) -> Leaf {
     let n = signers.len();
     let signers = aggregation::signers_cache::get_signers::<StableProver>(signers.end)[signers].to_vec();
     let xmss = XmssCircuit::new(n);
     let (witness, public) = xmss.witness(&signers);
     let kind_iv = xmss.kind.iv();
     let params = [n as u64];
-    let (proof, _) = prove_kind(kind_iv, &params, &xmss.circuit, &witness, &public, 2).expect("the leaf proves");
+    let (proof, _) =
+        prove_kind(kind_iv, &params, &xmss.circuit, &witness, &public, log_inv_rate).expect("the leaf proves");
     verify_kind(&xmss.kind, kind_iv, &public, &proof).expect("the leaf verifies");
     Leaf {
         kind: xmss.kind.clone(),
@@ -320,6 +326,124 @@ fn one_key_walks_a_tree() {
             .is_err(),
         "the claim at another point"
     );
+}
+
+/// One node takes children at every rate the verifier admits, its own proofs among them.
+#[test]
+fn one_node_walks_children_at_every_rate() {
+    let node = Node::new(&[&XmssCircuit::kind()]);
+    let leaves: Vec<Leaf> = (1..=4).map(|log_inv_rate| leaf_at(0..2, log_inv_rate)).collect();
+    let children: Vec<ChildProof> = leaves.iter().map(Leaf::child).collect();
+    let below = node.instance(&children);
+    if let Err(errors) = check(&below.circuit, &below.witness, &below.public) {
+        panic!("leaves at four rates: {}", report(&errors));
+    }
+    // The node's own proof, at a rate no leaf of the tests has but these.
+    for log_inv_rate in [3, 4] {
+        let (proof, _) = prove_kind(
+            node.kind.iv(),
+            &below.params,
+            &below.circuit,
+            &below.witness,
+            &below.public,
+            log_inv_rate,
+        )
+        .expect("the node proves");
+        let deferred = (&below.deferred.0[..], below.deferred.1);
+        node.verify([&below.claims[0], &[]], deferred, &proof)
+            .expect("the node verifies on its claims");
+        let child = ChildProof {
+            kind: &node.kind,
+            iv: node.kind.iv(),
+            public_input: below.public,
+            proof: &proof,
+            claims: [&below.claims[0], &below.claims[1]],
+            deferred: Some(deferred),
+        };
+        let above = node.instance(&[child]);
+        if let Err(errors) = check(&above.circuit, &above.witness, &above.public) {
+            panic!("a node's proof at rate 1/{}: {}", 1 << log_inv_rate, report(&errors));
+        }
+    }
+}
+
+/// A node's proof over a leaf, and what a node above needs of it.
+fn node_over_a_leaf(node: &Node) -> (lean_circuit::node::NodeInstance, Vec<u8>) {
+    let leaf = leaf(2);
+    let below = node.instance(&[leaf.child()]);
+    let (proof, _) = prove_kind(
+        node.kind.iv(),
+        &below.params,
+        &below.circuit,
+        &below.witness,
+        &below.public,
+        1,
+    )
+    .expect("the node proves");
+    (below, proof)
+}
+
+/// A child of the node's kind comes with the claim it states on its table of kinds.
+#[test]
+#[should_panic(expected = "a claim on the table of kinds")]
+fn a_child_of_the_nodes_kind_brings_its_claim() {
+    let node = Node::new(&[&XmssCircuit::kind()]);
+    let (below, proof) = node_over_a_leaf(&node);
+    let child = ChildProof {
+        kind: &node.kind,
+        iv: node.kind.iv(),
+        public_input: below.public,
+        proof: &proof,
+        claims: [&below.claims[0], &below.claims[1]],
+        deferred: None,
+    };
+    node.instance(&[child]);
+}
+
+/// The claim a child of the node's kind comes with is the one its public input leads with.
+#[test]
+#[should_panic(expected = "the child's public input, of the claims it states")]
+fn a_child_of_the_nodes_kind_brings_the_claim_it_states() {
+    let node = Node::new(&[&XmssCircuit::kind()]);
+    let (below, proof) = node_over_a_leaf(&node);
+    let child = ChildProof {
+        kind: &node.kind,
+        iv: node.kind.iv(),
+        public_input: below.public,
+        proof: &proof,
+        claims: [&below.claims[0], &below.claims[1]],
+        deferred: Some((&below.deferred.0, below.deferred.1 + verifier::E::ONE)),
+    };
+    node.instance(&[child]);
+}
+
+/// The claims a child comes with are the ones its public input is of.
+#[test]
+#[should_panic(expected = "the child's public input, of the claims it states")]
+fn a_child_brings_the_claims_it_states() {
+    let node = Node::new(&[&XmssCircuit::kind()]);
+    let leaf = leaf(2);
+    let mut claims = leaf.claims.clone();
+    claims[1][3] ^= 1;
+    let child = ChildProof {
+        claims: [&claims, &[]],
+        ..leaf.child()
+    };
+    node.instance(&[child]);
+}
+
+/// A kind with a registered column is none a node takes: no program checks such a column's values.
+#[test]
+#[should_panic(expected = "a kind with a registered column")]
+fn a_kind_with_a_registered_column_is_refused() {
+    use verifier::circuit::{ColumnKind, Recipe, Structure};
+    let mut kind = XmssCircuit::kind();
+    let mut constants = Recipe::constant(verifier::K(0));
+    constants.registered = Structure::registered(vec![1]).registered;
+    let table = &mut kind.tables[0];
+    table.columns.push(ColumnKind::Structure(constants));
+    table.names.push("constants".into());
+    Node::new(&[&kind]);
 }
 
 /// A read under a count of zero takes and puts back one tuple: the bus cannot tell it from no read, and the row
