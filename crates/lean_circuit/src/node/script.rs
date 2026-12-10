@@ -1,8 +1,7 @@
 //! The script of a child's proof past its bus's GKR: what each phase reads, by the child's shape.
 //!
 //! The witness walks a proof by it. What it holds of the child's kind the node's rows read among the node's kinds,
-//! and what it holds of the child's shape they derive from the proof's parameters; a WHIR level's query count, word
-//! count and domain are free values of the level's row.
+//! and what it holds of the child's shape they derive from the proof's parameters.
 
 use keccak256::STATE_LANES;
 use verifier::circuit::{Circuit, CircuitLayout, Column};

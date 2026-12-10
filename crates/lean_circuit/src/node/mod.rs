@@ -12,12 +12,13 @@
 //! child it verified states.
 //!
 //! What a step takes of the child's kind, its programs, its tables, its flushes, its columns and its counts, the
-//! rows read among the node's kinds, a table of constants; the child's tables' rows are counts of its parameters,
-//! the first scalars of its transcript; and a child of another kind starts its transcript from that kind's IV.
+//! rows read among the node's kinds, a table of constants, where WHIR's configuration is too; the child's tables'
+//! rows are counts of its parameters, the first scalars of its transcript; and a child of another kind starts its
+//! transcript from that kind's IV.
 //!
-//! **It is not a sound verifier yet.** These are free values still: a WHIR level's query count, word count and
-//! domain, which the stack's size and the rate set; the zero words a level-0 leaf leads with; and, of a child of the
-//! node's own kind, the IV its transcript starts from and the evaluations of its table of kinds' constant columns.
+//! **It is not a sound verifier of its own kind yet.** Of a child of the node's own kind these are free values
+//! still: the IV its transcript starts from, and the evaluations of its table of kinds' constant columns.
+//! Of any child, the node does not check the zero words a level-0 leaf leads with.
 //!
 //! The node is one kind of circuit: its parameters are its tables' rows, and one key takes children of every size.
 
@@ -800,6 +801,7 @@ impl Node {
                     ]
                     .concat()
                 })
+                .chain(whir::level_entries())
                 .collect()
         };
         let mut node = Self::build(log_inv_rate, entries(None));
@@ -2135,6 +2137,7 @@ impl Node {
             &mut relay,
             read.whir_weight,
             id,
+            (&self.kinds, self.log_inv_rate, layout.stack_log),
         );
         self.whir.close(trace, &relay, &script.levels, first_level);
         self.evals.close(trace, &evaluations, first_evaluation);
@@ -3473,7 +3476,7 @@ impl Child {
             "child: ring weight",
             RingWeight::call(bus, &entries[15], &id, base.clone(), &short * slots),
         );
-        // WHIR, from the commitment's root: as many levels as the row says.
+        // WHIR, from the commitment's root: as many levels as its configuration has, which the levels' rows read.
         t.push(
             "child: whir",
             [
@@ -3501,7 +3504,13 @@ impl Child {
         // The levels add the weights their claims leave to the stacked claims'.
         t.push(
             "child: whir weight",
-            [vec![c(bus.lv_side), entries[6].clone()], whir_weight.coords().to_vec()].concat(),
+            [
+                vec![c(bus.lv_side), entries[6].clone()],
+                whir_weight.coords().to_vec(),
+                // The first level's entry of WHIR's configuration, at the kind's rate and the child's stack.
+                vec![&stack * gpow(kinds::level(log_inv_rate, 0, 1))],
+            ]
+            .concat(),
         );
         t.pull(
             "child: whir return",

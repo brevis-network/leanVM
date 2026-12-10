@@ -11,6 +11,9 @@
 //!
 //! The table's rows are a constant, an entry each, whatever children the node has: the data of every kind is in
 //! every node's proof.
+//!
+//! WHIR's configuration is in the table too, an entry a level of every rate and stack the verifier admits: it is no
+//! kind's, and its identifiers are below every kind's.
 
 use std::collections::BTreeMap;
 
@@ -58,6 +61,15 @@ pub const fn base(kind: usize) -> u64 {
 pub fn section(section: Section) -> K {
     gpow((section as u64) << SECTION_LOG)
 }
+
+/// The exponent of the identifier of the entry of WHIR's level `level`, at rate `2^-log_inv_rate` over a stack of
+/// `2^stack_log` words: below every kind's base. The next level's is `LEVEL_STEP` on.
+pub const fn level(log_inv_rate: usize, level: usize, stack_log: usize) -> u64 {
+    (1 << (KIND_LOG - 1)) + ((log_inv_rate as u64) << 16) + level as u64 * LEVEL_STEP + stack_log as u64
+}
+
+/// The exponents between a level's entry and the next level's.
+pub const LEVEL_STEP: u64 = 1 << 8;
 
 /// An entry: the exponent of its identifier, and its fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

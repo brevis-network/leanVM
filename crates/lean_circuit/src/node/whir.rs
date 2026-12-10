@@ -18,8 +18,12 @@
 //! A level's challenges, its high part, `lambda` and the running sum ride beside the rows' states, from the level
 //! row down the bit rows to each one's queries and back.
 //!
-//! Not checked yet: the zero words a level-0 leaf leads with, for the lanes the commitment leaves out. Nor are a
-//! level's query count, word count and domain: they are free values of the level row.
+//! A level's query count, the queries a challenge gives, the bits of a query, the variables its folds leave and
+//! whether it is the last are WHIR's configuration at the child's rate and stack: the level's row reads them among
+//! the node's kinds, by the rate, the stack and the level.
+//!
+//! Not checked: the zero words a level-0 leaf leads with, for the lanes the commitment leaves out. No claim but the
+//! out-of-domain one weighs those lanes.
 
 use keccak256::STATE_LANES;
 use verifier::circuit::{
@@ -30,6 +34,7 @@ use verifier::{E, K, MerklePath};
 
 use super::eq::EqProducts;
 use super::ext::{Ext, Row, assert_eq, define};
+use super::kinds::{self, Entry, Kinds};
 use super::rounds::Plain;
 use super::script::LevelScript;
 use super::transcript::{Grind, Sponge, Tr};
@@ -122,6 +127,9 @@ pub struct Levels {
     entries: [Expr; 4],
     folds: Expr,
     claim_folded: Ext,
+    /// The level's entry among the node's kinds, and the count the row reads it under.
+    key: Expr,
+    key_reads: Expr,
     /// The folds' challenges, `alpha` then `beta`, by how many folds follow.
     challenges: [[Ext; 2]; FOLDS[1]],
     after_folds: [Expr; 2],
@@ -399,6 +407,45 @@ fn side(
     tuples
 }
 
+/// The fields of a level's entry: `g` to its queries, to the queries a challenge gives, to the bits of a query and to
+/// the variables its folds leave, and whether it is the last level.
+fn level_fields(queries: usize, depth: usize, mu: usize, last: bool) -> [K; kinds::FIELDS] {
+    [
+        gpow(queries as u64),
+        gpow((WORD / depth) as u64),
+        gpow(depth as u64),
+        gpow(mu as u64),
+        K(u64::from(last)),
+        K(0),
+    ]
+}
+
+/// WHIR's configuration as entries of the node's kinds: one a level, of every rate and stack the verifier admits.
+///
+/// # Panics
+///
+/// If the verifier has no configuration for a rate and a stack it admits.
+pub fn level_entries() -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for log_inv_rate in verifier::MIN_LOG_INV_RATE..=verifier::MAX_LOG_INV_RATE {
+        for stack_log in verifier::MIN_STACKED_LOG..=verifier::MAX_STACKED_LOG {
+            let Ok(config) = verifier::derive_config(stack_log, log_inv_rate) else {
+                panic!("a configuration for every admitted shape");
+            };
+            let last = config.folds.len() - 1;
+            let mut mu = stack_log;
+            for (level, (&fold, &rate)) in config.folds.iter().zip(&config.log_inv_rates).enumerate() {
+                mu -= fold;
+                entries.push(Entry {
+                    at: kinds::level(log_inv_rate, level, stack_log),
+                    fields: level_fields(config.queries[level], mu + rate, mu, level == last),
+                });
+            }
+        }
+    }
+    entries
+}
+
 /// A challenge a level's queries are cut from, as the transcript gave it.
 #[derive(Clone, Copy, Debug)]
 struct Sample {
@@ -470,6 +517,7 @@ impl Whir {
         relay: &mut Relay,
         stacked: E,
         ret: u64,
+        (config, log_inv_rate, stack_log): (&Kinds, usize, usize),
     ) -> usize {
         assert_eq!(script.len(), openings.len(), "an opening a level");
         let lv = &self.levels;
@@ -596,6 +644,14 @@ impl Whir {
             row.set(&lv.per_word, gpow(per_word as u64).0);
             row.set(&lv.depth, gpow(l.depth as u64).0);
             row.set(&lv.mu, gpow(l.mu as u64).0);
+            let (key, key_reads, fields) = config.take(trace, kinds::level(log_inv_rate, level, stack_log));
+            assert_eq!(
+                fields,
+                level_fields(l.count, l.depth, l.mu, !l.root),
+                "the level's configuration"
+            );
+            row.set(&lv.key, key);
+            row.set(&lv.key_reads, key_reads);
             row.set(&lv.entries[2], gpow(trace.len(self.bits.table) as u64).0);
             assert_eq!(paths.len(), l.count, "a path a query");
             let samples: Vec<Sample> = (0..l.samples)
@@ -1171,6 +1227,7 @@ impl Levels {
             "sid queries",
         ]
         .map(|name| t.committed(name));
+        let [key, key_reads] = ["key", "key reads"].map(|name| t.committed(name));
         let root: [Expr; DIGEST] = t.committed_array("root");
         let [first, cont, last] = ["first", "cont", "last"].map(|name| t.boolean(name));
         let claim = Ext::committed(&mut t, "claim");
@@ -1352,7 +1409,30 @@ impl Levels {
         );
         t.pull(
             "whir level: weights",
-            [vec![c(bus.lv_side), id.clone()], glued.coords().to_vec()].concat(),
+            [
+                vec![c(bus.lv_side), id.clone()],
+                glued.coords().to_vec(),
+                vec![key.clone()],
+            ]
+            .concat(),
+        );
+        // The level's configuration, its entry among the node's kinds: what the row holds of it is what the entry
+        // says. Whether the level is the last is the entry's too, so the levels are as many as the configuration has.
+        let configuration = [
+            queries.clone(),
+            per_word.clone(),
+            depth.clone(),
+            mu.clone(),
+            last.clone(),
+            Expr::zero(),
+        ];
+        t.pull(
+            "whir level: configuration",
+            Kinds::read(bus, &key, key_reads.clone(), &configuration),
+        );
+        t.push(
+            "whir level: configuration back",
+            Kinds::read(bus, &key, &key_reads * gpow(1), &configuration),
         );
         // The row is where the last point's coordinates it holds are from: each goes on the relay channel under no
         // count, and comes back under the count its readers left.
@@ -1615,7 +1695,12 @@ impl Levels {
         t.flush(
             Direction::Push,
             "whir level: next weights".into(),
-            [vec![c(bus.lv_side), next_id], glued_next.coords().to_vec()].concat(),
+            [
+                vec![c(bus.lv_side), next_id],
+                glued_next.coords().to_vec(),
+                vec![&key * gpow(kinds::LEVEL_STEP)],
+            ]
+            .concat(),
             Some(&cont),
         );
         t.flush(
@@ -1641,6 +1726,8 @@ impl Levels {
             entries,
             folds,
             claim_folded,
+            key,
+            key_reads,
             challenges,
             after_folds,
             poly,
