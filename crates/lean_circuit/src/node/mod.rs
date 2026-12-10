@@ -988,6 +988,14 @@ impl Node {
         let circuit = &circuit;
         let layout = CircuitLayout::new(circuit).expect("a verified circuit has a layout");
         let (stack_log, depth) = (layout.stack_log, bus_depth(circuit));
+        // The programs past the flushes' leaves: the structure columns at the point, what the padding rows add, and
+        // the tables' rows from the child's numbers, the parameters and those the rows' program binds to them.
+        let structures = interp::structures(circuit);
+        let paddings = interp::paddings(circuit, structures.published);
+        let counts = interp::counts(child.kind, paddings.published);
+        let numbers: Vec<u64> = (params.iter().copied())
+            .chain(counts.derived.iter().map(|number| number.eval(&params)))
+            .collect();
         let mut scalars = read.scalars.iter().copied();
         let mut next = || scalars.next().expect("a scalar the native verifier read");
         let id = gpow(z as u64).0;
@@ -1023,19 +1031,19 @@ impl Node {
         // The parameters the proof leads with: the first of the child's numbers.
         let first_number = trace.len(self.numbers.table);
         row.set(&c.entries[27], gpow(first_number as u64).0);
-        let numbers = self.numbers.walk(
+        row.set(&c.params, gpow(params.len() as u64).0);
+        row.set(&c.numbers, gpow(numbers.len() as u64).0);
+        let mut numbers = self.numbers.walk(
             tr,
             grind,
             trace,
             &mut sponge,
             &mut next,
             id,
-            &params,
+            &numbers,
             params.len(),
             base + NUMBERS,
         );
-        row.set(&c.params, gpow(params.len() as u64).0);
-        row.set(&c.numbers, gpow(params.len() as u64).0);
         row.set(&c.first, sponge.sid());
 
         // The rate, the root, the out-of-domain point under its grind, and the value there.
@@ -1323,7 +1331,6 @@ impl Node {
         }
         // The flushes' leaves, then the child's structure columns at the point, which read the products of powers of
         // `g` up to their tables' heights and must be the evaluations the proof gave.
-        let structures = interp::structures(circuit);
         row.set(&c.entries[23], gpow(trace.len(self.tails.table) as u64).0);
         let (mut products, first_products) = self.tails.walk(
             trace,
@@ -1339,7 +1346,6 @@ impl Node {
         );
         // Then what the blocks' padding rows add: each table's rows less one and height go on the relay channel, the
         // scans read them and the bus's point, and the program's units read the scans' sums.
-        let paddings = interp::paddings(circuit, structures.published);
         let mut on_channel = Relay::new(
             base + SHAPES,
             (shapes.iter())
@@ -1357,7 +1363,20 @@ impl Node {
             &c.scans,
             gpow(paddings.scans.iter().map(|scan| scan.factors.len() as u64).sum()).0,
         );
-        let steps = [interp::flushes(circuit), structures.steps, paddings.steps].concat();
+        // Then the tables' rows, as powers of `g`: a table's row of the shape reads its own, a number's power or a
+        // value the program puts on the channel.
+        let mut published = Relay::new(base + PUBLISHED, vec![E::ZERO; counts.published]);
+        let rows_read: Vec<(u64, u64, E)> = (counts.rows.iter().zip(&shapes))
+            .map(|(&value, shape)| {
+                let (at, reads, _) = match value {
+                    interp::Value::Number(index) => numbers.read(index),
+                    interp::Value::Published(number) => published.read(number),
+                    _ => unreachable!("a table's rows are a number's power or one the program puts on the channel"),
+                };
+                (at, reads, E::from(gpow(shape.rows)))
+            })
+            .collect();
+        let steps = [interp::flushes(circuit), structures.steps, paddings.steps, counts.steps].concat();
         row.set(&c.leaf_program, gpow(steps.len() as u64).0);
         row.set(&c.entries[19], gpow(trace.len(self.leaves.table) as u64).0);
         let mut sources = interp::Sources {
@@ -1365,7 +1384,8 @@ impl Node {
             rounds: script.table_rounds,
             products: &mut products,
             scans: &mut scans,
-            published: Relay::new(base + PUBLISHED, vec![E::ZERO; paddings.published]),
+            numbers: &mut numbers,
+            published,
             paddings: Vec::new(),
         };
         let handed = self.leaves.walk(
@@ -1377,6 +1397,15 @@ impl Node {
             &[],
             Some(&mut sources),
         );
+        // The rows the program derived are the tables'.
+        for (t, (&value, read)) in counts.rows.iter().zip(&rows_read).enumerate() {
+            let derived = match value {
+                interp::Value::Number(index) => sources.numbers.values[index],
+                interp::Value::Published(number) => sources.published.values[number],
+                _ => unreachable!("a table's rows are a number's power or one the program puts on the channel"),
+            };
+            assert_eq!(derived, read.2, "table {t}: its rows, from the child's numbers");
+        }
         // What the program hands a flush is the native verifier's sum; where it has no unit, that sum is zero.
         let mut handed_paddings = vec![None; native_leaves.len()];
         for (flush, padding) in std::mem::take(&mut sources.paddings) {
@@ -1518,6 +1547,7 @@ impl Node {
             &table_nodes,
             &stack_nodes,
             &on_channel,
+            &rows_read,
             &mut by_height,
             &mut || specials.read(interp::XI),
         );

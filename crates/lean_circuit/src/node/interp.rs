@@ -27,12 +27,20 @@
 //! sum over the padding rows is each monomial's sum there, which the rows of another table scan, under `beta` and
 //! the bus's weights. A flush's unit sums those and hands the sum to the flush's row.
 //!
+//! And a fifth: the child's tables' rows, from its numbers. A table's rows are a count of the kind's parameters,
+//! and the node counts in powers of `g`: a sum of counts is a product of their powers, a count times a constant a
+//! power of its power, each multiplication a unit that puts its product on the relay channel. A quotient by a
+//! constant is a number the prover gives, with its remainder, which a unit that must end in zero binds.
+//!
 //! Not sound yet: the program, which is the child's kind's, is free values here. It is to be the table's structure
 //! columns, whose claims a parent defers.
 
 use std::collections::BTreeMap;
 
-use verifier::circuit::{Circuit, Column, Count, Direction, Expr, Monomial, Structure, TableBuilder, TableKind, gpow};
+use verifier::circuit::{
+    Circuit, CircuitKind, Column, Count, Direction, Expr, Monomial, PARAM_BITS, Structure, TableBuilder, TableKind,
+    gpow,
+};
 use verifier::layout::BUS_BITS;
 use verifier::{E, K};
 
@@ -53,7 +61,7 @@ const fn weight(j: usize) -> usize {
 }
 
 /// A value a row reads on the relay channel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {
     /// The evaluation of that index among the child's.
     Evaluation(usize),
@@ -67,6 +75,8 @@ pub enum Value {
     Product(usize, usize),
     /// A scan's sum over a table's padding rows, by its number among the scans.
     Scan(usize),
+    /// `g` to a number of the child's shape, by its index among the child's numbers.
+    Number(usize),
 }
 
 /// What a row multiplies first.
@@ -339,10 +349,6 @@ pub fn structures(circuit: &Circuit) -> Structures {
         published += 1;
         Value::Published(published - 1)
     };
-    let onto_leaf = |first: Value, second: Value, constant: K| Step {
-        to_leaf: constant,
-        ..Step::new(First::Read(first), second)
-    };
     // A factor at the point, `a (1 + r_k) + b r_k`: the coordinate, one more than it, or a value of its own.
     let mut complements: BTreeMap<usize, Value> = BTreeMap::new();
     let mut factors: BTreeMap<(usize, (u64, u64)), Value> = BTreeMap::new();
@@ -571,15 +577,214 @@ pub fn paddings(circuit: &Circuit, published: usize) -> Paddings {
     }
 }
 
+/// A number of a child's shape past its parameters, which the prover gives and the rows' program binds: the
+/// quotient of a count by a constant, the remainder, or what the remainder lacks to the constant less one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Derived {
+    Quotient(Count, u64),
+    Remainder(Count, u64),
+    Slack(Count, u64),
+}
+
+impl Derived {
+    /// Its value at `params`.
+    ///
+    /// # Panics
+    ///
+    /// If the count has no value there.
+    pub fn eval(&self, params: &[u64]) -> u64 {
+        let (Self::Quotient(count, c) | Self::Remainder(count, c) | Self::Slack(count, c)) = self;
+        let value = count.eval(params).expect("a count of the kind's parameters");
+        match self {
+            Self::Quotient(..) => value / c,
+            Self::Remainder(..) => value % c,
+            Self::Slack(..) => c - 1 - value % c,
+        }
+    }
+}
+
+/// The program of a kind's tables' rows, and the numbers it reads.
+pub struct Counts {
+    pub steps: Vec<Step>,
+    /// The child's numbers past its parameters.
+    pub derived: Vec<Derived>,
+    /// Where `g` to each table's rows is on the relay channel.
+    pub rows: Vec<Value>,
+    /// How many values the program puts on the relay channel, those before it counted.
+    pub published: usize,
+}
+
+/// A count as the node holds it: `g` to a constant, times a value on the relay channel if the count reads a
+/// parameter.
+type Power = (u64, Option<Value>);
+
+/// What the rows' program is built from: the units so far, the numbers past the parameters, and the products and
+/// the quotients it has already.
+struct CountsBuilder {
+    params: usize,
+    steps: Vec<Step>,
+    derived: Vec<Derived>,
+    published: usize,
+    products: BTreeMap<(Value, Value), Value>,
+    quotients: Vec<((Count, u64), usize)>,
+}
+
+impl CountsBuilder {
+    /// A unit of `steps` whose leaf goes on the relay channel.
+    fn publish(&mut self, steps: Vec<Step>) -> Value {
+        let start = self.steps.len();
+        self.steps.extend(steps);
+        self.steps[start].keep_leaf = false;
+        self.steps.last_mut().expect("a unit's steps").ends = Ends::Publish(self.published);
+        self.published += 1;
+        Value::Published(self.published - 1)
+    }
+
+    /// A unit of `steps` whose leaf must be zero.
+    fn zero(&mut self, steps: Vec<Step>) {
+        let start = self.steps.len();
+        self.steps.extend(steps);
+        self.steps[start].keep_leaf = false;
+        self.steps.last_mut().expect("a unit's steps").ends = Ends::Zero;
+    }
+
+    fn product(&mut self, a: Value, b: Value) -> Value {
+        let key = (a.min(b), a.max(b));
+        if let Some(&value) = self.products.get(&key) {
+            return value;
+        }
+        let value = self.publish(vec![onto_leaf(a, b, K(1))]);
+        self.products.insert(key, value);
+        value
+    }
+
+    /// `value` to the `exponent`, by squares: the squares are shared with every power of the value.
+    fn power_of(&mut self, value: Value, exponent: u64) -> Value {
+        match exponent {
+            1 => value,
+            e if e % 2 == 0 => {
+                let half = self.power_of(value, e / 2);
+                self.product(half, half)
+            }
+            e => {
+                let before = self.power_of(value, e - 1);
+                self.product(before, value)
+            }
+        }
+    }
+
+    /// The indices of the quotient and the remainder of `count` by `c` among the child's numbers, with the units
+    /// that bind them: `g^count = (g^q)^c g^r`, and `g^r g^s = g^(c - 1)` for a third number `s`, so that `r < c`.
+    fn divide(&mut self, count: &Count, c: u64) -> (usize, usize) {
+        let key = (count.clone(), c);
+        if let Some(&(_, at)) = self.quotients.iter().find(|(other, _)| *other == key) {
+            return (at, at + 1);
+        }
+        // Every number is below `2^PARAM_BITS`, so the exponents on both sides are far below the order of `g`.
+        assert!(c > 0 && c < 1 << 16, "a divisor of a few bits");
+        let at = self.params + self.derived.len();
+        self.derived.extend([
+            Derived::Quotient(count.clone(), c),
+            Derived::Remainder(count.clone(), c),
+            Derived::Slack(count.clone(), c),
+        ]);
+        self.quotients.push((key, at));
+        let [q, r, s] = [at, at + 1, at + 2].map(Value::Number);
+        let one = Value::Special(ONE);
+        let (constant, value) = self.power(count);
+        let raised = self.power_of(q, c);
+        self.zero(vec![
+            onto_leaf(value.unwrap_or(one), one, gpow(constant)),
+            onto_leaf(raised, r, K(1)),
+        ]);
+        self.zero(vec![onto_leaf(r, s, K(1)), onto_leaf(one, one, gpow(c - 1))]);
+        (at, at + 1)
+    }
+
+    /// `g` to `count`.
+    ///
+    /// # Panics
+    ///
+    /// If the count takes a form no table's rows have, or could leave the exponents `g` tells apart.
+    fn power(&mut self, count: &Count) -> Power {
+        let most = vec![(1u64 << PARAM_BITS) - 1; self.params];
+        assert!(
+            count.eval(&most).is_some_and(|value| value < 1 << 62),
+            "a count far below the order of g"
+        );
+        match count {
+            Count::Const(c) => (*c, None),
+            Count::Param(i) => (0, Some(Value::Number(*i))),
+            Count::Sum(a, b) => {
+                let ((ca, va), (cb, vb)) = (self.power(a), self.power(b));
+                let value = match (va, vb) {
+                    (Some(a), Some(b)) => Some(self.product(a, b)),
+                    (value, None) | (None, value) => value,
+                };
+                (ca + cb, value)
+            }
+            Count::Times(a, c) => {
+                let (constant, value) = self.power(a);
+                if *c == 0 {
+                    return (0, None);
+                }
+                (constant * c, value.map(|value| self.power_of(value, *c)))
+            }
+            Count::Div(a, c) => (0, Some(Value::Number(self.divide(a, *c).0))),
+            Count::Rem(a, c) => (0, Some(Value::Number(self.divide(a, *c).1))),
+            Count::Less(..) => panic!("a count cut at zero is no table's rows"),
+        }
+    }
+}
+
+/// A row that adds two values' product, under a constant, to the leaf.
+fn onto_leaf(first: Value, second: Value, constant: K) -> Step {
+    Step {
+        to_leaf: constant,
+        ..Step::new(First::Read(first), second)
+    }
+}
+
+/// The program of `kind`'s tables' rows: `g` to each table's rows, from the powers of the child's numbers. The
+/// values it puts on the relay channel are numbered from `published` on.
+///
+/// # Panics
+///
+/// If a table's rows take a form the program has no unit for.
+pub fn counts(kind: &CircuitKind, published: usize) -> Counts {
+    let mut builder = CountsBuilder {
+        params: kind.params,
+        steps: Vec::new(),
+        derived: Vec::new(),
+        published,
+        products: BTreeMap::new(),
+        quotients: Vec::new(),
+    };
+    let one = Value::Special(ONE);
+    let rows = (kind.tables.iter())
+        .map(|table| match builder.power(&table.rows) {
+            (0, Some(value)) => value,
+            (constant, value) => builder.publish(vec![onto_leaf(value.unwrap_or(one), one, gpow(constant))]),
+        })
+        .collect();
+    Counts {
+        steps: builder.steps,
+        derived: builder.derived,
+        rows,
+        published: builder.published,
+    }
+}
+
 /// What a program reads past the child's evaluations and the values beside them: the table sumcheck's point on the
-/// relay channel and how many coordinates it has, the families' products there, the scans' sums there, and where
-/// the program's own values go there. And what the walk leaves: each flush's index whose padding rows add
-/// something, with what they add.
+/// relay channel and how many coordinates it has, the families' products there, the scans' sums there, the child's
+/// numbers' powers there, and where the program's own values go there. And what the walk leaves: each flush's index
+/// whose padding rows add something, with what they add.
 pub struct Sources<'a> {
     pub challenges: &'a mut Relay,
     pub rounds: usize,
     pub products: &'a mut [Relay],
     pub scans: &'a mut Relay,
+    pub numbers: &'a mut Relay,
     pub published: Relay,
     pub paddings: Vec<(usize, E)>,
 }
@@ -968,6 +1173,7 @@ impl Program {
                 Value::Published(number) => other.expect(missing).published.read(number),
                 Value::Product(family, number) => other.expect(missing).products[family].read(number),
                 Value::Scan(number) => other.expect(missing).scans.read(number),
+                Value::Number(index) => other.expect(missing).numbers.read(index),
             }
         };
         let own = if self.leaf.is_some() { Ends::Flush } else { Ends::Table };

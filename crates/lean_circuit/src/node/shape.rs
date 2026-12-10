@@ -9,8 +9,11 @@
 //! Heights are small numbers a row compares, so it holds them in unary: bit `j` says the height is above `j`.
 //! A state carries one as a single word, the bits packed.
 //!
-//! Not checked yet: the rows themselves and the kind's least heights are free values, until the rows are derived
-//! from the proof's parameters and the kind's description is bound.
+//! A table's rows are a count of the proof's parameters, which the rows' program holds as a power of `g` on the relay
+//! channel: the row reads it, and it is `g` to its bits' number and one more.
+//!
+//! Not checked yet: where a table's rows are on the channel and the kind's least heights are free values, until
+//! the kind's description is bound.
 
 use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
 use verifier::{K, MAX_TABLE_LOG};
@@ -95,6 +98,12 @@ pub struct Shape {
     /// padding rows: where the tables' start there, and how often this one's is read.
     shapes_id: Expr,
     shape_reads: Expr,
+    /// `g` to the table's rows, which the row reads on the relay channel: where, and how often it was read before;
+    /// and `g` to the bits of the rows less one, up to bit `j + 1`.
+    rows_at: Expr,
+    rows_reads: Expr,
+    rows_power: Expr,
+    low_powers: Vec<Expr>,
     /// The table's weight in the table sumcheck's last check, which it reads on the relay channel by its height:
     /// where the weights start there, and how often this one was read before.
     weights_id: Expr,
@@ -161,6 +170,18 @@ impl Shape {
             (0..BITS).map(|j| t.boolean(format!("{name} {j}"))).collect()
         };
         let low = bits(&mut t, "rows bit");
+        // `g` to the table's rows is `g` to the rows less one, by their bits, times `g`.
+        let [rows_at, rows_reads, rows_power] = ["rows at", "rows reads", "rows power"].map(|name| t.committed(name));
+        let factor = |j: usize| &act + &(&low[j] * (gpow(1 << j) + K(1)));
+        let mut low_powers = Vec::with_capacity(BITS - 1);
+        let mut low_power = factor(0);
+        for j in 1..BITS {
+            let next = t.committed(format!("rows less one power {j}"));
+            t.constrain(&(&(&low_power * &factor(j)) + &next));
+            low_powers.push(next.clone());
+            low_power = next;
+        }
+        t.constrain(&(&(&low_power * gpow(1)) + &rows_power));
         let reach = bits(&mut t, "reach");
         let least = bits(&mut t, "least");
         let before = bits(&mut t, "greatest before");
@@ -270,6 +291,15 @@ impl Shape {
         t.pull(
             "shape: rows and height back",
             Relay::at(bus, &own, shape_reads.clone(), &shape),
+        );
+        let rows = Ext(rows_power.clone(), Expr::zero());
+        t.pull(
+            "shape: table's rows",
+            Relay::at(bus, &rows_at, rows_reads.clone(), &rows),
+        );
+        t.push(
+            "shape: table's rows back",
+            Relay::at(bus, &rows_at, &rows_reads * gpow(1), &rows),
         );
         // The table's blocks' nodes, by the tables' order: its flushes' rows take them one after another.
         t.pull(
@@ -399,6 +429,10 @@ impl Shape {
             stack_other,
             shapes_id,
             shape_reads,
+            rows_at,
+            rows_reads,
+            rows_power,
+            low_powers,
             weights_id,
             weight_reads,
             weight,
@@ -455,8 +489,9 @@ impl Shape {
 
     /// Walk a child's tables for the caller `ret`: `chain` holds, a table, what the tables after it leave the last
     /// check, its seed, and what its constraints' rows hand back; `forms` a table's flushes' two sums, where it has
-    /// flushes; `nodes` its blocks' nodes on the bus and `stack` its columns' in the stack; `on_channel` the tables' rows less one and heights on the relay channel,
-    /// read already; `weights` the tables' weights by height there; `xi` the relay's read of it.
+    /// flushes; `nodes` its blocks' nodes on the bus and `stack` its columns' in the stack; `on_channel` the
+    /// tables' rows less one and heights on the relay channel, read already; `rows` a table's read there of `g` to
+    /// its rows; `weights` the tables' weights by height there; `xi` the relay's read of it.
     /// Returns the greatest height, each table's weight, and the last check's value.
     ///
     /// # Panics
@@ -472,6 +507,7 @@ impl Shape {
         nodes: &[Nodes],
         stack: &[Nodes],
         on_channel: &Relay,
+        rows: &[(u64, u64, E)],
         weights: &mut Relay,
         xi: &mut dyn FnMut() -> (u64, u64, E),
     ) -> (usize, Vec<E>, E) {
@@ -502,6 +538,14 @@ impl Shape {
             row.set(&self.keccak, u64::from(table.keccak));
             let bits: Vec<u64> = (0..BITS).map(|j| less >> j & 1).collect();
             set(&mut row, &self.low, &bits);
+            let (rows_at, rows_reads, rows_power) = rows[i];
+            assert_eq!(rows_power, E::from(gpow(table.rows)), "table {i}: g to its rows");
+            row.set(&self.rows_at, rows_at);
+            row.set(&self.rows_reads, rows_reads);
+            row.set(&self.rows_power, rows_power.c0);
+            for (j, column) in self.low_powers.iter().enumerate() {
+                row.set(column, gpow(less & ((2 << (j + 1)) - 1)).0);
+            }
             set(&mut row, &self.reach, &unary(reach));
             set(&mut row, &self.least, &unary(table.least));
             set(&mut row, &self.height, &unary(height));
