@@ -67,7 +67,7 @@ fn report(errors: &[lean_circuit::CheckError]) -> String {
 /// every length of the final polynomial.
 #[test]
 fn one_node_walks_leaves_of_every_size() {
-    let node = Node::new(2, &[&XmssCircuit::kind()]);
+    let node = Node::new(&[&XmssCircuit::kind()]);
     let iv = node.kind.iv();
     let mut shapes = Vec::new();
     for n in [1, 8, 16, 32, 100] {
@@ -104,7 +104,7 @@ fn one_node_walks_leaves_of_every_size() {
 /// child at a time. The node states its children's claims, whatever their order.
 #[test]
 fn one_node_walks_several_children() {
-    let node = Node::new(2, &[&XmssCircuit::kind()]);
+    let node = Node::new(&[&XmssCircuit::kind()]);
     let iv = node.kind.iv();
     let leaves = [leaf(8), leaf(1), leaf(16)];
     let children: Vec<ChildProof> = leaves.iter().map(Leaf::child).collect();
@@ -137,7 +137,7 @@ fn one_node_walks_several_children() {
 /// share. Its proof verifies on them, and on no other list.
 #[test]
 fn a_node_states_its_childrens_claims() {
-    let node = Node::new(2, &[&XmssCircuit::kind()]);
+    let node = Node::new(&[&XmssCircuit::kind()]);
     // Two leaves that share two of their signatures.
     let leaves = [leaf_of(0..3), leaf_of(1..5)];
     let children: Vec<ChildProof> = leaves.iter().map(Leaf::child).collect();
@@ -170,10 +170,54 @@ fn a_node_states_its_childrens_claims() {
     assert!(node.verify([&twice, &[]], &proof).is_err(), "a claim twice");
 }
 
+/// A tree under one key: the root is over a leaf and over a proof of its own kind, which is over two leaves, the
+/// leaves at one rate and the node's proof at another. The root states every leaf's claims, each once.
+#[test]
+fn one_key_walks_a_tree() {
+    let node = Node::new(&[&XmssCircuit::kind()]);
+    let leaves = [leaf_of(0..2), leaf_of(1..4), leaf_of(3..5)];
+    let below = node.instance(&[leaves[0].child(), leaves[1].child()]);
+    if let Err(errors) = check(&below.circuit, &below.witness, &below.public) {
+        panic!("the node below: {}", report(&errors));
+    }
+    let (below_proof, _) = prove_kind(
+        node.kind.iv(),
+        &below.params,
+        &below.circuit,
+        &below.witness,
+        &below.public,
+        1,
+    )
+    .expect("the node below proves");
+    let inner = ChildProof {
+        kind: &node.kind,
+        iv: node.kind.iv(),
+        public_input: below.public,
+        proof: &below_proof,
+        claims: [&below.claims[0], &below.claims[1]],
+    };
+    let root = node.instance(&[inner, leaves[2].child()]);
+    if let Err(errors) = check(&root.circuit, &root.witness, &root.public) {
+        panic!("the root: {}", report(&errors));
+    }
+    assert_eq!(root.claims[0].len(), 5, "five signers, two of them under two leaves");
+    let (proof, _) = prove_kind(
+        node.kind.iv(),
+        &root.params,
+        &root.circuit,
+        &root.witness,
+        &root.public,
+        1,
+    )
+    .expect("the root proves");
+    node.verify([&root.claims[0], &[]], &proof)
+        .expect("the root verifies on the tree's claims");
+}
+
 /// What the tables check: a changed value in a row of each fails the circuit.
 #[test]
 fn a_changed_row_fails() {
-    let node = Node::new(2, &[&XmssCircuit::kind()]);
+    let node = Node::new(&[&XmssCircuit::kind()]);
     let leaf = leaf(3);
     let instance = node.instance(&[leaf.child()]);
     check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
@@ -206,7 +250,7 @@ fn a_changed_row_fails() {
 #[test]
 #[ignore = "a measurement, not a check"]
 fn node_cost() {
-    let node = Node::new(2, &[&XmssCircuit::kind()]);
+    let node = Node::new(&[&XmssCircuit::kind()]);
     let iv = node.kind.iv();
     for n in [100, 1300] {
         let leaf = leaf(n);
@@ -303,17 +347,17 @@ fn node_cost() {
     }
 }
 
-/// The cost of a node over a node's proof, as far as the node goes: the child is the node's own proof over a leaf of
-/// the benchmark's size. Nothing of a child's kind is checked yet, so the walk takes it as it takes a leaf's.
+/// The cost of a node over a proof of its own kind, as far as the node goes: the child is the node's proof over a
+/// leaf of the benchmark's size, under the same key.
 /// `cargo test --release -p lean_circuit node_over_node_cost -- --ignored --nocapture`
 #[test]
 #[ignore = "a measurement, not a check"]
 fn node_over_node_cost() {
-    let below = Node::new(2, &[&XmssCircuit::kind()]);
+    let node = Node::new(&[&XmssCircuit::kind()]);
     let leaf = leaf(1300);
-    let first = below.instance(&[leaf.child()]);
+    let first = node.instance(&[leaf.child()]);
     let (proof, _) = prove_kind(
-        below.kind.iv(),
+        node.kind.iv(),
         &first.params,
         &first.circuit,
         &first.witness,
@@ -328,16 +372,14 @@ fn node_over_node_cost() {
         layout.stack_log,
         bus_depth(&first.circuit)
     );
-    // The child's proof is at rate 1/2: the node above it is the kind that walks that rate.
-    let above = Node::new(1, &[&below.kind]);
     let child = ChildProof {
-        kind: &below.kind,
-        iv: below.kind.iv(),
+        kind: &node.kind,
+        iv: node.kind.iv(),
         public_input: first.public,
         proof: &proof,
         claims: [&first.claims[0], &first.claims[1]],
     };
-    let instance = above.instance(&[child]);
+    let instance = node.instance(&[child]);
     check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
     let mut total = 0;
     for (t, table) in instance.circuit.tables.iter().enumerate() {
@@ -361,7 +403,7 @@ fn node_over_node_cost() {
     );
     let started = std::time::Instant::now();
     let (proof, stats) = prove_kind(
-        above.kind.iv(),
+        node.kind.iv(),
         &instance.params,
         &instance.circuit,
         &instance.witness,
@@ -429,7 +471,7 @@ fn structure_cost() {
             sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]
         );
     }
-    let node = Node::new(2, &[&XmssCircuit::kind()]);
+    let node = Node::new(&[&XmssCircuit::kind()]);
     let leaf = leaf(1300);
     report("leaf of 1300 signatures", &leaf.circuit);
     let instance = node.instance(&[leaf.child()]);
@@ -449,7 +491,7 @@ fn one_node_walks_leaves_of_two_kinds() {
     let (sphincs_proof, _) =
         prove_kind(sphincs_iv, &[1], &sphincs.circuit, &witness, &public, 2).expect("the leaf proves");
     let xmss = leaf(3);
-    let node = Node::new(2, &[&xmss.kind, &sphincs.kind]);
+    let node = Node::new(&[&xmss.kind, &sphincs.kind]);
     let children = [
         xmss.child(),
         ChildProof {

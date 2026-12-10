@@ -125,6 +125,8 @@ const SHAPES: u64 = 1 << 27;
 const SUFFIXES: u64 = 1 << 28;
 /// Where `eq` of the table sumcheck's point and the point WHIR ends on is, by height.
 const SAMES: u64 = 1 << 29;
+/// The rates the verifier admits.
+const RATES: usize = verifier::MAX_LOG_INV_RATE - verifier::MIN_LOG_INV_RATE + 1;
 /// Bits of the number of a child's constraints.
 const POWER_BITS: usize = 20;
 /// Challenges the bus draws after its grind's: the rest of its weights, then `beta`.
@@ -486,6 +488,8 @@ struct Child {
     depth: Expr,
     bus_bits: Expr,
     rate: Ext,
+    /// Which rate the verifier admits the child's is, a flag each.
+    rates: [Expr; RATES],
     root: [Ext; 2],
     ood_value: Ext,
     /// The weight the out-of-domain claim leaves at the point WHIR ends on.
@@ -682,8 +686,6 @@ pub struct Node {
     /// The kind: its parameters are its tables' rows, a table each in the tables' order, but for the statement's
     /// one row and the Keccak table's, which are the calls the others make.
     pub kind: CircuitKind,
-    /// The rate a child's proof must announce.
-    pub log_inv_rate: usize,
     statement: Statement,
     child: Child,
     tr: Tr,
@@ -778,7 +780,7 @@ pub struct NodeInstance {
 }
 
 impl Node {
-    /// The node that takes children at rate `2^-log_inv_rate`: proofs of its own kind, and of `others`.
+    /// The node that takes proofs of its own kind and of `others`, at any rate the verifier admits.
     ///
     /// The node's kind holds what it reads of each kind of child, its own among them. That data says nothing of
     /// the table that holds it but its rows, so the kind is built until it holds its own data.
@@ -786,7 +788,7 @@ impl Node {
     /// # Panics
     ///
     /// If a kind has a form the node's programs do not take.
-    pub fn new(log_inv_rate: usize, others: &[&CircuitKind]) -> Self {
+    pub fn new(others: &[&CircuitKind]) -> Self {
         let ivs: Vec<verifier::Digest> = others.iter().map(|kind| kind.iv()).collect();
         let entries = |own: Option<&CircuitKind>| -> Vec<Entry> {
             let kinds = (own.map(|kind| (0, kind, None)).into_iter())
@@ -804,9 +806,9 @@ impl Node {
                 .chain(whir::level_entries())
                 .collect()
         };
-        let mut node = Self::build(log_inv_rate, entries(None));
+        let mut node = Self::build(entries(None));
         for _ in 0..2 {
-            node = Self::build(log_inv_rate, entries(Some(&node.kind)));
+            node = Self::build(entries(Some(&node.kind)));
         }
         assert_eq!(
             node.kinds.entries,
@@ -822,7 +824,7 @@ impl Node {
     }
 
     /// The node whose table of kinds holds `entries`.
-    fn build(log_inv_rate: usize, entries: Vec<Entry>) -> Self {
+    fn build(entries: Vec<Entry>) -> Self {
         let mut channels = Channels::default();
         let shared = SharedChannels::new(&mut channels);
         let mut fresh = || channels.fresh();
@@ -957,16 +959,7 @@ impl Node {
             spare <= verifier::layout::QKECCAK_SPARE,
             "the Keccak component's columns fit the spare slots"
         );
-        let child = Child::build(
-            &mut tables,
-            &shared,
-            &bus,
-            &mut requests,
-            rows(0),
-            log_inv_rate,
-            spare,
-            &lists,
-        );
+        let child = Child::build(&mut tables, &shared, &bus, &mut requests, rows(0), spare, &lists);
         let tr = Tr::build(&mut tables, &shared, &bus, &mut requests, rows(1));
         let grind = Grind::build(&mut tables, &shared, &bus, rows(2));
         let samples = Samples::build(&mut tables, &bus, rows(3));
@@ -1008,7 +1001,7 @@ impl Node {
         let calls = rows(0) + rows(0) + rows(1) + rows(11) + rows(12) + rows(36) + 1;
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
-            name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
+            name: "leanCircuit node v0".into(),
             params: 37,
             tables,
             keccak: KeccakSpec {
@@ -1019,7 +1012,6 @@ impl Node {
         };
         Self {
             kind,
-            log_inv_rate,
             statement,
             child,
             tr,
@@ -1310,8 +1302,13 @@ impl Node {
             value
         };
         let rate = read_scalar(trace, &mut sponge, &mut next);
-        assert_eq!(rate, E::new(self.log_inv_rate as u64, 0), "the child's rate");
+        let log_inv_rate = rate.c0 as usize;
+        assert!(
+            rate.c1 == 0 && (verifier::MIN_LOG_INV_RATE..=verifier::MAX_LOG_INV_RATE).contains(&log_inv_rate),
+            "a rate the verifier admits"
+        );
         row.set_ext(&c.rate, rate);
+        row.set(&c.rates[log_inv_rate - verifier::MIN_LOG_INV_RATE], 1);
         for column in &c.root {
             row.set_ext(column, read_scalar(trace, &mut sponge, &mut next));
         }
@@ -1389,7 +1386,7 @@ impl Node {
 
         // The table sumcheck: its challenge, under a grind if its batching needs one, then its rounds from the claim
         // the bus leaves. The point goes to the point channel, and a sink takes it off to the relay channel.
-        let script = Script::after_gkr(circuit, &layout, self.log_inv_rate);
+        let script = Script::after_gkr(circuit, &layout, log_inv_rate);
         let ground = script.xi_bits > 0;
         row.set(&c.xi_ground, u64::from(ground));
         row.set(&c.xi_bits, gpow(u64::from(script.xi_bits)).0);
@@ -2137,7 +2134,7 @@ impl Node {
             &mut relay,
             read.whir_weight,
             id,
-            (&self.kinds, self.log_inv_rate, layout.stack_log),
+            (&self.kinds, log_inv_rate, layout.stack_log),
         );
         self.whir.close(trace, &relay, &script.levels, first_level);
         self.evals.close(trace, &evaluations, first_evaluation);
@@ -2459,7 +2456,6 @@ impl Child {
         bus: &Bus,
         requests: &mut Requests,
         rows: Count,
-        log_inv_rate: usize,
         spare: usize,
         claim_lists: &ClaimList,
     ) -> Self {
@@ -2620,6 +2616,7 @@ impl Child {
         let target = Ext::committed(&mut t, "whir target");
         let whir_weight = Ext::committed(&mut t, "whir weight");
         let rate = Ext::committed(&mut t, "rate");
+        let rates: [Expr; RATES] = std::array::from_fn(|k| t.boolean(format!("rate {k}")));
         let root: [Ext; 2] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("root {i}")));
         let ood_value = Ext::committed(&mut t, "ood value");
         let ood_weight = Ext::committed(&mut t, "ood weight");
@@ -2629,8 +2626,19 @@ impl Child {
         let count_inv = Ext::committed(&mut t, "count inverse");
         let values: [Ext; 3] = std::array::from_fn(|i| Ext::committed(&mut t, &format!("value {i}")));
 
-        // The rate is the node's; the bus's count is not zero; the bus's grind is of its depth less three bits.
-        assert_eq(&mut t, &rate, &Ext::base(&(&act * K(log_inv_rate as u64))));
+        // The rate is one the verifier admits, which a flag says; the bus's count is not zero; the bus's grind is of
+        // its depth less three bits.
+        t.constrain(&rates.iter().fold(act.clone(), |sum, flag| &sum + flag));
+        let by_rate = |of: &dyn Fn(usize) -> K| {
+            (rates.iter().enumerate()).fold(Expr::zero(), |sum, (k, flag)| {
+                &sum + &(flag * of(verifier::MIN_LOG_INV_RATE + k))
+            })
+        };
+        assert_eq(
+            &mut t,
+            &rate,
+            &Ext::base(&by_rate(&|log_inv_rate| K(log_inv_rate as u64))),
+        );
         assert_eq(&mut t, &count.times(&count_inv), &Ext::base(&act));
         t.constrain(&(&(&bus_bits * gpow(3)) + &depth));
 
@@ -3507,8 +3515,8 @@ impl Child {
             [
                 vec![c(bus.lv_side), entries[6].clone()],
                 whir_weight.coords().to_vec(),
-                // The first level's entry of WHIR's configuration, at the kind's rate and the child's stack.
-                vec![&stack * gpow(kinds::level(log_inv_rate, 0, 1))],
+                // The first level's entry of WHIR's configuration, at the child's rate and stack.
+                vec![&stack * &by_rate(&|log_inv_rate| gpow(kinds::level(log_inv_rate, 0, 1)))],
             ]
             .concat(),
         );
@@ -3549,6 +3557,7 @@ impl Child {
             depth,
             bus_bits,
             rate,
+            rates,
             root,
             ood_value,
             ood_weight,
