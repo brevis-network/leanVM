@@ -35,8 +35,9 @@ const SLOT_BITS: usize = 6;
 const PACK_BITS: usize = 4;
 /// Coordinates of a bit of a lane.
 const BIT_BITS: usize = 6;
-/// The exponent the identifiers of a row's three sumchecks' points start from, a range a row.
-const IDS: u64 = 1 << 50;
+/// The exponent the identifiers of a row's three sumchecks' points start from, a range a row: past every child's
+/// identifiers, which are below `2^62`.
+const IDS: u64 = (1 << 62) + (1 << 58);
 /// The identifiers a row keeps: the three points start 0, 8 and 16 in.
 const RANGE: u64 = 64;
 const STARTS: [u64; 3] = [0, 8, 16];

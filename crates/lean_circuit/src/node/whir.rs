@@ -67,9 +67,9 @@ const SIDE_FOLDS: usize = 3;
 const WIDE_IDS: u64 = 1 << 40;
 /// The lanes of a block a leaf row pushes first.
 const HEAD_LANES: usize = 9;
-/// The exponent the identifiers of the last sumchecks' points start from, a range a level row, clear of the GKR's
-/// points'.
-const TAIL_IDS: u64 = 1 << 48;
+/// The exponent the identifiers of the last sumchecks' points start from, a range a level row: past every child's
+/// identifiers, which are below `2^62`.
+const TAIL_IDS: u64 = (1 << 62) + (1 << 56);
 /// The identifiers a level row keeps for its last sumcheck's point.
 const TAIL_RANGE: u64 = 256;
 /// The exponent that sets a level row's returns from the `eq` products and the plain rounds apart from a child

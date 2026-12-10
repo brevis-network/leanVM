@@ -313,82 +313,132 @@ pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate
     }
 }
 
-/// The recursion node over `n` copies of a leanXMSS leaf's proof: a pass is the node's witness, from the children's
-/// proofs, then the node's proof.
-/// With `over_node` a child is the node's own proof over the leaf, in place of the leaf's.
-pub fn run_node(
-    n: usize,
-    xmss_per_leaf: usize,
-    leaf_log_inv_rate: usize,
-    log_inv_rate: usize,
-    over_node: bool,
-    plan: Plan,
-) {
+/// The children of the node's benchmark.
+#[derive(Clone, Copy, Debug)]
+pub struct Children {
+    /// How many.
+    pub n: usize,
+    /// leanXMSS signatures in a leaf: in the first, if the leaves differ.
+    pub xmss_per_leaf: usize,
+    /// The leaves' rate.
+    pub leaf_log_inv_rate: usize,
+    /// Whether a child is the node's own proof over a leaf, in place of the leaf's.
+    pub over_node: bool,
+    /// Whether each child has a leaf of its own size, a signature fewer than the child before.
+    pub distinct: bool,
+    /// Whether the node forgets its children's shapes before each pass.
+    pub cold: bool,
+}
+
+/// What a node needs of a proof it takes as a child.
+struct Proved {
+    public: [u8; 32],
+    proof: Vec<u8>,
+    claims: [Vec<[u64; 8]>; 2],
+    deferred: Option<(Vec<verifier::E>, verifier::E)>,
+}
+
+/// The recursion node over `n` children: a pass is the node's witness, from the children's proofs, then the node's
+/// proof.
+/// The children are copies of one leanXMSS leaf's proof, or with `distinct` of leaves a signature apart, and with
+/// `over_node` the node's own proofs over those leaves.
+pub fn run_node(children: &Children, log_inv_rate: usize, plan: Plan) {
     use lean_circuit::node::{ChildProof, Node};
-    assert!(n > 0, "a node of a child at least");
-    let signers = signers_cache::get_signers::<StableProver>(xmss_per_leaf)[..xmss_per_leaf].to_vec();
-    let leaf = XmssCircuit::new(xmss_per_leaf);
-    let (leaf_witness, leaf_public) = leaf.witness(&signers);
-    let leaf_iv = leaf.kind.iv();
-    let leaf_params = [xmss_per_leaf as u64];
-    let (leaf_proof, _) = lean_circuit::prove_kind(
-        leaf_iv,
-        &leaf_params,
-        &leaf.circuit,
-        &leaf_witness,
-        &leaf_public,
+    let &Children {
+        n,
+        xmss_per_leaf,
         leaf_log_inv_rate,
-    )
-    .expect("the leaf proves");
-    let leaf_claims = XmssCircuit::claims(&signers);
-    let child = ChildProof {
-        kind: &leaf.kind,
-        iv: leaf_iv,
-        public_input: leaf_public,
-        proof: &leaf_proof,
-        claims: [&leaf_claims, &[]],
-        deferred: None,
-    };
-    // One node, whatever its children's rates: over the leaf, once, then over that proof.
+        over_node,
+        distinct,
+        cold,
+    } = children;
+    assert!(n > 0, "a node of a child at least");
+    let sizes: Vec<usize> = (0..if distinct { n } else { 1 }).map(|i| xmss_per_leaf - i).collect();
+    let leaf_kind = XmssCircuit::kind();
+    let leaf_iv = leaf_kind.iv();
+    let leaves: Vec<Proved> = (sizes.iter())
+        .map(|&size| {
+            let signers = signers_cache::get_signers::<StableProver>(size)[..size].to_vec();
+            let leaf = XmssCircuit::new(size);
+            let (witness, public) = leaf.witness(&signers);
+            let (proof, _) = lean_circuit::prove_kind(
+                leaf_iv,
+                &[size as u64],
+                &leaf.circuit,
+                &witness,
+                &public,
+                leaf_log_inv_rate,
+            )
+            .expect("the leaf proves");
+            Proved {
+                public,
+                proof,
+                claims: [XmssCircuit::claims(&signers), Vec::new()],
+                deferred: None,
+            }
+        })
+        .collect();
+    fn child_of<'a>(
+        kind: &'a verifier::circuit::CircuitKind,
+        iv: verifier::Digest,
+        proved: &'a Proved,
+    ) -> ChildProof<'a> {
+        ChildProof {
+            kind,
+            iv,
+            public_input: proved.public,
+            proof: &proved.proof,
+            claims: [&proved.claims[0], &proved.claims[1]],
+            deferred: (proved.deferred.as_ref()).map(|(point, value)| (&point[..], *value)),
+        }
+    }
+    // One node, whatever its children's rates: over leaves, or over its own proofs over them.
     let started = std::time::Instant::now();
-    let node = Node::new(&[&leaf.kind]);
+    let node = Node::new(&[&leaf_kind]);
     let node_iv = node.kind.iv();
     let key_time = started.elapsed();
-    let first = node.instance(&[child]);
-    let (first_proof, _) = lean_circuit::prove_kind(
-        node.kind.iv(),
-        &first.params,
-        &first.circuit,
-        &first.witness,
-        &first.public,
-        log_inv_rate,
-    )
-    .expect("the node proves");
-    // What a child of the node's kind brings, and no more: the leaf's witness and the first node's are dropped.
-    drop(leaf_witness);
-    let lean_circuit::node::NodeInstance {
-        public: first_public,
-        claims: first_claims,
-        deferred: first_deferred,
-        ..
-    } = first;
-    let child = if over_node {
-        ChildProof {
-            kind: &node.kind,
-            iv: node_iv,
-            public_input: first_public,
-            proof: &first_proof,
-            claims: [&first_claims[0], &first_claims[1]],
-            deferred: Some((&first_deferred.0, first_deferred.1)),
-        }
+    let nodes: Vec<Proved> = if over_node {
+        (leaves.iter())
+            .map(|leaf| {
+                let below = node.instance(&[child_of(&leaf_kind, leaf_iv, leaf)]);
+                let (proof, _) = lean_circuit::prove_kind(
+                    node_iv,
+                    &below.params,
+                    &below.circuit,
+                    &below.witness,
+                    &below.public,
+                    log_inv_rate,
+                )
+                .expect("the node proves");
+                Proved {
+                    public: below.public,
+                    proof,
+                    claims: below.claims,
+                    deferred: Some(below.deferred),
+                }
+            })
+            .collect()
     } else {
-        child
+        Vec::new()
     };
-    // The same proof `n` times: a node's cost is in its children's sizes, not in what they say.
-    let children = vec![child; n];
+    // A copy of one proof a child, or each child its own: a node's cost is in its children's sizes, not in what
+    // they say.
+    let children: Vec<ChildProof> = (0..n)
+        .map(|i| {
+            let which = if distinct { i } else { 0 };
+            if over_node {
+                child_of(&node.kind, node_iv, &nodes[which])
+            } else {
+                child_of(&leaf_kind, leaf_iv, &leaves[which])
+            }
+        })
+        .collect();
     let trace_span = tracing::info_span!("node", log_inv_rate).entered();
     let ((proof, stats, instance, witness_time), time) = plan.warm_then_measure(|last| {
         let _quiet = (!last).then(bench_harness::suppress_tracing);
+        if cold {
+            node.forget();
+        }
         let started = std::time::Instant::now();
         let instance = node.instance(&children);
         let witness_time = started.elapsed();
@@ -416,13 +466,15 @@ pub fn run_node(
     drop(trace_span);
     report(
         &format!(
-            "\nnode over {n} x {} of {} leanXMSS signatures, leaf rate = 1/{}, node rate = 1/{}",
+            "\nnode over {n} {}{} of {} leanXMSS signatures{}, leaf rate = 1/{}, node rate = 1/{}",
+            if distinct { "" } else { "x " },
             if over_node {
-                "a node's proof over one leaf"
+                "of its own proofs over a leaf"
             } else {
-                "one leaf"
+                "leaves"
             },
             pretty_integer(xmss_per_leaf),
+            if distinct { " and a signature fewer each" } else { "" },
             1 << leaf_log_inv_rate,
             1 << log_inv_rate
         ),
@@ -430,10 +482,15 @@ pub fn run_node(
         proof.len() + deferred_bytes,
         &time,
     );
-    println!("                                (peak memory is the process's, which proved the leaf too)");
+    println!("                                (peak memory is the process's, which proved the leaves too)");
     println!(
-        "  of which the witness        : {} s in the last pass (the children verified natively, their rows, the batch)",
-        pretty_f64(witness_time.as_secs_f64())
+        "  of which the witness        : {} s in the last pass (the children verified natively, their rows, the batch){}",
+        pretty_f64(witness_time.as_secs_f64()),
+        if cold {
+            ", the node knowing no child's shape"
+        } else {
+            ", the node knowing its children's shapes"
+        }
     );
     println!(
         "  verifying                   : {} ms (the proof, the claims' digests, the table of kinds' value)",

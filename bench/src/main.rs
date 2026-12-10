@@ -52,6 +52,8 @@ fn run<P: isa::Prover>(cli: Cli) {
             xmss_per_leaf,
             leaf_log_inv_rate,
             over_node,
+            distinct,
+            cold,
         } => {
             assert_eq!(
                 P::NAME,
@@ -59,7 +61,15 @@ fn run<P: isa::Prover>(cli: Cli) {
                 "the circuit proves on the stable prover's pool: pass --prover stable"
             );
             let leaf_log_inv_rate = leaf_log_inv_rate.unwrap_or(cli.log_inv_rate);
-            circuit::run_node(n, xmss_per_leaf, leaf_log_inv_rate, cli.log_inv_rate, over_node, plan);
+            let children = circuit::Children {
+                n,
+                xmss_per_leaf,
+                leaf_log_inv_rate,
+                over_node,
+                distinct,
+                cold,
+            };
+            circuit::run_node(&children, cli.log_inv_rate, plan);
         }
         Command::Circuit {
             xmss,
@@ -215,6 +225,13 @@ enum Command {
         /// Take as the child the node's own proof over the leaf, in place of the leaf's.
         #[arg(long)]
         over_node: bool,
+        /// Give each child a leaf of its own size, a signature fewer than the child before: no two children of one
+        /// shape.
+        #[arg(long)]
+        distinct: bool,
+        /// Have the node forget its children's shapes before each pass, as a node that proves for the first time.
+        #[arg(long)]
+        cold: bool,
     },
     /// Prove and verify Fibonacci in the exponent (demo).
     Fibonacci {

@@ -443,6 +443,7 @@ fn a_kind_with_a_registered_column_is_refused() {
     let table = &mut kind.tables[0];
     table.columns.push(ColumnKind::Structure(constants));
     table.names.push("constants".into());
+    table.padding.push(verifier::K(0));
     Node::new(&[&kind]);
 }
 

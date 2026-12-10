@@ -736,9 +736,10 @@ mod tests {
         assert_eq!((Count::from(3) * 4 + 5) / 2, Count::Const(8));
     }
 
-    /// A kind's IV binds every part of the kind: a change to any of them is another key.
+    /// A kind's IV binds the parts of the kind a proof is checked against: a change to any of these is another
+    /// key.
     #[test]
-    fn the_kind_iv_binds_every_part() {
+    fn the_kind_iv_binds_its_parts() {
         use super::super::{Channels, Direction, Expr, KeccakChannels, Structure, TableBuilder, keccak_component_kind};
         let mut channels = Channels::default();
         let public_channel = channels.fresh();
@@ -757,8 +758,8 @@ mod tests {
         );
         let mut u = TableBuilder::new("u", n());
         let y = u.committed("y");
-        let registered = u.structure("constants", Recipe::constant(K(1)));
-        u.pull("pull", vec![Expr::constant(channel), y, registered]);
+        let constants = u.structure("constants", Recipe::constant(K(1)));
+        u.pull("pull", vec![Expr::constant(channel), y, constants]);
         let base = CircuitKind {
             name: "kind".into(),
             params: 1,

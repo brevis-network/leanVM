@@ -93,13 +93,11 @@ use crate::programs::common::{
 use crate::witness::{CircuitWitness, KeccakCall};
 
 /// The log of the identifiers a child keeps to itself on a channel: its scalars, its challenges, its points'
-/// coordinates.
+/// coordinates. A child's base is its index times that many, and below `2^62`, a table having `2^MAX_TABLE_LOG`
+/// rows at most: the identifiers that are no child's, on a channel a child's reach, start at `2^62`.
 const CHILD_RANGE_LOG: u32 = 32;
-/// The children a node's identifiers have room for. A child's base is its index times `2^CHILD_RANGE_LOG`, and the
-/// ranges that are no child's start at `2^48`: the last sumchecks' points, the Keccak reduction's, the node's own
-/// point, the names of some returns. The verifier takes no proof of that many children: a child's rows are far more
-/// than `2^14` words, and the stack would be past `MAX_STACKED_LOG`.
-const MAX_CHILDREN: usize = 1 << 16;
+
+const _: () = assert!(CHILD_RANGE_LOG as usize + verifier::MAX_TABLE_LOG <= 62);
 /// The exponent, past a child's base, its table sumcheck's point starts from: clear of its GKR's points.
 const TABLE_POINT: u64 = 1 << 31;
 /// The exponent that sets a child row's return from the sink of the table sumcheck's point apart from its return
@@ -771,8 +769,8 @@ struct Carried {
 }
 
 /// A node's batch, as its prover has it: how many children are of the node's kind, the digest before each child
-/// and past the last, the two challenges, the
-/// sumcheck's messages and challenges, the sum it starts from, and the table's value at the challenges.
+/// and past the last, the two challenges, the sumcheck's messages and challenges, the sum it starts from, and the
+/// table's value at the challenges.
 #[derive(Clone, Debug)]
 struct Batched {
     owns: usize,
@@ -1846,10 +1844,6 @@ impl Node {
     /// If a child's proof fails a check the walk makes, or is cut short, or there is no child.
     pub fn instance(&self, children: &[ChildProof]) -> NodeInstance {
         assert!(!children.is_empty(), "a node of a child at least");
-        assert!(
-            children.len() < MAX_CHILDREN,
-            "fewer children than their identifiers' ranges take"
-        );
         // The native verifier on every child, then the children's walks: side by side where the node knows where
         // each starts, one after another if a walk added what the node did not expect.
         let natives: Vec<Native> = parallel::map_collect(children.len(), |z| {
@@ -2141,6 +2135,16 @@ impl Node {
             weight,
             value,
         }
+    }
+
+    /// Forget what the walks so far found of the children's shapes: the next instance walks one child of each
+    /// shape in its turn, as a node that has seen none does.
+    ///
+    /// # Panics
+    ///
+    /// If a walk panicked while it held the shapes.
+    pub fn forget(&self) {
+        self.shapes.lock().expect("the shapes").clear();
     }
 
     /// The node's table of kinds, as one polynomial, at `point`: the value a claim on the table states there.
@@ -4784,8 +4788,8 @@ impl Child {
 
 impl Statement {
     /// The node's statement, one row. A node's public input is the hash of what it leads with, the digests of the
-    /// two lists of claims it states and no DA digest. The row starts the lists that take the
-    /// stated claims off the channel, and two more that take what the children state beside them.
+    /// two lists of claims it states and no DA digest. The row starts the lists that take the stated claims off the
+    /// channel, and two more that take what the children state beside them.
     fn build(
         tables: &mut Vec<TableKind>,
         shared: &SharedChannels,

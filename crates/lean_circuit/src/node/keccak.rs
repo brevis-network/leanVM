@@ -37,8 +37,9 @@ use super::{Bus, Trace, g_inv, next_ids, row_ids};
 const MU_SIDE: usize = 6;
 /// Scalars a layer reads after its sumchecks: the state before chi at three shifts.
 const SHIFTS: usize = 3;
-/// The exponent the identifiers of the bit positions' points start from, a range a layer row.
-const LOCAL_IDS: u64 = 1 << 49;
+/// The exponent the identifiers of the bit positions' points start from, a range a layer row: past every child's
+/// identifiers, which are below `2^62`.
+const LOCAL_IDS: u64 = (1 << 62) + (1 << 57);
 /// The identifiers a layer row keeps for its bit position's point.
 const LOCAL_RANGE: u64 = 16;
 /// The exponent that sets a layer row's returns from the rounds' tables apart from other callers'.
