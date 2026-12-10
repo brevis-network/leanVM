@@ -26,6 +26,7 @@ mod flushes;
 mod gkr;
 mod interp;
 mod keccak;
+mod kinds;
 mod numbers;
 mod openings;
 mod order;
@@ -59,6 +60,7 @@ use self::flushes::{FlushAt, Flushes};
 use self::gkr::{Layers, Rounds};
 use self::interp::Program;
 use self::keccak::{BitWeights, KeccakLayers, mu_tuples};
+use self::kinds::{Entry, Kinds, Section};
 use self::numbers::Numbers;
 use self::openings::KeccakOpenings;
 use self::order::Order;
@@ -288,6 +290,8 @@ pub struct Bus {
     /// The numbers' rows' state and return.
     nm_wire: K,
     nm_ret: K,
+    /// The entries of the node's kinds, which rows read as often as they ask.
+    kinds: K,
     /// The rows that scan a child's tables: their state, their sums beside it, and their return; and what a
     /// flush's padding rows add, from the program's rows to the flush's.
     sf_wire: K,
@@ -352,6 +356,8 @@ pub struct Trace {
     widths: Vec<usize>,
     rows: Vec<Vec<Row>>,
     keccak: Vec<KeccakCall>,
+    /// How often each entry of the node's kinds was read so far.
+    kinds: Vec<u64>,
 }
 
 impl Trace {
@@ -360,6 +366,7 @@ impl Trace {
             rows: vec![Vec::new(); widths.len()],
             widths,
             keccak: Vec::new(),
+            kinds: Vec::new(),
         }
     }
 
@@ -479,6 +486,8 @@ struct Child {
     params: Expr,
     numbers: Expr,
     first: Expr,
+    /// The child's kind among the node's: the identifier its entries there start from.
+    kind: Expr,
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -638,6 +647,11 @@ pub struct Node {
     scans: Scans,
     columns: Columns,
     numbers: Numbers,
+    /// The kinds of child the node takes, as its table of entries holds them: its own kind first, whose IV is
+    /// `iv`, then the others, each with its IV.
+    kinds: Kinds,
+    iv: verifier::Digest,
+    others: Vec<(CircuitKind, verifier::Digest)>,
     /// How many of the Keccak table's committed columns ride the spare slots of the Keccak states' block.
     spare: usize,
 }
@@ -669,8 +683,37 @@ pub struct NodeInstance {
 }
 
 impl Node {
-    /// The node that takes children at rate `2^-log_inv_rate`.
-    pub fn new(log_inv_rate: usize) -> Self {
+    /// The node that takes children at rate `2^-log_inv_rate`: proofs of its own kind, and of `others`.
+    ///
+    /// The node's kind holds what it reads of each kind of child, its own among them. That data says nothing of
+    /// the table that holds it but its rows, so the kind is built until it holds its own data.
+    ///
+    /// # Panics
+    ///
+    /// If a kind has a form the node's programs do not take.
+    pub fn new(log_inv_rate: usize, others: &[&CircuitKind]) -> Self {
+        let entries = |own: Option<&CircuitKind>| -> Vec<Entry> {
+            (own.into_iter().chain(others.iter().copied()))
+                .enumerate()
+                .flat_map(|(number, kind)| interp::constraint_entries(kind, number + usize::from(own.is_none())))
+                .collect()
+        };
+        let mut node = Self::build(log_inv_rate, entries(None));
+        for _ in 0..2 {
+            node = Self::build(log_inv_rate, entries(Some(&node.kind)));
+        }
+        assert_eq!(
+            node.kinds.entries,
+            entries(Some(&node.kind)),
+            "the node's kind holds its own data"
+        );
+        node.iv = node.kind.iv();
+        node.others = others.iter().map(|&kind| (kind.clone(), kind.iv())).collect();
+        node
+    }
+
+    /// The node whose table of kinds holds `entries`.
+    fn build(log_inv_rate: usize, entries: Vec<Entry>) -> Self {
         let mut channels = Channels::default();
         let shared = SharedChannels::new(&mut channels);
         let mut fresh = || channels.fresh();
@@ -747,6 +790,7 @@ impl Node {
             pw_ret: fresh(),
             nm_wire: fresh(),
             nm_ret: fresh(),
+            kinds: fresh(),
             sf_wire: fresh(),
             sf_sums: fresh(),
             sf_ret: fresh(),
@@ -837,6 +881,7 @@ impl Node {
         let scans = Scans::build(&mut tables, &bus, rows(33));
         let columns = Columns::build(&mut tables, &bus, rows(34));
         let numbers = Numbers::build(&mut tables, &bus, rows(35));
+        let kinds = Kinds::build(&mut tables, &bus, entries);
         // The calls: each child's first permutation and its link of the statement's chain, and a call a row of the
         // transcript, the paths and the leaves.
         let keccak = tables.len();
@@ -885,8 +930,26 @@ impl Node {
             scans,
             columns,
             numbers,
+            kinds,
+            iv: verifier::Digest([0; 32]),
+            others: Vec::new(),
             spare,
         }
+    }
+
+    /// The number of a child's kind among the node's: its own is the first.
+    ///
+    /// # Panics
+    ///
+    /// If the child is of no kind the node takes.
+    fn number(&self, child: &ChildProof) -> usize {
+        if child.iv == self.iv {
+            return 0;
+        }
+        let other = (self.others.iter())
+            .position(|(_, iv)| *iv == child.iv)
+            .expect("a child of a kind the node takes");
+        1 + other
     }
 
     /// The node's instance on its children, a row of the child table each: the walk of each child's proof.
@@ -902,6 +965,7 @@ impl Node {
         for (z, child) in children.iter().enumerate() {
             digest = self.walk(&mut trace, child, z, digest);
         }
+        self.kinds.fill(&mut trace);
         let statement = self.statement.fill(&mut trace, children.len(), digest);
 
         let params: Vec<u64> = [
@@ -989,8 +1053,10 @@ impl Node {
         let mut next = || scalars.next().expect("a scalar the native verifier read");
         let id = gpow(z as u64).0;
         let base = (z as u64) << CHILD_RANGE_LOG;
+        let number = self.number(child);
         let mut row = trace.row(c.table);
         row.set(&c.act, 1);
+        row.set(&c.kind, gpow(kinds::base(number)).0);
         for (column, value) in c.iv.iter().zip(iv).chain(c.public.iter().zip(public)) {
             row.set(column, value);
         }
@@ -1309,12 +1375,19 @@ impl Node {
         // The two programs, a row a multiplication: each table's constraints, by Horner's rule from its seed, go to
         // its row of the shape, each flush's leaf to the flush's row.
         let seeds: Vec<E> = chain.iter().map(|link| link.1).collect();
-        let steps = interp::constraints(circuit);
+        let steps = interp::constraints(child.kind);
         row.set(&c.program, gpow(steps.len() as u64).0);
         row.set(&c.entries[17], gpow(trace.len(self.constraints.table) as u64).0);
-        let sums = self
-            .constraints
-            .walk(trace, id, &steps, &mut evaluations, &mut specials, &seeds, None);
+        let sums = self.constraints.walk(
+            trace,
+            id,
+            &steps,
+            &mut evaluations,
+            &mut specials,
+            &seeds,
+            None,
+            Some((&self.kinds, number, base)),
+        );
         for (t, (&sum, link)) in sums.iter().zip(&chain).enumerate() {
             assert_eq!(sum, link.2, "table {t}: its constraints at the point, from its seed");
         }
@@ -1375,7 +1448,7 @@ impl Node {
                 (at, reads, E::from(gpow(shape.rows)))
             })
             .collect();
-        let steps = [interp::flushes(circuit), program.steps].concat();
+        let steps = [interp::flushes(child.kind), program.steps].concat();
         row.set(&c.leaf_program, gpow(steps.len() as u64).0);
         row.set(&c.entries[19], gpow(trace.len(self.leaves.table) as u64).0);
         let mut sources = interp::Sources {
@@ -1394,6 +1467,7 @@ impl Node {
             &mut specials,
             &[],
             Some(&mut sources),
+            None,
         );
         // The rows the program derived are the tables'.
         for (t, (&value, read)) in program.rows.iter().zip(&rows_read).enumerate() {
@@ -2178,6 +2252,9 @@ impl Child {
         let entries: [Expr; 28] = t.committed_array("entry");
         let [params_count, numbers_count, first] =
             ["parameters", "numbers", "first scalar"].map(|name| t.committed(name));
+        // The child's kind among the node's, as the identifier its entries start from: a free value until the
+        // child's row reads its kind's IV there.
+        let kind_base = t.committed("kind");
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -2614,12 +2691,19 @@ impl Child {
         }
         t.push(
             "child: constraints",
-            Program::call(bus, false, &entries[17], &id, program_steps.clone()),
+            Program::call(
+                bus,
+                false,
+                &entries[17],
+                &id,
+                program_steps.clone(),
+                Some([base.clone(), &kind_base * kinds::section(Section::Constraints)]),
+            ),
         );
         t.pull("child: constraints return", Program::returned(bus, false, &id));
         t.push(
             "child: flushes' leaves",
-            Program::call(bus, true, &entries[19], &id, leaf_steps.clone()),
+            Program::call(bus, true, &entries[19], &id, leaf_steps.clone(), None),
         );
         t.pull("child: flushes' leaves return", Program::returned(bus, true, &id));
         // The child's structure columns at the point are units of that program too, each the evaluation the proof
@@ -3109,6 +3193,7 @@ impl Child {
             params: params_count,
             numbers: numbers_count,
             first,
+            kind: kind_base,
             cid_ood,
             cid_bus,
             sid_gkr,

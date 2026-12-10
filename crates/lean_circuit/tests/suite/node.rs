@@ -58,7 +58,7 @@ fn report(errors: &[lean_circuit::CheckError]) -> String {
 /// every length of the final polynomial.
 #[test]
 fn one_node_walks_leaves_of_every_size() {
-    let node = Node::new(2);
+    let node = Node::new(2, &[&XmssCircuit::kind()]);
     let iv = node.kind.iv();
     let mut shapes = Vec::new();
     for n in [1, 8, 16, 32, 100] {
@@ -95,7 +95,7 @@ fn one_node_walks_leaves_of_every_size() {
 /// child at a time. The node's public input is the chain over its children, so it changes with their order.
 #[test]
 fn one_node_walks_several_children() {
-    let node = Node::new(2);
+    let node = Node::new(2, &[&XmssCircuit::kind()]);
     let iv = node.kind.iv();
     let leaves = [leaf(8), leaf(1), leaf(16)];
     let children: Vec<ChildProof> = leaves.iter().map(Leaf::child).collect();
@@ -127,7 +127,7 @@ fn one_node_walks_several_children() {
 /// What the tables check: a changed value in a row of each fails the circuit.
 #[test]
 fn a_changed_row_fails() {
-    let node = Node::new(2);
+    let node = Node::new(2, &[&XmssCircuit::kind()]);
     let leaf = leaf(3);
     let instance = node.instance(&[leaf.child()]);
     check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
@@ -160,7 +160,7 @@ fn a_changed_row_fails() {
 #[test]
 #[ignore = "a measurement, not a check"]
 fn node_cost() {
-    let node = Node::new(2);
+    let node = Node::new(2, &[&XmssCircuit::kind()]);
     let iv = node.kind.iv();
     for n in [100, 1300] {
         let leaf = leaf(n);
@@ -263,7 +263,7 @@ fn node_cost() {
 #[test]
 #[ignore = "a measurement, not a check"]
 fn node_over_node_cost() {
-    let below = Node::new(2);
+    let below = Node::new(2, &[&XmssCircuit::kind()]);
     let leaf = leaf(1300);
     let first = below.instance(&[leaf.child()]);
     let (proof, _) = prove_kind(
@@ -283,7 +283,7 @@ fn node_over_node_cost() {
         bus_depth(&first.circuit)
     );
     // The child's proof is at rate 1/2: the node above it is the kind that walks that rate.
-    let above = Node::new(1);
+    let above = Node::new(1, &[&below.kind]);
     let child = ChildProof {
         kind: &below.kind,
         iv: below.kind.iv(),
@@ -382,7 +382,7 @@ fn structure_cost() {
             sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]
         );
     }
-    let node = Node::new(2);
+    let node = Node::new(2, &[&XmssCircuit::kind()]);
     let leaf = leaf(1300);
     report("leaf of 1300 signatures", &leaf.circuit);
     let instance = node.instance(&[leaf.child()]);

@@ -347,7 +347,7 @@ pub fn run_node(
         proof: &leaf_proof,
     };
     // The node over the leaf, once: its proof is the child of the node above it, which walks the node's rate.
-    let below = Node::new(leaf_log_inv_rate);
+    let below = Node::new(leaf_log_inv_rate, &[&leaf.kind]);
     let first = below.instance(&[child]);
     let (first_proof, _) = lean_circuit::prove_kind(
         below.kind.iv(),
@@ -365,9 +365,9 @@ pub fn run_node(
             public_input: first.public,
             proof: &first_proof,
         };
-        (child, Node::new(log_inv_rate))
+        (child, Node::new(log_inv_rate, &[&below.kind]))
     } else {
-        (child, Node::new(leaf_log_inv_rate))
+        (child, Node::new(leaf_log_inv_rate, &[&leaf.kind]))
     };
     // The same proof `n` times: a node's cost is in its children's sizes, not in what they say.
     let children = vec![child; n];

@@ -1,0 +1,135 @@
+//! The kinds of child a node takes, as data of the node's own kind: a table of entries the node's rows read.
+//!
+//! What the node holds of a kind of child, its programs and what it says of its tables, its flushes and its columns,
+//! is a table of registered columns: an entry a row, an identifier and a few fields. The identifier is `g` to the
+//! kind's number among the node's, a section of the kind's data, and the entry's place in the section.
+//!
+//! An entry is read as often as rows ask, as a value on the relay channel is. Its row puts it on the channel under
+//! no count and takes it back under the count its readers left; a reader takes it under a count and puts it back
+//! under the next. A reader's fields are its own cells, so what it holds is what the entry says, and the entry it
+//! reads is the one its state names: the child's kind, the section, the place its rows have come to.
+//!
+//! The table's rows are a constant, an entry each, whatever children the node has: the data of every kind is in
+//! every node's proof.
+
+use std::collections::BTreeMap;
+
+use verifier::K;
+use verifier::circuit::{Expr, Structure, TableBuilder, TableKind, gpow};
+
+use super::{Bus, Trace};
+
+/// Fields of an entry.
+pub const FIELDS: usize = 4;
+/// The log of the exponents a kind's entries keep to themselves, and of those a section of them does.
+const KIND_LOG: u32 = 44;
+const SECTION_LOG: u32 = 24;
+
+/// A section of a kind's data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    /// The steps of the constraints' program.
+    Constraints = 1,
+}
+
+/// The exponent of the identifier of entry `at` of `section` of the kind of number `kind`.
+pub const fn exponent(kind: usize, section: Section, at: u64) -> u64 {
+    ((kind as u64 + 1) << KIND_LOG) + ((section as u64) << SECTION_LOG) + at
+}
+
+/// The exponent of the identifier before a kind's first: the kind's base, which its sections' are multiples of.
+pub const fn base(kind: usize) -> u64 {
+    (kind as u64 + 1) << KIND_LOG
+}
+
+/// The power of `g` that takes a kind's base to the identifier of a section's first entry.
+pub fn section(section: Section) -> K {
+    gpow((section as u64) << SECTION_LOG)
+}
+
+/// An entry: the exponent of its identifier, and its fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub at: u64,
+    pub fields: [K; FIELDS],
+}
+
+/// The kinds' table.
+#[derive(Clone, Debug)]
+pub struct Kinds {
+    /// Its index among the circuit's tables.
+    pub table: usize,
+    reads: Expr,
+    /// The entries, a row each, and each one's row by its identifier's exponent.
+    pub entries: Vec<Entry>,
+    rows: BTreeMap<u64, usize>,
+}
+
+impl Kinds {
+    /// The table of `entries`.
+    ///
+    /// # Panics
+    ///
+    /// If two entries share an identifier.
+    pub fn build(tables: &mut Vec<TableKind>, bus: &Bus, entries: Vec<Entry>) -> Self {
+        let mut t = TableBuilder::new("node kinds", entries.len() as u64);
+        let reads = t.committed("reads");
+        let id = t.structure(
+            "id",
+            Structure::registered(entries.iter().map(|entry| gpow(entry.at).0).collect()),
+        );
+        let fields: [Expr; FIELDS] = std::array::from_fn(|f| {
+            t.structure(
+                format!("field {f}"),
+                Structure::registered(entries.iter().map(|entry| entry.fields[f].0).collect()),
+            )
+        });
+        t.push("kinds: an entry", Self::read(bus, &id, Expr::one(), &fields));
+        t.pull("kinds: the entry back", Self::read(bus, &id, reads.clone(), &fields));
+        let rows: BTreeMap<u64, usize> = (entries.iter().enumerate())
+            .map(|(row, entry)| (entry.at, row))
+            .collect();
+        assert_eq!(rows.len(), entries.len(), "an identifier an entry");
+        let table = tables.len();
+        tables.push(t.build());
+        Self {
+            table,
+            reads,
+            entries,
+            rows,
+        }
+    }
+
+    /// The tuple of the entry of identifier `id` under `count`, its first fields `fields` and the others zero.
+    pub fn read(bus: &Bus, id: &Expr, count: Expr, fields: &[Expr]) -> Vec<Expr> {
+        assert!(fields.len() <= FIELDS, "an entry's fields");
+        let mut tuple = vec![Expr::constant(bus.kinds), id.clone(), count];
+        tuple.extend(fields.iter().cloned());
+        tuple.resize(3 + FIELDS, Expr::zero());
+        tuple
+    }
+
+    /// Read the entry whose identifier's exponent is `at`: its identifier, the count the reader takes it under, and
+    /// its fields.
+    ///
+    /// # Panics
+    ///
+    /// If the table has no such entry.
+    pub fn take(&self, trace: &mut Trace, at: u64) -> (u64, u64, [K; FIELDS]) {
+        let row = *self.rows.get(&at).expect("an entry of the node's kinds");
+        trace.kinds.resize(self.entries.len(), 0);
+        let count = trace.kinds[row];
+        trace.kinds[row] += 1;
+        (gpow(at).0, gpow(count).0, self.entries[row].fields)
+    }
+
+    /// The table's rows, once every reader has read: an entry's row takes it back under the count its readers left.
+    pub fn fill(&self, trace: &mut Trace) {
+        trace.kinds.resize(self.entries.len(), 0);
+        for row in 0..self.entries.len() {
+            let mut cells = trace.row(self.table);
+            cells.set(&self.reads, gpow(trace.kinds[row]).0);
+            trace.push(self.table, cells);
+        }
+    }
+}
