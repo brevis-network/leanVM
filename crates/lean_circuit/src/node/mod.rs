@@ -1086,8 +1086,10 @@ impl Node {
         let mut requests = Requests::default();
         let mut tables = Vec::new();
         let rows = |param: usize| Count::Param(param);
+        // The table of kinds is the first: its columns' places among a node's are then the same in every node.
+        let kinds = Kinds::build(&mut tables, &bus, entries);
+        let variables = kinds.variables();
         let lists = ClaimList::build_covered(&mut tables, &shared, &mut channels, bus.cover, &mut requests, rows(36));
-        let variables = kinds::COLUMNS_LOG + entries.len().next_power_of_two().trailing_zeros() as usize;
         let statement = Statement::build(&mut tables, &shared, &bus, &mut requests, &lists, variables);
         // The Keccak component is every kind's: its committed columns ride the spare slots of the Keccak states'
         // block, as many as it has.
@@ -1142,7 +1144,6 @@ impl Node {
         let scans = Scans::build(&mut tables, &bus, rows(33));
         let columns = Columns::build(&mut tables, &bus, rows(34));
         let numbers = Numbers::build(&mut tables, &bus, rows(35));
-        let kinds = Kinds::build(&mut tables, &bus, entries);
         // The calls: each child's first permutation, the one that opens its public input and its digest's, a call
         // a row of the transcript, the paths, the leaves and the lists of claims, and the statement's with its
         // digest's.
@@ -1674,6 +1675,22 @@ impl Node {
             (&self.kinds, number),
         );
         row.set(&c.outputs_at, evaluations.id(script.outputs_at));
+        // Of a child of the node's kind, the table of kinds' constants at the table sumcheck's point: the table is
+        // the child's first, its identifiers' column and its fields' after one committed column, and its point the
+        // sumcheck's from its last challenge back.
+        if own {
+            let height = self.kinds.variables() - kinds::COLUMNS_LOG;
+            let at_table: Vec<E> = (challenges.values.iter().rev().take(height).copied()).collect();
+            for column in 0..=kinds::FIELDS {
+                let bits = (0..kinds::COLUMNS_LOG).map(|bit| E::new((column >> bit & 1) as u64, 0));
+                let point: Vec<E> = bits.chain(at_table.iter().copied()).collect();
+                assert_eq!(
+                    self.kinds.value(&point),
+                    evaluations.values[1 + column],
+                    "the child's table of kinds at the sumcheck's point"
+                );
+            }
+        }
 
         // The child's constraints and its flushes' leaves at the point, a row a multiplication of two programs: each
         // table's sum goes to its row of the shape, each leaf to its flush's row.
@@ -2706,8 +2723,8 @@ impl Child {
         // that kind's.
         let kind_base = t.committed("kind");
         let kind_iv: [Expr; 4] = t.committed_array("kind's iv");
-        let [own, outputs_from, constraints_word] =
-            ["own kind", "outputs from", "constraints"].map(|name| t.committed(name));
+        let own = t.boolean("own kind");
+        let [outputs_from, constraints_word] = ["outputs from", "constraints"].map(|name| t.committed(name));
         let header_reads: [Expr; interp::HEADER] = t.committed_array("header reads");
         // A child of another kind starts its transcript from that kind's IV. The node's own kind's IV is not in
         // the kind: a free value still.
