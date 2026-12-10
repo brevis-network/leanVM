@@ -417,6 +417,7 @@ impl Derived {
 
 /// What a kind's flushes' program runs past the flushes' leaves, which reads the kind alone and no instance of it:
 /// its structure columns at the table sumcheck's point, what its blocks' padding rows add, and its tables' rows.
+#[derive(Clone, Debug)]
 pub struct KindProgram {
     pub steps: Vec<Step>,
     /// The scans the steps read, at the bus's point and at the table sumcheck's, and which of each one's two sums:

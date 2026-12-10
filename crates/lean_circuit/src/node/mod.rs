@@ -660,8 +660,31 @@ pub struct Node {
     kinds: Kinds,
     iv: verifier::Digest,
     others: Vec<(CircuitKind, verifier::Digest)>,
+    /// The programs of each kind the node takes, by the kind's number among them: the witness walks every child of
+    /// a kind by the same ones.
+    programs: Vec<Programs>,
     /// How many of the Keccak table's committed columns ride the spare slots of the Keccak states' block.
     spare: usize,
+}
+
+/// The programs the node runs for a child of a kind: the constraints', the flushes', and what the flushes' holds
+/// past the flushes' leaves, with the scans and the numbers it reads.
+#[derive(Clone, Debug)]
+struct Programs {
+    constraints: Vec<interp::Step>,
+    leaves: Vec<interp::Step>,
+    program: interp::KindProgram,
+}
+
+impl Programs {
+    fn of(kind: &CircuitKind) -> Self {
+        let program = interp::programs(kind);
+        Self {
+            constraints: interp::constraints(kind),
+            leaves: [interp::flushes(kind), program.steps.clone()].concat(),
+            program,
+        }
+    }
 }
 
 /// A child of the node: a kind of circuit, and a proof of an instance of it.
@@ -727,6 +750,9 @@ impl Node {
         );
         node.iv = node.kind.iv();
         node.others = (others.iter().zip(ivs)).map(|(&kind, iv)| (kind.clone(), iv)).collect();
+        node.programs = (std::iter::once(&node.kind).chain(others.iter().copied()))
+            .map(Programs::of)
+            .collect();
         node
     }
 
@@ -951,6 +977,7 @@ impl Node {
             kinds,
             iv: verifier::Digest([0; 32]),
             others: Vec::new(),
+            programs: Vec::new(),
             spare,
         }
     }
@@ -1063,7 +1090,8 @@ impl Node {
         // The program past the flushes' leaves, which reads the child's kind alone: the structure columns at the
         // point, what the padding rows add, and the tables' rows from the child's numbers, the parameters and those
         // the program binds to them.
-        let program = interp::programs(child.kind);
+        let programs = &self.programs[self.number(child)];
+        let program = &programs.program;
         let numbers: Vec<u64> = (params.iter().copied())
             .chain(program.derived.iter().map(|number| number.eval(&params)))
             .collect();
@@ -1403,13 +1431,13 @@ impl Node {
         // The two programs, a row a multiplication: each table's constraints, by Horner's rule from its seed, go to
         // its row of the shape, each flush's leaf to the flush's row.
         let seeds: Vec<E> = chain.iter().map(|link| link.1).collect();
-        let steps = interp::constraints(child.kind);
+        let steps = &programs.constraints;
         row.set(&c.program, gpow(steps.len() as u64).0);
         row.set(&c.entries[17], gpow(trace.len(self.constraints.table) as u64).0);
         let sums = self.constraints.walk(
             trace,
             id,
-            &steps,
+            steps,
             &mut evaluations,
             &mut specials,
             &seeds,
@@ -1473,7 +1501,7 @@ impl Node {
                 (at, reads, E::from(gpow(shape.rows)))
             })
             .collect();
-        let steps = [interp::flushes(child.kind), program.steps].concat();
+        let steps = &programs.leaves;
         row.set(&c.leaf_program, gpow(steps.len() as u64).0);
         row.set(&c.entries[19], gpow(trace.len(self.leaves.table) as u64).0);
         let mut sources = interp::Sources {
@@ -1487,7 +1515,7 @@ impl Node {
         let handed = self.leaves.walk(
             trace,
             id,
-            &steps,
+            steps,
             &mut evaluations,
             &mut specials,
             &[],
