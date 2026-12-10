@@ -16,16 +16,20 @@
 //! weights and `beta`, `xi`, and the constant one, which a term of one evaluation or none multiplies by.
 //!
 //! The flushes' table runs a third kind of unit: a child's structure columns at the point. A structure column is a
-//! sum of terms, each a constant times a function of the row's low bits times a power of `g` in the bits above.
-//! At the point a term is the constant times two values: `eq` of the point's low coordinates and a pattern of bits,
-//! which a unit builds from the pattern one bit shorter and puts on the relay channel for every term that has it;
-//! and the product, up to the table's height, of the factors of the power of `g`, which the rows of another table
-//! put there by height. A column's unit sums its terms, adds the evaluation the proof gave, and must end in zero.
+//! sum of terms, each a constant times a function of the row's low bits times a tail in the bits above, a power of
+//! `g` or the indicator of a row. At the point a term is the constant times two values: the product of its low
+//! factors there, which a unit builds from the product one factor shorter and puts on the relay channel for every
+//! term that has it; and the tail's product up to the table's height, a scan of the table by the rows of another
+//! table. A term the indicator of the table's active rows multiplies is a scan whole, less its part on the padding
+//! rows. A column's unit sums its terms, adds the evaluation the proof gave, and must end in zero.
 //!
 //! And a fourth: what a block's padding rows add to what its table owes the bus. A flush's leaf, plus one, on a
 //! padding row is a polynomial in the table's structure columns, the other columns at their padding values: its
-//! sum over the padding rows is each monomial's sum there, which the rows of another table scan, under `beta` and
-//! the bus's weights. A flush's unit sums those and hands the sum to the flush's row.
+//! sum over the padding rows is each monomial's sum there, a scan's at the bus's point, under `beta` and the bus's
+//! weights. A flush's unit sums those and hands the sum to the flush's row.
+//!
+//! These units read the child's kind and no instance of it: the scans take the tables' heights and rows as the
+//! shape has them, so one program serves a kind's every size.
 //!
 //! And a fifth: the child's tables' rows, from its numbers. A table's rows are a count of the kind's parameters,
 //! and the node counts in powers of `g`: a sum of counts is a product of their powers, a count times a constant a
@@ -38,13 +42,14 @@
 use std::collections::BTreeMap;
 
 use verifier::circuit::{
-    Circuit, CircuitKind, Column, Count, Direction, Expr, Monomial, PARAM_BITS, Structure, TableBuilder, TableKind,
-    gpow,
+    Atom, Circuit, CircuitKind, ColumnKind, Count, Direction, Expr, Monomial, PARAM_BITS, Recipe, Scalar, TableBuilder,
+    TableKind, gpow,
 };
 use verifier::layout::BUS_BITS;
 use verifier::{E, K};
 
 use super::ext::{Ext, define};
+use super::scans::Scan;
 use super::{Bus, Relay, Trace, g_inv, next_ids, row_ids};
 
 /// The values beside a child's evaluations, by their place among them: one more than `beta`; the bus's weights past
@@ -71,10 +76,9 @@ pub enum Value {
     Coordinate(usize),
     /// The value a row of the program put on the channel, by its number among them.
     Published(usize),
-    /// A family's product of powers of `g`, by the family and by its number among the family's.
-    Product(usize, usize),
-    /// A scan's sum over a table's padding rows, by its number among the scans.
-    Scan(usize),
+    /// A scan's sum, by the point it is at, the table sumcheck's or the bus's, by its number among that point's
+    /// scans, and by which sum: over the table's padding rows, or over every row.
+    Sum { at_table: bool, scan: usize, above: bool },
     /// `g` to a number of the child's shape, by its index among the child's numbers.
     Number(usize),
 }
@@ -242,339 +246,146 @@ pub fn constraints(circuit: &Circuit) -> Vec<Step> {
 /// A run of a term's factors: the bit of the first, and the factors `(f_k(0), f_k(1))` from it on, as their words.
 type Run = (usize, Vec<(u64, u64)>);
 
-/// The program of `circuit`'s structure columns at the table sumcheck's point, and the families of products of powers
-/// of `g` it reads: each by the bit it starts at and the power at that bit.
-pub struct Structures {
-    pub steps: Vec<Step>,
-    pub families: Vec<(usize, K)>,
-    /// How many values the program puts on the relay channel.
-    pub published: usize,
-}
-
-/// The program of `circuit`'s structure columns: first the runs of factors the terms share, the shortest first, then
-/// a unit a column.
-///
-/// A term of factors `(a_k, b_k)` at the point `r` is its constant times `prod_k (a_k + r_k (a_k + b_k))`.
-/// From some bit on its factors are `(1, c), (1, c^2), (1, c^4), ..` up to the table's height: the family of that
-/// bit and `c`. Below that bit, and from the first bit it reads, its factors are a run, whose product is a value on
-/// the relay channel: the run one factor shorter times the factor. A run from the first bit drops its last factor,
-/// so that the patterns of the low bits share their starts; another drops its first, so that the indicators of the
-/// rows below a number share that number's high bits.
-///
-/// The runs and the families are read off the columns as the child has them. Those of a column that depends on the
-/// child's parameters, an indicator of a row or of the rows below one, are then the child's and not its kind's.
-///
-/// # Panics
-///
-/// If a column is registered.
-pub fn structures(circuit: &Circuit) -> Structures {
-    // A term: its constant, its run, and the family and number of its product.
-    type Term = (K, Option<Run>, Option<(usize, usize)>);
-    let one = Value::Special(ONE);
-    let unit = (1u64, 1u64);
-    let mut families: Vec<(usize, K)> = Vec::new();
-    let mut columns: Vec<(usize, Vec<Term>)> = Vec::new();
-    let mut offset = 0;
-    for table in &circuit.tables {
-        let height = table.log_height;
-        for (c, column) in table.columns.iter().enumerate() {
-            let Column::Structure(structure) = column else { continue };
-            assert!(structure.registered.is_none(), "a registered column has no formula");
-            let mut terms = Vec::new();
-            for term in &structure.terms {
-                let factor = |k: usize| term.factors.get(k).map_or(unit, |&(a, b)| (a.0, b.0));
-                // The family: the factors from the top down, while each is one and the square root of the one above.
-                let mut start = height;
-                let mut above = None;
-                while start > 0 {
-                    let (a, b) = factor(start - 1);
-                    if a != 1 || above.is_some_and(|above| K(b) * K(b) != above) {
-                        break;
-                    }
-                    above = Some(K(b));
-                    start -= 1;
-                }
-                let product = match above {
-                    Some(power) if power != K(1) => {
-                        let family = (families.iter().position(|&f| f == (start, power))).unwrap_or_else(|| {
-                            families.push((start, power));
-                            families.len() - 1
-                        });
-                        Some((family, height - start - 1))
-                    }
-                    _ => None,
-                };
-                // Below it: the run from the first factor that is not one to the last.
-                let mut past = start;
-                while past > 0 && factor(past - 1) == unit {
-                    past -= 1;
-                }
-                let first = (0..past).find(|&k| factor(k) != unit).unwrap_or(past);
-                let run: Vec<(u64, u64)> = (first..past).map(factor).collect();
-                // A factor that is zero either way makes the term zero.
-                if term.coeff != K(0) && !run.contains(&(0, 0)) {
-                    terms.push((term.coeff, (!run.is_empty()).then_some((first, run)), product));
-                }
-            }
-            columns.push((offset + c, terms));
-        }
-        offset += table.width();
-    }
-
-    // The runs the terms have, and every shorter one they come from.
-    let shorter = |(first, factors): &Run| -> Run {
-        if *first == 0 {
-            (0, factors[..factors.len() - 1].to_vec())
-        } else {
-            (first + 1, factors[1..].to_vec())
-        }
-    };
-    let mut runs: BTreeMap<Run, Value> = BTreeMap::new();
-    for (_, terms) in &columns {
-        for (_, run, _) in terms {
-            let mut run = run.clone();
-            while let Some(own) = run.filter(|own| !own.1.is_empty() && !runs.contains_key(own)) {
-                run = Some(shorter(&own));
-                runs.insert(own, one);
-            }
-        }
-    }
-    let mut steps = Vec::new();
-    let mut published = 0;
-    let mut publish = |steps: &mut Vec<Step>, unit: Vec<Step>| {
-        let start = steps.len();
-        steps.extend(unit);
-        steps[start].keep_leaf = false;
-        steps.last_mut().expect("a unit's steps").ends = Ends::Publish(published);
-        published += 1;
-        Value::Published(published - 1)
-    };
-    // A factor at the point, `a (1 + r_k) + b r_k`: the coordinate, one more than it, or a value of its own.
-    let mut complements: BTreeMap<usize, Value> = BTreeMap::new();
-    let mut factors: BTreeMap<(usize, (u64, u64)), Value> = BTreeMap::new();
-    let mut at_point = |steps: &mut Vec<Step>,
-                        publish: &mut dyn FnMut(&mut Vec<Step>, Vec<Step>) -> Value,
-                        k: usize,
-                        f: (u64, u64)| {
-        if f == (0, 1) {
-            return Value::Coordinate(k);
-        }
-        if let Some(&value) = factors.get(&(k, f)) {
-            return value;
-        }
-        let complement = match complements.get(&k) {
-            Some(&value) => value,
-            None => {
-                let unit = vec![onto_leaf(one, one, K(1)), onto_leaf(Value::Coordinate(k), one, K(1))];
-                let value = publish(steps, unit);
-                complements.insert(k, value);
-                value
-            }
-        };
-        let value = if f == (1, 0) {
-            complement
-        } else {
-            let mut unit = Vec::new();
-            if f.0 != 0 {
-                unit.push(onto_leaf(complement, one, K(f.0)));
-            }
-            if f.1 != 0 {
-                unit.push(onto_leaf(Value::Coordinate(k), one, K(f.1)));
-            }
-            publish(steps, unit)
-        };
-        factors.insert((k, f), value);
-        value
-    };
-    // The shortest first: a run is the one a factor shorter times the factor, where the factor is not one.
-    let mut keys: Vec<Run> = runs.keys().cloned().collect();
-    keys.sort_by_key(|(first, factors)| (factors.len(), *first));
-    for run in keys {
-        let (first, own) = &run;
-        let (k, factor) = if *first == 0 {
-            (own.len() - 1, own[own.len() - 1])
-        } else {
-            (*first, own[0])
-        };
-        let before = (own.len() > 1).then(|| runs[&shorter(&run)]);
-        let value = match (before, factor == unit) {
-            (Some(before), true) => before,
-            (None, true) => one,
-            (before, false) => {
-                let factor = at_point(&mut steps, &mut publish, k, factor);
-                match before {
-                    Some(before) if before != one => publish(&mut steps, vec![onto_leaf(before, factor, K(1))]),
-                    _ => factor,
-                }
-            }
-        };
-        runs.insert(run, value);
-    }
-    // A column: its terms, then the evaluation the proof gave, which the sum is.
-    for (evaluation, terms) in columns {
-        let start = steps.len();
-        for (constant, run, product) in terms {
-            let product = product.map_or(one, |(family, number)| Value::Product(family, number));
-            let run = run.map_or(one, |run| runs[&run]);
-            steps.push(onto_leaf(run, product, constant));
-        }
-        steps.push(Step {
-            ends: Ends::Zero,
-            ..onto_leaf(Value::Evaluation(evaluation), one, K(1))
-        });
-        steps[start].keep_leaf = false;
-    }
-    Structures {
-        steps,
-        families,
-        published,
-    }
-}
-
-/// A scan of a table's padding rows: the table, and a term's factors `(f_k(0), f_k(1))`, one a bit of its height.
+/// A separable function of the row index, as a kind has it at every height: its factors `(f_k(0), f_k(1))` on its
+/// low bits, and past them its tail, bit `k`'s factor `(1, tail^(2^(k - low)))` for `low` low bits. The tail is one
+/// for none, a power of `g` for an identifier of the row, zero for the indicator of a row.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Scan {
-    pub table: usize,
-    pub factors: Vec<(K, K)>,
+struct Form {
+    factors: Vec<(u64, u64)>,
+    tail: u64,
 }
 
-/// The program of what the padding rows of `circuit`'s blocks add, and the scans it reads.
-pub struct Paddings {
-    pub steps: Vec<Step>,
-    pub scans: Vec<Scan>,
-    /// How many values the program puts on the relay channel, those before it counted.
-    pub published: usize,
+impl Form {
+    const ONE: Self = Self {
+        factors: Vec::new(),
+        tail: 1,
+    };
+
+    /// The factor on bit `k`.
+    fn factor(&self, k: usize) -> (K, K) {
+        match self.factors.get(k) {
+            Some(&(clear, set)) => (K(clear), K(set)),
+            None => {
+                let tail = (self.factors.len()..k).fold(K(self.tail), |power, _| power * power);
+                (K(1), tail)
+            }
+        }
+    }
+
+    fn times(&self, other: &Self) -> Self {
+        let low = self.factors.len().max(other.factors.len());
+        let factors = (0..low)
+            .map(|k| {
+                let ((a, b), (c, d)) = (self.factor(k), other.factor(k));
+                ((a * c).0, (b * d).0)
+            })
+            .collect();
+        let tail = self.factor(low).1 * other.factor(low).1;
+        Self { factors, tail: tail.0 }.normal()
+    }
+
+    /// The same function, its tail from as low a bit as it holds from.
+    fn normal(mut self) -> Self {
+        while let Some(&(clear, set)) = self.factors.last() {
+            if clear != 1 || K(set) * K(set) != K(self.tail) {
+                break;
+            }
+            self.tail = set;
+            self.factors.pop();
+        }
+        self
+    }
+
+    /// Whether a bit's factor is zero either way.
+    fn is_zero(&self) -> bool {
+        self.factors.contains(&(0, 0))
+    }
 }
 
-/// The program of what the padding rows of `circuit`'s blocks add to what the tables owe the bus: a unit a flush
-/// whose padding rows add something, after the units that put a monomial's sum on the relay channel where it is of
-/// several scans. The values it puts there are numbered from `published` on.
-///
-/// As the native verifier's `padding_correction`: a flush under a committed gate adds nothing, nor does a table
-/// with no padding row; another's leaf plus one is `beta + 1 + sum_j w_j coord_j`, times the gate if it has one,
-/// with the columns that are no structure column at their padding values.
+/// A term of a structure column, as its kind gives it: a constant; `g` to a count of the parameters, if it has
+/// one; a function of the row index; and whether the indicator of the table's active rows multiplies it.
+#[derive(Clone, Debug)]
+struct Term {
+    constant: K,
+    count: Option<Count>,
+    form: Form,
+    active: bool,
+}
+
+impl Term {
+    fn times(&self, other: &Self) -> Self {
+        Self {
+            constant: self.constant * other.constant,
+            count: match (&self.count, &other.count) {
+                (Some(a), Some(b)) => Some(a.clone() + b.clone()),
+                (count, None) | (None, count) => count.clone(),
+            },
+            form: self.form.times(&other.form),
+            active: self.active || other.active,
+        }
+    }
+}
+
+/// The terms of `recipe`, a structure column of a table of `rows` rows, less those that are zero on every row.
 ///
 /// # Panics
 ///
-/// If a structure column in a flush is registered.
-pub fn paddings(circuit: &Circuit, published: usize) -> Paddings {
-    let one = Value::Special(ONE);
-    let mut steps = Vec::new();
-    let mut scans: Vec<Scan> = Vec::new();
-    let mut published = published;
-    let mut index = 0;
-    for (t, table) in circuit.tables.iter().enumerate() {
-        let height = table.log_height;
-        let structure = |c: usize| match &table.columns[c] {
-            Column::Structure(s) => Some(s),
-            _ => None,
+/// If the recipe takes a form the node has no rows for: a registered column, a scalar picked by a count, the
+/// indicator of a row or of the rows below a number that the parameters set, but for the table's own rows.
+fn terms(recipe: &Recipe, rows: &Count) -> Vec<Term> {
+    assert!(recipe.registered.is_none(), "a registered column has no formula");
+    let mut out = Vec::new();
+    for term in &recipe.terms {
+        let mut own = Term {
+            constant: K(1),
+            count: None,
+            form: Form::ONE,
+            active: false,
         };
-        // A monomial of structure columns: its sum over the padding rows, where it has one.
-        let mut sums: BTreeMap<Vec<usize>, Option<Value>> = BTreeMap::new();
-        for flush in &table.flushes {
-            let own = index;
-            index += 1;
-            let committed_gate = flush.gate.is_some_and(|gate| structure(gate).is_none());
-            if committed_gate || table.rows == 1 << height {
-                continue;
-            }
-            // The polynomial: each monomial's constant under each of `beta + 1` and the weights.
-            let gated = |mut monomial: Vec<usize>| {
-                monomial.extend(flush.gate);
-                monomial.sort_unstable();
-                monomial
-            };
-            let mut poly: BTreeMap<(Vec<usize>, usize), K> = BTreeMap::from([((gated(Vec::new()), ONE_BETA), K(1))]);
-            for (j, coord) in flush.coords.iter().enumerate() {
-                for &(monomial, constant) in coord.terms() {
-                    let mut constant = constant;
-                    let mut columns = Vec::new();
-                    for column in monomial.columns() {
-                        if structure(column).is_some() {
-                            columns.push(column);
-                        } else {
-                            constant = constant * table.padding[column];
-                        }
-                    }
-                    let slot = poly.entry((gated(columns), weight(j))).or_insert(K(0));
-                    *slot = *slot + constant;
+        for scalar in &term.scalars {
+            match scalar {
+                Scalar::Const(constant) => own.constant = own.constant * *constant,
+                Scalar::Gpow(count) => {
+                    own.count = Some(match own.count.take() {
+                        Some(other) => other + count.clone(),
+                        None => count.clone(),
+                    });
                 }
+                Scalar::Select(..) => panic!("a scalar picked by a count is no form the node evaluates"),
             }
-            let mut unit = Vec::new();
-            for ((monomial, under), constant) in poly {
-                if constant == K(0) {
+        }
+        for atom in &term.atoms {
+            let form = match atom {
+                Atom::Bits(factors) => Form {
+                    factors: factors.iter().map(|&(clear, set)| (clear.0, set.0)).collect(),
+                    tail: 1,
+                },
+                Atom::Gpow { shift, stride } => Form {
+                    factors: vec![(1, 1); *shift],
+                    tail: gpow(*stride).0,
+                },
+                // The row's bits, then no bit set above them.
+                Atom::At(Count::Const(row)) => Form {
+                    factors: (0..u64::BITS - row.leading_zeros())
+                        .map(|k| if row >> k & 1 == 1 { (0, 1) } else { (1, 0) })
+                        .collect(),
+                    tail: 0,
+                },
+                Atom::Below(count) if count == rows => {
+                    own.active = true;
                     continue;
                 }
-                let sum = *sums.entry(monomial.clone()).or_insert_with(|| {
-                    // The monomial's terms, each a scan; several are summed once, on the channel.
-                    let product = (monomial.iter()).fold(Structure::constant(K(1)), |product, &c| {
-                        let column = structure(c).expect("a structure column");
-                        assert!(column.registered.is_none(), "a registered column in a flush");
-                        product.times(column)
-                    });
-                    let mut terms = Vec::new();
-                    for term in &product.terms {
-                        let factors: Vec<(K, K)> = (0..height)
-                            .map(|k| term.factors.get(k).copied().unwrap_or((K(1), K(1))))
-                            .collect();
-                        // A term that is zero on every padding row adds nothing: from the low bit up, whether
-                        // some value of the bits so far is not zero, and some value above the rows less one.
-                        let (_, above) = factors.iter().enumerate().fold((true, false), |(all, above), (k, f)| {
-                            let (clear, set) = (f.0 != K(0), f.1 != K(0));
-                            let above = if (table.rows - 1) >> k & 1 == 0 {
-                                (set && all) || (clear && above)
-                            } else {
-                                set && above
-                            };
-                            (all && (clear || set), above)
-                        });
-                        if term.coeff == K(0) || !above {
-                            continue;
-                        }
-                        let scan = Scan { table: t, factors };
-                        let number = scans.iter().position(|other| *other == scan).unwrap_or_else(|| {
-                            scans.push(scan);
-                            scans.len() - 1
-                        });
-                        terms.push((term.coeff, Value::Scan(number)));
-                    }
-                    match terms[..] {
-                        [] => None,
-                        [(K(1), scan)] => Some(scan),
-                        _ => {
-                            let start = steps.len();
-                            steps.extend(terms.iter().map(|&(constant, scan)| Step {
-                                to_leaf: constant,
-                                ..Step::new(First::Read(scan), one)
-                            }));
-                            steps[start].keep_leaf = false;
-                            steps.last_mut().expect("a unit's steps").ends = Ends::Publish(published);
-                            published += 1;
-                            Some(Value::Published(published - 1))
-                        }
-                    }
-                });
-                if let Some(sum) = sum {
-                    unit.push(Step {
-                        to_leaf: constant,
-                        ..Step::new(First::Read(Value::Special(under)), sum)
-                    });
+                Atom::At(_) | Atom::Below(_) => {
+                    panic!("an indicator the parameters place, but the active rows', is no form the node evaluates")
                 }
-            }
-            if let Some(first) = unit.first_mut() {
-                first.keep_leaf = false;
-            }
-            if let Some(last) = unit.last_mut() {
-                last.ends = Ends::Padding(own);
-                steps.extend(unit);
-            }
+            };
+            own.form = own.form.times(&form.normal());
+        }
+        if own.constant != K(0) && !own.form.is_zero() {
+            out.push(own);
         }
     }
-    Paddings {
-        steps,
-        scans,
-        published,
-    }
+    out
 }
 
 /// A number of a child's shape past its parameters, which the prover gives and the rows' program binds: the
@@ -603,14 +414,18 @@ impl Derived {
     }
 }
 
-/// The program of a kind's tables' rows, and the numbers it reads.
-pub struct Counts {
+/// What a kind's flushes' program runs past the flushes' leaves, which reads the kind alone and no instance of it:
+/// its structure columns at the table sumcheck's point, what its blocks' padding rows add, and its tables' rows.
+pub struct KindProgram {
     pub steps: Vec<Step>,
+    /// The scans the steps read, at the bus's point and at the table sumcheck's, and which of each one's two sums:
+    /// the one over every row, the one over the padding rows.
+    pub scans: [Vec<(Scan, [bool; 2])>; 2],
     /// The child's numbers past its parameters.
     pub derived: Vec<Derived>,
     /// Where `g` to each table's rows is on the relay channel.
     pub rows: Vec<Value>,
-    /// How many values the program puts on the relay channel, those before it counted.
+    /// How many values the program puts on the relay channel.
     pub published: usize,
 }
 
@@ -618,18 +433,19 @@ pub struct Counts {
 /// parameter.
 type Power = (u64, Option<Value>);
 
-/// What the rows' program is built from: the units so far, the numbers past the parameters, and the products and
-/// the quotients it has already.
-struct CountsBuilder {
+/// What the program is built from: the units so far, the scans they read, the numbers past the parameters, and
+/// the products and the quotients it has already.
+struct Builder {
     params: usize,
     steps: Vec<Step>,
+    scans: [Vec<(Scan, [bool; 2])>; 2],
     derived: Vec<Derived>,
     published: usize,
     products: BTreeMap<(Value, Value), Value>,
     quotients: Vec<((Count, u64), usize)>,
 }
 
-impl CountsBuilder {
+impl Builder {
     /// A unit of `steps` whose leaf goes on the relay channel.
     fn publish(&mut self, steps: Vec<Step>) -> Value {
         let start = self.steps.len();
@@ -640,12 +456,27 @@ impl CountsBuilder {
         Value::Published(self.published - 1)
     }
 
-    /// A unit of `steps` whose leaf must be zero.
-    fn zero(&mut self, steps: Vec<Step>) {
+    /// A unit of `steps` that ends as `ends` says.
+    fn unit(&mut self, steps: Vec<Step>, ends: Ends) {
         let start = self.steps.len();
         self.steps.extend(steps);
         self.steps[start].keep_leaf = false;
-        self.steps.last_mut().expect("a unit's steps").ends = Ends::Zero;
+        self.steps.last_mut().expect("a unit's steps").ends = ends;
+    }
+
+    /// The sum of `scan`, at the table sumcheck's point or the bus's: over the padding rows, or over every row.
+    fn scan(&mut self, at_table: bool, scan: Scan, above: bool) -> Value {
+        let scans = &mut self.scans[usize::from(at_table)];
+        let number = scans.iter().position(|(other, _)| *other == scan).unwrap_or_else(|| {
+            scans.push((scan, [false; 2]));
+            scans.len() - 1
+        });
+        scans[number].1[usize::from(above)] = true;
+        Value::Sum {
+            at_table,
+            scan: number,
+            above,
+        }
     }
 
     fn product(&mut self, a: Value, b: Value) -> Value {
@@ -693,11 +524,17 @@ impl CountsBuilder {
         let one = Value::Special(ONE);
         let (constant, value) = self.power(count);
         let raised = self.power_of(q, c);
-        self.zero(vec![
-            onto_leaf(value.unwrap_or(one), one, gpow(constant)),
-            onto_leaf(raised, r, K(1)),
-        ]);
-        self.zero(vec![onto_leaf(r, s, K(1)), onto_leaf(one, one, gpow(c - 1))]);
+        self.unit(
+            vec![
+                onto_leaf(value.unwrap_or(one), one, gpow(constant)),
+                onto_leaf(raised, r, K(1)),
+            ],
+            Ends::Zero,
+        );
+        self.unit(
+            vec![onto_leaf(r, s, K(1)), onto_leaf(one, one, gpow(c - 1))],
+            Ends::Zero,
+        );
         (at, at + 1)
     }
 
@@ -705,7 +542,7 @@ impl CountsBuilder {
     ///
     /// # Panics
     ///
-    /// If the count takes a form no table's rows have, or could leave the exponents `g` tells apart.
+    /// If the count takes a form the program has no unit for, or could leave the exponents `g` tells apart.
     fn power(&mut self, count: &Count) -> Power {
         let most = vec![(1u64 << PARAM_BITS) - 1; self.params];
         assert!(
@@ -732,7 +569,306 @@ impl CountsBuilder {
             }
             Count::Div(a, c) => (0, Some(Value::Number(self.divide(a, *c).0))),
             Count::Rem(a, c) => (0, Some(Value::Number(self.divide(a, *c).1))),
-            Count::Less(..) => panic!("a count cut at zero is no table's rows"),
+            Count::Less(..) => panic!("a count cut at zero has no unit"),
+        }
+    }
+
+    /// The units of the kind's structure columns at the table sumcheck's point: first the runs of factors the terms
+    /// share, the shortest first, then a unit a column.
+    ///
+    /// A term at the point `r` is its constant times the product of its factors there, `a_k + r_k (a_k + b_k)`
+    /// each. Its tail's product up to the table's height is a scan's sum over every row. Below the tail its
+    /// factors that are not one are a run, whose product is a value on the relay channel: the run one factor
+    /// shorter times the factor. A run from the first bit drops its last factor, so that the patterns of the low
+    /// bits share their starts; another drops its first. A term the active rows' indicator multiplies is a scan of
+    /// its own: its sum over every row less the one over the padding rows.
+    fn structures(&mut self, kind: &CircuitKind) {
+        /// What a column's unit adds for a term, under the term's constant.
+        enum Part {
+            /// A run's product, where the term has factors that are not one, times its tail's, where it has one.
+            Plain(Option<Run>, Option<Value>),
+            /// The two sums of the term's scan.
+            Active(Value, Value),
+            /// `g` to a count.
+            Count(Count),
+        }
+        let one = Value::Special(ONE);
+        let unit = (1u64, 1u64);
+        let mut columns: Vec<(usize, Vec<(K, Part)>)> = Vec::new();
+        let mut offset = 0;
+        for (t, table) in kind.tables.iter().enumerate() {
+            for (c, column) in table.columns.iter().enumerate() {
+                let ColumnKind::Structure(recipe) = column else {
+                    continue;
+                };
+                let mut parts = Vec::new();
+                for term in terms(recipe, &table.rows) {
+                    let Form { factors, tail } = term.form;
+                    assert!(
+                        factors.len() <= table.min_log_height,
+                        "table {}: as high as its columns' low factors",
+                        table.name
+                    );
+                    let part = match (term.active, term.count) {
+                        (false, None) => {
+                            let low = factors.len();
+                            let scan = Scan {
+                                table: t,
+                                factors: vec![unit; low],
+                                tail,
+                            };
+                            let tail = (tail != 1).then(|| self.scan(true, scan, false));
+                            let first = factors.iter().position(|&factor| factor != unit);
+                            let past = factors
+                                .iter()
+                                .rposition(|&factor| factor != unit)
+                                .map_or(0, |last| last + 1);
+                            Part::Plain(first.map(|first| (first, factors[first..past].to_vec())), tail)
+                        }
+                        (true, None) => {
+                            let scan = Scan {
+                                table: t,
+                                factors,
+                                tail,
+                            };
+                            Part::Active(self.scan(true, scan.clone(), false), self.scan(true, scan, true))
+                        }
+                        (false, Some(count)) => {
+                            assert!(
+                                factors.is_empty() && tail == 1,
+                                "a scalar of the parameters is a column's on every row"
+                            );
+                            Part::Count(count)
+                        }
+                        (true, Some(_)) => panic!("a scalar of the parameters on the active rows alone"),
+                    };
+                    parts.push((term.constant, part));
+                }
+                columns.push((offset + c, parts));
+            }
+            offset += table.width();
+        }
+
+        // The runs the terms have, and every shorter one they come from.
+        let shorter = |(first, factors): &Run| -> Run {
+            if *first == 0 {
+                (0, factors[..factors.len() - 1].to_vec())
+            } else {
+                (first + 1, factors[1..].to_vec())
+            }
+        };
+        let mut runs: BTreeMap<Run, Value> = BTreeMap::new();
+        for (_, parts) in &columns {
+            for (_, part) in parts {
+                let Part::Plain(run, _) = part else { continue };
+                let mut run = run.clone();
+                while let Some(own) = run.filter(|own| !own.1.is_empty() && !runs.contains_key(own)) {
+                    run = Some(shorter(&own));
+                    runs.insert(own, one);
+                }
+            }
+        }
+        // A factor at the point, `a (1 + r_k) + b r_k`: the coordinate, one more than it, or a value of its own.
+        let mut complements: BTreeMap<usize, Value> = BTreeMap::new();
+        let mut factors: BTreeMap<(usize, (u64, u64)), Value> = BTreeMap::new();
+        // The shortest first: a run is the one a factor shorter times the factor, where the factor is not one.
+        let mut keys: Vec<Run> = runs.keys().cloned().collect();
+        keys.sort_by_key(|(first, factors)| (factors.len(), *first));
+        for run in keys {
+            let (first, own) = &run;
+            let (k, factor) = if *first == 0 {
+                (own.len() - 1, own[own.len() - 1])
+            } else {
+                (*first, own[0])
+            };
+            let before = (own.len() > 1).then(|| runs[&shorter(&run)]);
+            let value = match (before, factor == unit) {
+                (Some(before), true) => before,
+                (None, true) => one,
+                (before, false) => {
+                    let at_point = if factor == (0, 1) {
+                        Value::Coordinate(k)
+                    } else if let Some(&value) = factors.get(&(k, factor)) {
+                        value
+                    } else {
+                        let complement = match complements.get(&k) {
+                            Some(&value) => value,
+                            None => {
+                                let value = self.publish(vec![
+                                    onto_leaf(one, one, K(1)),
+                                    onto_leaf(Value::Coordinate(k), one, K(1)),
+                                ]);
+                                complements.insert(k, value);
+                                value
+                            }
+                        };
+                        let value = if factor == (1, 0) {
+                            complement
+                        } else {
+                            let mut steps = Vec::new();
+                            if factor.0 != 0 {
+                                steps.push(onto_leaf(complement, one, K(factor.0)));
+                            }
+                            if factor.1 != 0 {
+                                steps.push(onto_leaf(Value::Coordinate(k), one, K(factor.1)));
+                            }
+                            self.publish(steps)
+                        };
+                        factors.insert((k, factor), value);
+                        value
+                    };
+                    match before {
+                        Some(before) if before != one => self.publish(vec![onto_leaf(before, at_point, K(1))]),
+                        _ => at_point,
+                    }
+                }
+            };
+            runs.insert(run, value);
+        }
+        // A column: its terms, then the evaluation the proof gave, which the sum is.
+        for (evaluation, parts) in columns {
+            let mut steps = Vec::new();
+            for (constant, part) in parts {
+                match part {
+                    Part::Plain(run, tail) => {
+                        let run = run.map_or(one, |run| runs[&run]);
+                        steps.push(onto_leaf(run, tail.unwrap_or(one), constant));
+                    }
+                    Part::Active(all, above) => {
+                        steps.push(onto_leaf(all, one, constant));
+                        steps.push(onto_leaf(above, one, constant));
+                    }
+                    Part::Count(count) => {
+                        let (exponent, value) = self.power(&count);
+                        steps.push(onto_leaf(value.unwrap_or(one), one, constant * gpow(exponent)));
+                    }
+                }
+            }
+            steps.push(onto_leaf(Value::Evaluation(evaluation), one, K(1)));
+            self.unit(steps, Ends::Zero);
+        }
+    }
+
+    /// The units of what the padding rows of the kind's blocks add to what the tables owe the bus: a unit a flush
+    /// whose padding rows can add something, after the units that put a monomial's sum on the relay channel where
+    /// it is of several scans.
+    ///
+    /// As the native verifier's `padding_correction`: a flush under a committed gate adds nothing; another's leaf
+    /// plus one is `beta + 1 + sum_j w_j coord_j`, times the gate if it has one, with the columns that are no
+    /// structure column at their padding values. A monomial's sum over the padding rows is its terms' scans' at
+    /// the bus's point, and a term the active rows' indicator multiplies has none.
+    fn paddings(&mut self, kind: &CircuitKind) {
+        let mut index = 0;
+        for (t, table) in kind.tables.iter().enumerate() {
+            let structure = |c: usize| match &table.columns[c] {
+                ColumnKind::Structure(recipe) => Some(recipe),
+                _ => None,
+            };
+            // A monomial of structure columns: its sum over the padding rows, where it has one.
+            let mut sums: BTreeMap<Vec<usize>, Option<Value>> = BTreeMap::new();
+            for flush in &table.flushes {
+                let own = index;
+                index += 1;
+                if flush.gate.is_some_and(|gate| structure(gate).is_none()) {
+                    continue;
+                }
+                // The polynomial: each monomial's constant under each of `beta + 1` and the weights.
+                let gated = |mut monomial: Vec<usize>| {
+                    monomial.extend(flush.gate);
+                    monomial.sort_unstable();
+                    monomial
+                };
+                let mut poly: BTreeMap<(Vec<usize>, usize), K> =
+                    BTreeMap::from([((gated(Vec::new()), ONE_BETA), K(1))]);
+                for (j, coord) in flush.coords.iter().enumerate() {
+                    for &(monomial, constant) in coord.terms() {
+                        let mut constant = constant;
+                        let mut columns = Vec::new();
+                        for column in monomial.columns() {
+                            if structure(column).is_some() {
+                                columns.push(column);
+                            } else {
+                                constant = constant * table.padding[column];
+                            }
+                        }
+                        let slot = poly.entry((gated(columns), weight(j))).or_insert(K(0));
+                        *slot = *slot + constant;
+                    }
+                }
+                let mut unit = Vec::new();
+                for ((monomial, under), constant) in poly {
+                    if constant == K(0) {
+                        continue;
+                    }
+                    let sum = match sums.get(&monomial) {
+                        Some(&sum) => sum,
+                        None => {
+                            let sum = self.padding_sum(t, &monomial, &|c| {
+                                terms(structure(c).expect("a structure column"), &table.rows)
+                            });
+                            sums.insert(monomial, sum);
+                            sum
+                        }
+                    };
+                    if let Some(sum) = sum {
+                        unit.push(onto_leaf(Value::Special(under), sum, constant));
+                    }
+                }
+                if !unit.is_empty() {
+                    self.unit(unit, Ends::Padding(own));
+                }
+            }
+        }
+    }
+
+    /// The sum over table `t`'s padding rows of a monomial of its structure columns, each column's terms as
+    /// `terms_of` gives them: a scan's sum, or a value the terms' scans' sums are put together into; none where
+    /// every term is zero there.
+    fn padding_sum(&mut self, t: usize, monomial: &[usize], terms_of: &dyn Fn(usize) -> Vec<Term>) -> Option<Value> {
+        let one = Value::Special(ONE);
+        let whole = Term {
+            constant: K(1),
+            count: None,
+            form: Form::ONE,
+            active: false,
+        };
+        let product = monomial.iter().fold(vec![whole], |product, &c| {
+            let column = terms_of(c);
+            (product.iter())
+                .flat_map(|a| column.iter().map(move |b| a.times(b)))
+                .collect()
+        });
+        let mut parts = Vec::new();
+        for term in product {
+            // The active rows' indicator is zero on every padding row.
+            if term.active || term.constant == K(0) || term.form.is_zero() {
+                continue;
+            }
+            let scan = Scan {
+                table: t,
+                factors: term.form.factors,
+                tail: term.form.tail,
+            };
+            let sum = self.scan(false, scan, true);
+            let (constant, scalar) = match term.count {
+                Some(count) => {
+                    let (exponent, value) = self.power(&count);
+                    (term.constant * gpow(exponent), value.unwrap_or(one))
+                }
+                None => (term.constant, one),
+            };
+            parts.push((constant, sum, scalar));
+        }
+        match parts[..] {
+            [] => None,
+            [(K(1), sum, scalar)] if scalar == one => Some(sum),
+            _ => Some(
+                self.publish(
+                    (parts.iter())
+                        .map(|&(constant, sum, scalar)| onto_leaf(sum, scalar, constant))
+                        .collect(),
+                ),
+            ),
         }
     }
 }
@@ -745,21 +881,28 @@ fn onto_leaf(first: Value, second: Value, constant: K) -> Step {
     }
 }
 
-/// The program of `kind`'s tables' rows: `g` to each table's rows, from the powers of the child's numbers. The
-/// values it puts on the relay channel are numbered from `published` on.
+/// What `kind`'s flushes' program runs past the flushes' leaves: a function of the kind alone, the same for every
+/// instance.
+///
+/// The tables' rows: `g` to each table's rows, from the powers of the child's numbers. A sum of counts is a
+/// product of their powers, a count times a constant a power by squares, a quotient by a constant a number the
+/// prover gives.
 ///
 /// # Panics
 ///
-/// If a table's rows take a form the program has no unit for.
-pub fn counts(kind: &CircuitKind, published: usize) -> Counts {
-    let mut builder = CountsBuilder {
+/// If a structure column or a table's rows take a form the program has no unit for.
+pub fn programs(kind: &CircuitKind) -> KindProgram {
+    let mut builder = Builder {
         params: kind.params,
         steps: Vec::new(),
+        scans: [Vec::new(), Vec::new()],
         derived: Vec::new(),
-        published,
+        published: 0,
         products: BTreeMap::new(),
         quotients: Vec::new(),
     };
+    builder.structures(kind);
+    builder.paddings(kind);
     let one = Value::Special(ONE);
     let rows = (kind.tables.iter())
         .map(|table| match builder.power(&table.rows) {
@@ -767,8 +910,9 @@ pub fn counts(kind: &CircuitKind, published: usize) -> Counts {
             (constant, value) => builder.publish(vec![onto_leaf(value.unwrap_or(one), one, gpow(constant))]),
         })
         .collect();
-    Counts {
+    KindProgram {
         steps: builder.steps,
+        scans: builder.scans,
         derived: builder.derived,
         rows,
         published: builder.published,
@@ -776,14 +920,13 @@ pub fn counts(kind: &CircuitKind, published: usize) -> Counts {
 }
 
 /// What a program reads past the child's evaluations and the values beside them: the table sumcheck's point on the
-/// relay channel and how many coordinates it has, the families' products there, the scans' sums there, the child's
-/// numbers' powers there, and where the program's own values go there. And what the walk leaves: each flush's index
-/// whose padding rows add something, with what they add.
+/// relay channel and how many coordinates it has, the scans' sums there, two a scan, at the bus's point and at the
+/// table sumcheck's, the child's numbers' powers there, and where the program's own values go there. And what the
+/// walk leaves: each flush's index whose padding rows add something, with what they add.
 pub struct Sources<'a> {
     pub challenges: &'a mut Relay,
     pub rounds: usize,
-    pub products: &'a mut [Relay],
-    pub scans: &'a mut Relay,
+    pub scans: [&'a mut Relay; 2],
     pub numbers: &'a mut Relay,
     pub published: Relay,
     pub paddings: Vec<(usize, E)>,
@@ -1171,8 +1314,9 @@ impl Program {
                     sources.challenges.read(sources.rounds - 1 - k)
                 }
                 Value::Published(number) => other.expect(missing).published.read(number),
-                Value::Product(family, number) => other.expect(missing).products[family].read(number),
-                Value::Scan(number) => other.expect(missing).scans.read(number),
+                Value::Sum { at_table, scan, above } => {
+                    other.expect(missing).scans[usize::from(at_table)].read(2 * scan + usize::from(above))
+                }
                 Value::Number(index) => other.expect(missing).numbers.read(index),
             }
         };

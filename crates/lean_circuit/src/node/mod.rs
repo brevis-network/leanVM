@@ -33,12 +33,11 @@ mod power;
 mod ring;
 mod ring_weight;
 mod rounds;
+mod scans;
 mod script;
 mod selectors;
 mod shape;
-mod suffix;
 mod table_weights;
-mod tails;
 mod transcript;
 mod weights;
 mod whir;
@@ -67,12 +66,11 @@ use self::power::Power;
 use self::ring::Ring;
 use self::ring_weight::RingWeight;
 use self::rounds::Plain;
+use self::scans::Scans;
 use self::script::Script;
 use self::selectors::Selectors;
 use self::shape::{Shape, TableShape};
-use self::suffix::Suffixes;
 use self::table_weights::TableWeights;
-use self::tails::Tails;
 use self::transcript::{Grind, Sponge, Tr};
 use self::weights::KeccakWeights;
 use self::whir::Whir;
@@ -105,11 +103,11 @@ const EVALS: u64 = 1 << 20;
 /// The exponent, past a child's base, its numbers' identifiers on the relay channel start from: clear of the
 /// evaluations'.
 const NUMBERS: u64 = 1 << 21;
-/// Where a child's structure columns' program finds, past the child's base: the products of powers of `g`, 64 a
-/// family, and the values the program puts on the channel itself.
-const PRODUCTS: u64 = 1 << 25;
+/// Where a child's flushes' program finds, past the child's base: the sums of the scans at the table sumcheck's
+/// point, two a scan, and the values the program puts on the channel itself.
+const TABLE_SCANS: u64 = 1 << 25;
 const PUBLISHED: u64 = 1 << 26;
-/// And where the rows that sum over the child's padding rows find each table's rows and height, and put their sums.
+/// And where the scans find each table's rows and height, and put their sums at the bus's point, two a scan.
 /// The variables of a slot of the Keccak states' block in a child's stack: the block is that many variables higher
 /// than the Keccak table.
 const SLOT_BITS: usize = 6;
@@ -290,12 +288,10 @@ pub struct Bus {
     /// The numbers' rows' state and return.
     nm_wire: K,
     nm_ret: K,
-    /// The rows that multiply the powers of `g` at the table sumcheck's point: their state and return.
-    tl_wire: K,
-    tl_ret: K,
-    /// The rows that sum over a child's padding rows: their state and return; and what a flush's padding rows add,
-    /// from the program's rows to the flush's.
+    /// The rows that scan a child's tables: their state, their sums beside it, and their return; and what a
+    /// flush's padding rows add, from the program's rows to the flush's.
     sf_wire: K,
+    sf_sums: K,
     sf_ret: K,
     cn_pad: K,
     /// The order of a child's blocks: its rows' state and return, a table's nodes, and the public tuple's.
@@ -531,9 +527,8 @@ struct Child {
     /// How many flushes the child has, and how many steps the program of their leaves and of its structure columns.
     flushes: Expr,
     leaf_program: Expr,
-    /// How many rows multiply the structure columns' powers of `g` at the point, and how many sum over the padding
-    /// rows.
-    products: Expr,
+    /// How many rows scan the child's tables at the table sumcheck's point, and how many at the bus's.
+    table_scans: Expr,
     scans: Expr,
     /// Whether a block lies under the second child of the root of each tree: the bus's two, and the stack's.
     tops: [Expr; 3],
@@ -640,8 +635,7 @@ pub struct Node {
     order: Order,
     selectors: Selectors,
     power: Power,
-    tails: Tails,
-    suffixes: Suffixes,
+    scans: Scans,
     columns: Columns,
     numbers: Numbers,
     /// How many of the Keccak table's committed columns ride the spare slots of the Keccak states' block.
@@ -753,9 +747,8 @@ impl Node {
             pw_ret: fresh(),
             nm_wire: fresh(),
             nm_ret: fresh(),
-            tl_wire: fresh(),
-            tl_ret: fresh(),
             sf_wire: fresh(),
+            sf_sums: fresh(),
             sf_ret: fresh(),
             cn_pad: fresh(),
             od_wire: fresh(),
@@ -841,10 +834,9 @@ impl Node {
         let order = Order::build(&mut tables, &bus, rows(30));
         let selectors = Selectors::build(&mut tables, &bus, rows(31));
         let power = Power::build(&mut tables, &bus, rows(32));
-        let tails = Tails::build(&mut tables, &bus, rows(33));
-        let suffixes = Suffixes::build(&mut tables, &bus, rows(34));
-        let columns = Columns::build(&mut tables, &bus, rows(35));
-        let numbers = Numbers::build(&mut tables, &bus, rows(36));
+        let scans = Scans::build(&mut tables, &bus, rows(33));
+        let columns = Columns::build(&mut tables, &bus, rows(34));
+        let numbers = Numbers::build(&mut tables, &bus, rows(35));
         // The calls: each child's first permutation and its link of the statement's chain, and a call a row of the
         // transcript, the paths and the leaves.
         let keccak = tables.len();
@@ -852,7 +844,7 @@ impl Node {
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 37,
+            params: 36,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -890,8 +882,7 @@ impl Node {
             order,
             selectors,
             power,
-            tails,
-            suffixes,
+            scans,
             columns,
             numbers,
             spare,
@@ -947,8 +938,7 @@ impl Node {
             self.order.table,
             self.selectors.table,
             self.power.table,
-            self.tails.table,
-            self.suffixes.table,
+            self.scans.table,
             self.columns.table,
             self.numbers.table,
         ]
@@ -988,13 +978,12 @@ impl Node {
         let circuit = &circuit;
         let layout = CircuitLayout::new(circuit).expect("a verified circuit has a layout");
         let (stack_log, depth) = (layout.stack_log, bus_depth(circuit));
-        // The programs past the flushes' leaves: the structure columns at the point, what the padding rows add, and
-        // the tables' rows from the child's numbers, the parameters and those the rows' program binds to them.
-        let structures = interp::structures(circuit);
-        let paddings = interp::paddings(circuit, structures.published);
-        let counts = interp::counts(child.kind, paddings.published);
+        // The program past the flushes' leaves, which reads the child's kind alone: the structure columns at the
+        // point, what the padding rows add, and the tables' rows from the child's numbers, the parameters and those
+        // the program binds to them.
+        let program = interp::programs(child.kind);
         let numbers: Vec<u64> = (params.iter().copied())
-            .chain(counts.derived.iter().map(|number| number.eval(&params)))
+            .chain(program.derived.iter().map(|number| number.eval(&params)))
             .collect();
         let mut scalars = read.scalars.iter().copied();
         let mut next = || scalars.next().expect("a scalar the native verifier read");
@@ -1329,23 +1318,10 @@ impl Node {
         for (t, (&sum, link)) in sums.iter().zip(&chain).enumerate() {
             assert_eq!(sum, link.2, "table {t}: its constraints at the point, from its seed");
         }
-        // The flushes' leaves, then the child's structure columns at the point, which read the products of powers of
-        // `g` up to their tables' heights and must be the evaluations the proof gave.
-        row.set(&c.entries[23], gpow(trace.len(self.tails.table) as u64).0);
-        let (mut products, first_products) = self.tails.walk(
-            trace,
-            id,
-            &mut challenges,
-            script.table_rounds,
-            &structures.families,
-            base + PRODUCTS,
-        );
-        row.set(
-            &c.products,
-            gpow(products.iter().map(|family| family.values.len() as u64).sum()).0,
-        );
-        // Then what the blocks' padding rows add: each table's rows less one and height go on the relay channel, the
-        // scans read them and the bus's point, and the program's units read the scans' sums.
+        // The flushes' leaves, then the child's structure columns at the point, which must be the evaluations the
+        // proof gave, and what the blocks' padding rows add. Both read scans of the tables: each table's rows less
+        // one and height go on the relay channel, the scans read them and a point's coordinates, the bus's or the
+        // table sumcheck's, and the program's units read the scans' sums.
         let mut on_channel = Relay::new(
             base + SHAPES,
             (shapes.iter())
@@ -1355,18 +1331,41 @@ impl Node {
                 })
                 .collect(),
         );
-        row.set(&c.entries[24], gpow(trace.len(self.suffixes.table) as u64).0);
-        let (mut scans, last_scans) =
-            self.suffixes
-                .walk(trace, id, &mut zeta, &mut on_channel, &paddings.scans, base + SUFFIXES);
-        row.set(
-            &c.scans,
-            gpow(paddings.scans.iter().map(|scan| scan.factors.len() as u64).sum()).0,
+        let scan_rows = |scans: &[(scans::Scan, [bool; 2])]| -> u64 {
+            (scans.iter())
+                .map(|(scan, _)| shapes[scan.table].log_height as u64 + 1)
+                .sum()
+        };
+        row.set(&c.entries[24], gpow(trace.len(self.scans.table) as u64).0);
+        row.set(&c.scans, gpow(scan_rows(&program.scans[0])).0);
+        let (mut bus_sums, bus_lasts) = self.scans.walk(
+            trace,
+            id,
+            &mut zeta,
+            &|bit| bit,
+            gpow(1),
+            &mut on_channel,
+            &program.scans[0],
+            base + SUFFIXES,
+        );
+        // The table sumcheck's point is on the channel from its last coordinate, the first bit's, down.
+        row.set(&c.entries[23], gpow(trace.len(self.scans.table) as u64).0);
+        row.set(&c.table_scans, gpow(scan_rows(&program.scans[1])).0);
+        let rounds = script.table_rounds;
+        let (mut table_sums, table_lasts) = self.scans.walk(
+            trace,
+            id,
+            &mut challenges,
+            &|bit| rounds - 1 - bit,
+            g_inv(),
+            &mut on_channel,
+            &program.scans[1],
+            base + TABLE_SCANS,
         );
         // Then the tables' rows, as powers of `g`: a table's row of the shape reads its own, a number's power or a
         // value the program puts on the channel.
-        let mut published = Relay::new(base + PUBLISHED, vec![E::ZERO; counts.published]);
-        let rows_read: Vec<(u64, u64, E)> = (counts.rows.iter().zip(&shapes))
+        let mut published = Relay::new(base + PUBLISHED, vec![E::ZERO; program.published]);
+        let rows_read: Vec<(u64, u64, E)> = (program.rows.iter().zip(&shapes))
             .map(|(&value, shape)| {
                 let (at, reads, _) = match value {
                     interp::Value::Number(index) => numbers.read(index),
@@ -1376,14 +1375,13 @@ impl Node {
                 (at, reads, E::from(gpow(shape.rows)))
             })
             .collect();
-        let steps = [interp::flushes(circuit), structures.steps, paddings.steps, counts.steps].concat();
+        let steps = [interp::flushes(circuit), program.steps].concat();
         row.set(&c.leaf_program, gpow(steps.len() as u64).0);
         row.set(&c.entries[19], gpow(trace.len(self.leaves.table) as u64).0);
         let mut sources = interp::Sources {
             challenges: &mut challenges,
             rounds: script.table_rounds,
-            products: &mut products,
-            scans: &mut scans,
+            scans: [&mut bus_sums, &mut table_sums],
             numbers: &mut numbers,
             published,
             paddings: Vec::new(),
@@ -1398,7 +1396,7 @@ impl Node {
             Some(&mut sources),
         );
         // The rows the program derived are the tables'.
-        for (t, (&value, read)) in counts.rows.iter().zip(&rows_read).enumerate() {
+        for (t, (&value, read)) in program.rows.iter().zip(&rows_read).enumerate() {
             let derived = match value {
                 interp::Value::Number(index) => sources.numbers.values[index],
                 interp::Value::Published(number) => sources.published.values[number],
@@ -1418,8 +1416,8 @@ impl Node {
                 "flush {at}: what its padding rows add"
             );
         }
-        self.tails.close(trace, &products, &first_products);
-        self.suffixes.close(trace, &scans, &last_scans);
+        self.scans.close(trace, &bus_sums, &bus_lasts);
+        self.scans.close(trace, &table_sums, &table_lasts);
         // The program hands out a leaf less its last term, the one of a gated leaf or `beta`. A flush's row weighs its
         // leaf by its block's selector, and a table's last hands the table's two sums to its row of the shape.
         assert_eq!(handed.len(), native_leaves.len(), "a leaf a flush");
@@ -2244,8 +2242,8 @@ impl Child {
         ]
         .map(|name| t.committed(name));
         let beta = Ext::committed(&mut t, "beta");
-        let products_count = t.committed("id products");
-        let scans_count = t.committed("padding sums");
+        let table_scans_count = t.committed("table scans");
+        let scans_count = t.committed("bus scans");
         let public_node = t.committed("public node");
         let tops: [Expr; 3] = t.committed_array("top");
         let states_node = t.committed("states node");
@@ -2624,21 +2622,32 @@ impl Child {
             Program::call(bus, true, &entries[19], &id, leaf_steps.clone()),
         );
         t.pull("child: flushes' leaves return", Program::returned(bus, true, &id));
-        // The child's structure columns at the point are units of that program too: each must be the evaluation the
-        // proof gave. The products of powers of `g` they read, up to each height, are other rows': how many is the
-        // kind's and the shape's, a free value for now.
-        t.push(
-            "child: id products",
-            Tails::call(bus, &entries[23], &id, products_count.clone()),
-        );
-        t.pull("child: id products return", vec![c(bus.tl_ret), id.clone()]);
-        // And what the blocks' padding rows add: the sums over the padding rows are other rows', a bit of a table's
-        // height each, from the bus's point; how many is the kind's and the shape's too.
-        t.push(
-            "child: padding sums",
-            Suffixes::call(bus, &entries[24], &id, scans_count.clone(), &base * gpow(ZETA)),
-        );
-        t.pull("child: padding sums return", vec![c(bus.sf_ret), id.clone()]);
+        // The child's structure columns at the point are units of that program too, each the evaluation the proof
+        // gave, and so is what the blocks' padding rows add. The scans of the child's tables they read are other
+        // rows', called a point at a time: the bus's, whose coordinates are on the relay channel from a table's
+        // first bit's up, and the table sumcheck's, from its last coordinate, the first bit's, down. How many rows
+        // each call takes is the kind's and the shape's, a free value for now.
+        for (label, entry, count, point, step) in [
+            ("bus", &entries[24], &scans_count, &base * gpow(ZETA), gpow(1)),
+            (
+                "table",
+                &entries[23],
+                &table_scans_count,
+                &(&base * &table_rounds) * gpow(TABLE_CHALLENGES - 1),
+                g_inv(),
+            ),
+        ] {
+            for (tuple, part) in Scans::call(bus, entry, &id, count.clone(), point, step)
+                .into_iter()
+                .zip(["state", "sums"])
+            {
+                t.push(format!("child: {label} scans' {part}"), tuple);
+            }
+            t.pull(
+                format!("child: {label} scans return"),
+                Scans::returned(bus, &id, &Expr::constant(step)),
+            );
+        }
         // The child's flushes, a row each, take the leaves the program hands out: how many is the kind's.
         t.push(
             "child: flushes",
@@ -3142,7 +3151,7 @@ impl Child {
             one_reads,
             flushes: flushes_count,
             leaf_program: leaf_steps,
-            products: products_count,
+            table_scans: table_scans_count,
             scans: scans_count,
             tops,
             public_node,
