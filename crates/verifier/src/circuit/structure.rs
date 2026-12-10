@@ -205,9 +205,13 @@ impl Structure {
 
     /// `sum_v values[v] * [low bits of z == v]`, a value per class of row, `values.len()` a power of two.
     ///
-    /// A verifier pays for every term, so the column is written in as few as these shapes give: one where the values
-    /// are a product over the bits; a constant and one a bit where they are a sum over the bits; else the commonest
-    /// value everywhere, and each other value on the patterns of high bits that hold it, the bits below free.
+    /// A verifier pays for every term, so the column takes the first of these shapes its values allow: one term where
+    /// they are a product over the bits; a constant and one term a bit where they are a sum over the bits; else the
+    /// commonest value everywhere, and each other value on the blocks of classes that share their high bits and hold
+    /// it.
+    ///
+    /// The first two shapes drop the high bits the values do not depend on, so the column can read fewer bits than
+    /// its classes have: it does not by itself make a table as tall as them.
     pub fn by_low_bits(values: &[K]) -> Self {
         let bits = values.len().trailing_zeros() as usize;
         assert!(values.len().is_power_of_two(), "a value per class of the low bits");
@@ -230,26 +234,37 @@ impl Structure {
         // A sum over the bits: `values[0] + sum_(k set) (values[2^k] + values[0])`.
         let steps: Vec<K> = (0..bits).map(|k| values[1 << k] + values[0]).collect();
         if (0..values.len()).all(|v| values[v] == set(v).fold(values[0], |sum, k| sum + steps[k])) {
-            let mut out = Self::constant(values[0]).scaled(K(1));
-            for (k, &step) in steps.iter().enumerate() {
+            let mut terms = vec![Separable {
+                coeff: values[0],
+                factors: Vec::new(),
+            }];
+            terms.extend(steps.iter().enumerate().map(|(k, &step)| {
                 let mut factors = vec![(K(1), K(1)); k];
                 factors.push((K(0), K(1)));
-                out = out + Self::separable(vec![Separable { coeff: step, factors }]).scaled(K(1));
-            }
-            return out;
+                Separable { coeff: step, factors }
+            }));
+            return Self::nonzero(terms);
         }
-        // The commonest value, the first of them, then the others where they are.
-        let count = |value: K| values.iter().filter(|&&other| other == value).count();
-        let common = (values.iter().copied()).fold(
-            values[0],
-            |best, value| {
-                if count(value) > count(best) { value } else { best }
-            },
-        );
+        // The commonest value, the least of them so that zero, which costs no term, comes first, then the others
+        // where they are.
+        let mut sorted: Vec<u64> = values.iter().map(|value| value.0).collect();
+        sorted.sort_unstable();
+        let common = (sorted.chunk_by(|a, b| a == b))
+            .max_by_key(|run| (run.len(), std::cmp::Reverse(run[0])))
+            .map_or(K(0), |run| K(run[0]));
         let others: Vec<K> = values.iter().map(|&value| value + common).collect();
-        let mut terms = Vec::new();
+        let mut terms = vec![Separable {
+            coeff: common,
+            factors: Vec::new(),
+        }];
         blocks(&others, 0, bits, bits, &mut terms);
-        Self::constant(common).scaled(K(1)) + Self::separable(terms)
+        Self::nonzero(terms)
+    }
+
+    /// The sum of the terms whose constant is not zero.
+    fn nonzero(mut terms: Vec<Separable>) -> Self {
+        terms.retain(|term| term.coeff != K(0));
+        Self::separable(terms)
     }
 
     /// The indicator of the rows below `t`, over `bits` bits of the row index.
@@ -541,6 +556,33 @@ mod tests {
             [K(3), K(0), K(5), K(6), K(3), K(5)]
         );
         assert_eq!(gpow(64) * gpow(u64::MAX - 64), K(1), "g has order 2^64 - 1");
+    }
+
+    /// A value per class of the low bits, in each shape the column takes: its rows, its terms, the bits it reads.
+    #[test]
+    fn a_value_per_class_in_few_terms() {
+        let product: Vec<K> = (0..8).map(|v| K(5) * gpow(3 * v)).collect();
+        let low_two: Vec<K> = (0..8).map(|v| gpow(v & 3)).collect();
+        let sum: Vec<K> = (0..8u64).map(|v| K(7 ^ ((v & 1) * 9) ^ ((v >> 2) * 0x30))).collect();
+        let blocks = [3, 0, 5, 6, 0, 0, 5, 9].map(K);
+        let tied = [4, 0, 0, 4, 7, 7, 1, 2].map(K);
+        let cases: [(&[K], usize, usize); 6] = [
+            (&product, 1, 3),
+            (&low_two, 1, 2),
+            (&sum, 3, 3),
+            (&blocks, 5, 3),
+            (&tied, 5, 3),
+            (&[K(0)], 0, 0),
+        ];
+        for (values, terms, bits) in cases {
+            let column = Structure::by_low_bits(values);
+            let n = values.len() as u64;
+            assert!(
+                (0..4 * n).all(|z| column.at(z) == values[(z % n) as usize]),
+                "{values:?}"
+            );
+            assert_eq!((column.terms.len(), column.bits()), (terms, bits), "{values:?}");
+        }
     }
 
     /// A registered column, alone and with separable terms, against its values: extension, suffix sums, digest.
