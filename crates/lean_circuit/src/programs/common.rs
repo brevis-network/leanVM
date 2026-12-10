@@ -358,8 +358,8 @@ impl ClaimList {
             Claims::Covered(_) => {
                 let scheme = t.committed("scheme");
                 let pulls = t.boolean("pulls");
-                let taken: [Expr; 3] = std::array::from_fn(|k| t.committed(format!("claim {k} taken")));
-                let put: [Expr; 3] = std::array::from_fn(|k| t.committed(format!("claim {k} put")));
+                let taken: [Expr; 3] = std::array::from_fn(|k| t.boolean(format!("claim {k} taken")));
+                let put: [Expr; 3] = std::array::from_fn(|k| t.boolean(format!("claim {k} put")));
                 for k in 0..3 {
                     t.constrain(&(&(&emits[k] * &pulls) + &taken[k]));
                     t.constrain(&(&(&emits[k] + &taken[k]) + &put[k]));

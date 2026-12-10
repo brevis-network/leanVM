@@ -340,11 +340,13 @@ pub fn run_node(
         leaf_log_inv_rate,
     )
     .expect("the leaf proves");
+    let leaf_claims = XmssCircuit::claims(&signers);
     let child = ChildProof {
         kind: &leaf.kind,
         iv: leaf_iv,
         public_input: leaf_public,
         proof: &leaf_proof,
+        claims: [&leaf_claims, &[]],
     };
     // The node over the leaf, once: its proof is the child of the node above it, which walks the node's rate.
     let below = Node::new(leaf_log_inv_rate, &[&leaf.kind]);
@@ -364,6 +366,7 @@ pub fn run_node(
             iv: below.kind.iv(),
             public_input: first.public,
             proof: &first_proof,
+            claims: [&first.claims[0], &first.claims[1]],
         };
         (child, Node::new(log_inv_rate, &[&below.kind]))
     } else {

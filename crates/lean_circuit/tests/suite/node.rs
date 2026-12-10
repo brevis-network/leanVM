@@ -14,12 +14,19 @@ struct Leaf {
     iv: verifier::Digest,
     public: [u8; 32],
     proof: Vec<u8>,
+    claims: Vec<[u64; 8]>,
     stack_log: usize,
     bus_depth: usize,
 }
 
 fn leaf(n: usize) -> Leaf {
-    let signers = aggregation::signers_cache::get_signers::<StableProver>(n)[..n].to_vec();
+    leaf_of(0..n)
+}
+
+/// The leaf over the signers of a range.
+fn leaf_of(signers: std::ops::Range<usize>) -> Leaf {
+    let n = signers.len();
+    let signers = aggregation::signers_cache::get_signers::<StableProver>(signers.end)[signers].to_vec();
     let xmss = XmssCircuit::new(n);
     let (witness, public) = xmss.witness(&signers);
     let kind_iv = xmss.kind.iv();
@@ -32,6 +39,7 @@ fn leaf(n: usize) -> Leaf {
         iv: kind_iv,
         public,
         proof,
+        claims: XmssCircuit::claims(&signers),
         stack_log: CircuitLayout::new(&xmss.circuit).expect("a leaf's layout").stack_log,
         bus_depth: bus_depth(&xmss.circuit),
     }
@@ -44,6 +52,7 @@ impl Leaf {
             iv: self.iv,
             public_input: self.public,
             proof: &self.proof,
+            claims: [&self.claims, &[]],
         }
     }
 }
@@ -92,7 +101,7 @@ fn one_node_walks_leaves_of_every_size() {
 }
 
 /// One node over several children: leaves of different sizes, a row of the child table each, every loop called a
-/// child at a time. The node's public input is the chain over its children, so it changes with their order.
+/// child at a time. The node states its children's claims, whatever their order.
 #[test]
 fn one_node_walks_several_children() {
     let node = Node::new(2, &[&XmssCircuit::kind()]);
@@ -118,10 +127,47 @@ fn one_node_walks_several_children() {
     );
     assert_eq!(instance.params[0], 3, "a row a child");
     let swapped = node.instance(&[children[1], children[0], children[2]]);
-    assert_ne!(
+    assert_eq!(
         swapped.public, instance.public,
-        "the statement is of the children in their order"
+        "the statement is of the children's claims, in no order of the children"
     );
+}
+
+/// What a node states: its children's claims of each scheme, in order, each once, whatever claims the children
+/// share. Its proof verifies on them, and on no other list.
+#[test]
+fn a_node_states_its_childrens_claims() {
+    let node = Node::new(2, &[&XmssCircuit::kind()]);
+    // Two leaves that share two of their signatures.
+    let leaves = [leaf_of(0..3), leaf_of(1..5)];
+    let children: Vec<ChildProof> = leaves.iter().map(Leaf::child).collect();
+    let instance = node.instance(&children);
+    if let Err(errors) = check(&instance.circuit, &instance.witness, &instance.public) {
+        panic!("shared claims: {}", report(&errors));
+    }
+    let stated = &instance.claims[0];
+    assert_eq!(stated.len(), 5, "five signers, two of them twice");
+    let (proof, _) = prove_kind(
+        node.kind.iv(),
+        &instance.params,
+        &instance.circuit,
+        &instance.witness,
+        &instance.public,
+        1,
+    )
+    .expect("the node proves");
+    node.verify([stated, &[]], &proof)
+        .expect("the node verifies on its claims");
+    let mut other = stated.clone();
+    other[2][0] ^= 1;
+    assert!(node.verify([&other, &[]], &proof).is_err(), "another claim");
+    assert!(node.verify([&stated[..4], &[]], &proof).is_err(), "a claim less");
+    let mut swapped = stated.clone();
+    swapped.swap(0, 1);
+    assert!(node.verify([&swapped, &[]], &proof).is_err(), "claims out of order");
+    let mut twice = stated.clone();
+    twice.insert(1, stated[0]);
+    assert!(node.verify([&twice, &[]], &proof).is_err(), "a claim twice");
 }
 
 /// What the tables check: a changed value in a row of each fails the circuit.
@@ -289,6 +335,7 @@ fn node_over_node_cost() {
         iv: below.kind.iv(),
         public_input: first.public,
         proof: &proof,
+        claims: [&first.claims[0], &first.claims[1]],
     };
     let instance = above.instance(&[child]);
     check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
@@ -397,6 +444,7 @@ fn one_node_walks_leaves_of_two_kinds() {
     let sphincs = SphincsCircuit::new(1);
     let signers = aggregation::signers_cache::get_lean_sphincs_signers::<StableProver>(1)[..1].to_vec();
     let (witness, public) = sphincs.witness(&signers);
+    let sphincs_claims = SphincsCircuit::claims(&signers);
     let sphincs_iv = sphincs.kind.iv();
     let (sphincs_proof, _) =
         prove_kind(sphincs_iv, &[1], &sphincs.circuit, &witness, &public, 2).expect("the leaf proves");
@@ -409,6 +457,7 @@ fn one_node_walks_leaves_of_two_kinds() {
             iv: sphincs_iv,
             public_input: public,
             proof: &sphincs_proof,
+            claims: [&[], &sphincs_claims],
         },
     ];
     let instance = node.instance(&children);

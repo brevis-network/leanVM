@@ -6,8 +6,10 @@
 //! it starts from to its last check; the Keccak reduction; the ring switch; the batch of the stacked claims; and
 //! WHIR. What depends on the child's kind, its constraints, its flushes' leaves, its structure columns and its
 //! padding rows, is a program a table runs, a row a multiplication.
-//! The node's public input is a chain over its children: each child's digest is the hash of the node's seed, the
-//! digest of the child before, and the child's IV and public input.
+//! The node's public input is a leaf's: the hash of the two lists of claims it states, a scheme each. A child's row
+//! opens the child's public input and hashes the child's two lists, which puts their claims on a channel; the
+//! node's statement hashes the lists the node states, which takes theirs off. So a claim the node states is one a
+//! child it verified states.
 //!
 //! **It is not a sound verifier yet.** Every step is checked against the next, but from inputs that are free
 //! values still: the programs and the other data of the child's kind (its tables' least heights, which table and
@@ -76,7 +78,10 @@ use self::table_weights::TableWeights;
 use self::transcript::{Grind, Sponge, Tr};
 use self::weights::KeccakWeights;
 use self::whir::Whir;
-use crate::programs::common::{Requests, SharedChannels, bytes_of, lanes, one_block_expr, one_block_lanes, row_ids};
+use crate::programs::common::{
+    CLAIM_LANES, ClaimList, ListRows, Requests, SharedChannels, bytes_of, empty_list_digest, list_digest,
+    native_statement, one_block_expr, one_block_lanes, row_ids, statement_seed,
+};
 use crate::witness::{CircuitWitness, KeccakCall};
 
 /// The log of the identifiers a child keeps to itself on a channel: its scalars, its challenges, its points'
@@ -292,6 +297,8 @@ pub struct Bus {
     nm_ret: K,
     /// The entries of the node's kinds, which rows read as often as they ask.
     kinds: K,
+    /// The claims the children's lists put and the node's lists take.
+    cover: K,
     /// The rows that scan a child's tables: their state, their sums beside it, and their return; and what a
     /// flush's padding rows add, from the program's rows to the flush's.
     sf_wire: K,
@@ -461,9 +468,11 @@ struct Child {
     table: usize,
     requests: u64,
     /// The request identifiers of the statement's chain, and the row's link: the digest before it and its own.
+    /// The request identifiers of the calls that open the children's public inputs, what the row's call leaves,
+    /// and the child's two lists of claims, a scheme each.
     chain: u64,
-    before: [Expr; 4],
     digest: [Expr; 16],
+    lists: [ChildList; 2],
     iv: [Expr; 4],
     public: [Expr; 4],
     init_out: Ext,
@@ -603,18 +612,63 @@ struct Child {
     point: Expr,
 }
 
-/// The node's statement: one row that hashes the child's IV and public input into the node's public input.
+/// The node's statement: one row that hashes the lists of claims the node states into its public input.
 #[derive(Clone, Debug)]
 struct Statement {
     table: usize,
-    /// How many children the node has, as a power of `g`, and the digest the last leaves: the node's public input.
+    /// The exponent of its call's request.
+    request: u64,
+    /// How many children the node has, as a power of `g`.
     count: Expr,
-    output: [Expr; 4],
+    /// Four lists, each of which takes its claims off the channel: the two the node states, a scheme each, then
+    /// the two of the claims its children state beside those. A list's first row among the lists' rows, `g` to how
+    /// many claims it has, and the request of its last call.
+    entries: [Expr; 4],
+    counts: [Expr; 4],
+    requests: [Expr; 4],
+    /// What the stated lists' last calls leave, their digests first, and what the statement's call leaves, the
+    /// node's public input first.
+    digests: [[Expr; 16]; 2],
+    output: [Expr; 16],
+    /// The first lanes the other two lists' last calls leave: every call's are taken.
+    others: [[Expr; 2]; 2],
 }
 
-/// The seed of the node's statement.
-fn statement_seed() -> [u64; 4] {
-    lanes(&keccak256::hash(b"leanCircuit node v0"))
+/// What a child's row holds of one of the child's two lists of claims: whether the child has claims of the scheme;
+/// `g` to how many; the list's first row among the lists' rows; the request of its last call; and what that call
+/// leaves, the list's digest first, or the empty list's digest.
+#[derive(Clone, Debug)]
+struct ChildList {
+    has: Expr,
+    count: Expr,
+    entry: Expr,
+    request: Expr,
+    out: [Expr; 16],
+}
+
+/// The lists' table in a witness walk, as the lists' rows.
+struct TraceRows<'a> {
+    trace: &'a mut Trace,
+    table: usize,
+}
+
+impl ListRows for TraceRows<'_> {
+    fn set(&mut self, row: usize, column: &Expr, value: u64) {
+        while self.trace.len(self.table) <= row {
+            let empty = self.trace.row(self.table);
+            self.trace.push(self.table, empty);
+        }
+        self.trace.row_mut(self.table, row).set(column, value);
+    }
+
+    fn call(&mut self, req: u64, input: [u64; STATE_LANES], wide: bool, full: bool) -> [u64; STATE_LANES] {
+        self.trace.call(req, input, wide, full)
+    }
+}
+
+/// A claim's place in a list a node states: by its bytes, the public key's then the message's.
+fn claim_bytes(claim: &[u64; CLAIM_LANES]) -> [[u8; 8]; CLAIM_LANES] {
+    claim.map(u64::to_le_bytes)
 }
 
 /// The node: its kind, which reads no child's size, and its tables' columns.
@@ -655,6 +709,7 @@ pub struct Node {
     scans: Scans,
     columns: Columns,
     numbers: Numbers,
+    lists: ClaimList,
     /// The kinds of child the node takes, as its table of entries holds them: its own kind first, whose IV is
     /// `iv`, then the others, each with its IV.
     kinds: Kinds,
@@ -698,6 +753,8 @@ pub struct ChildProof<'a> {
     pub public_input: [u8; 32],
     /// The child's proof, which leads with its parameters.
     pub proof: &'a [u8],
+    /// The claims the child states, a list a scheme, as its statement hashes them.
+    pub claims: [&'a [[u64; CLAIM_LANES]]; 2],
 }
 
 /// A node's instance on its children: the circuit, its witness, its public input and its parameters.
@@ -711,6 +768,8 @@ pub struct NodeInstance {
     pub witness: CircuitWitness,
     /// The node's public input.
     pub public: [u8; 32],
+    /// The claims the node states, a list a scheme: its children's, in order, each once.
+    pub claims: [Vec<[u64; CLAIM_LANES]>; 2],
 }
 
 impl Node {
@@ -835,6 +894,7 @@ impl Node {
             nm_wire: fresh(),
             nm_ret: fresh(),
             kinds: fresh(),
+            cover: fresh(),
             sf_wire: fresh(),
             sf_sums: fresh(),
             sf_ret: fresh(),
@@ -880,7 +940,8 @@ impl Node {
         let mut requests = Requests::default();
         let mut tables = Vec::new();
         let rows = |param: usize| Count::Param(param);
-        let statement = Statement::build(&mut tables, &shared, &bus);
+        let lists = ClaimList::build_covered(&mut tables, &shared, &mut channels, bus.cover, &mut requests, rows(36));
+        let statement = Statement::build(&mut tables, &shared, &bus, &mut requests, &lists);
         // The Keccak component is every kind's: its committed columns ride the spare slots of the Keccak states'
         // block, as many as it has.
         let spare = (keccak_component_kind(&shared.keccak, Count::Const(1)).columns.iter())
@@ -890,7 +951,16 @@ impl Node {
             spare <= verifier::layout::QKECCAK_SPARE,
             "the Keccak component's columns fit the spare slots"
         );
-        let child = Child::build(&mut tables, &shared, &bus, &mut requests, rows(0), log_inv_rate, spare);
+        let child = Child::build(
+            &mut tables,
+            &shared,
+            &bus,
+            &mut requests,
+            rows(0),
+            log_inv_rate,
+            spare,
+            &lists,
+        );
         let tr = Tr::build(&mut tables, &shared, &bus, &mut requests, rows(1));
         let grind = Grind::build(&mut tables, &shared, &bus, rows(2));
         let samples = Samples::build(&mut tables, &bus, rows(3));
@@ -926,14 +996,14 @@ impl Node {
         let columns = Columns::build(&mut tables, &bus, rows(34));
         let numbers = Numbers::build(&mut tables, &bus, rows(35));
         let kinds = Kinds::build(&mut tables, &bus, entries);
-        // The calls: each child's first permutation and its link of the statement's chain, and a call a row of the
-        // transcript, the paths and the leaves.
+        // The calls: each child's first permutation and the one that opens its public input, a call a row of the
+        // transcript, the paths, the leaves and the lists of claims, and the statement's.
         let keccak = tables.len();
-        let calls = rows(0) + rows(0) + rows(1) + rows(11) + rows(12);
+        let calls = rows(0) + rows(0) + rows(1) + rows(11) + rows(12) + rows(36) + 1;
         tables.push(keccak_component_kind(&shared.keccak, calls));
         let kind = CircuitKind {
             name: format!("leanCircuit node v0, rate 1/{}", 1 << log_inv_rate),
-            params: 36,
+            params: 37,
             tables,
             keccak: KeccakSpec {
                 table: keccak,
@@ -974,6 +1044,7 @@ impl Node {
             scans,
             columns,
             numbers,
+            lists,
             kinds,
             iv: verifier::Digest([0; 32]),
             others: Vec::new(),
@@ -1006,12 +1077,28 @@ impl Node {
         assert!(!children.is_empty(), "a node of a child at least");
         let widths = self.kind.tables.iter().map(TableKind::width).collect();
         let mut trace = Trace::new(widths);
-        let mut digest = [0u64; 4];
         for (z, child) in children.iter().enumerate() {
-            digest = self.walk(&mut trace, child, z, digest);
+            self.walk(&mut trace, child, z);
         }
         self.kinds.fill(&mut trace);
-        let statement = self.statement.fill(&mut trace, children.len(), digest);
+        // The lists the node states: its children's claims of each scheme, in order, each once. The others its
+        // children state are taken beside them.
+        let mut claims: [Vec<[u64; CLAIM_LANES]>; 2] = [Vec::new(), Vec::new()];
+        let mut others: [Vec<[u64; CLAIM_LANES]>; 2] = [Vec::new(), Vec::new()];
+        for scheme in 0..2 {
+            let mut all: Vec<[u64; CLAIM_LANES]> = (children.iter())
+                .flat_map(|child| child.claims[scheme].iter().copied())
+                .collect();
+            all.sort_unstable_by_key(claim_bytes);
+            for claim in all {
+                if claims[scheme].last() == Some(&claim) {
+                    others[scheme].push(claim);
+                } else {
+                    claims[scheme].push(claim);
+                }
+            }
+        }
+        let statement = (self.statement).fill(&mut trace, &self.lists, children.len(), &claims, &others);
 
         let params: Vec<u64> = [
             self.child.table,
@@ -1050,6 +1137,7 @@ impl Node {
             self.scans.table,
             self.columns.table,
             self.numbers.table,
+            self.lists.table,
         ]
         .iter()
         .map(|&t| trace.len(t) as u64)
@@ -1072,11 +1160,35 @@ impl Node {
             circuit,
             witness,
             public: statement,
+            claims,
         }
     }
 
+    /// Verify that `proof` shows the node, whose kind's IV is its key, on the `claims` it states, a list a scheme:
+    /// each in the order of its claims' bytes, each claim once.
+    ///
+    /// # Errors
+    ///
+    /// The first check the proof fails; a shape error if a list is out of order or states a claim twice.
+    pub fn verify(
+        &self,
+        claims: [&[[u64; CLAIM_LANES]]; 2],
+        proof: &[u8],
+    ) -> Result<Vec<u64>, verifier::VerifierError> {
+        for list in claims {
+            let ordered = list
+                .windows(2)
+                .all(|pair| claim_bytes(&pair[0]) < claim_bytes(&pair[1]));
+            if !ordered {
+                return Err(verifier::VerifierError::CircuitShape);
+            }
+        }
+        let public = native_statement(claims.map(list_digest), [0; 4]);
+        verifier::circuit::verify_kind(&self.kind, self.iv, &public, proof)
+    }
+
     /// One child's rows: its row `z` of the child table, and the rows of every loop it calls.
-    fn walk(&self, trace: &mut Trace, child: &ChildProof, z: usize, before: [u64; 4]) -> [u64; 4] {
+    fn walk(&self, trace: &mut Trace, child: &ChildProof, z: usize) {
         let (tr, grind) = (&self.tr, &self.grind);
         let c = &self.child;
         let iv = child.iv.words();
@@ -1119,16 +1231,41 @@ impl Node {
         for (column, value) in c.iv.iter().zip(iv).chain(c.public.iter().zip(public)) {
             row.set(column, value);
         }
-        // The statement's chain: the digest before, with the node's seed and the child's IV and public input.
-        let message: Vec<u64> = (statement_seed().into_iter())
-            .chain(before)
-            .chain(iv)
-            .chain(public)
-            .collect();
-        let digest = trace.call(gpow(c.chain + z as u64).0, one_block_lanes(&message), true, false);
-        for (column, value) in c.before.iter().zip(before) {
-            row.set(column, value);
+        // The child's two lists of claims, hashed by the lists' rows, which put the claims on the channel: a
+        // list's digest is what its last call leaves, and a scheme the child has no claim of has the empty list's.
+        let mut message: Vec<u64> = statement_seed().to_vec();
+        for (scheme, (cells, claims)) in c.lists.iter().zip(child.claims).enumerate() {
+            let mut out = [0u64; 16];
+            out[..4].copy_from_slice(&empty_list_digest());
+            if !claims.is_empty() {
+                let first = trace.len(self.lists.table);
+                let mut rows = TraceRows {
+                    trace: &mut *trace,
+                    table: self.lists.table,
+                };
+                let (_, request) = (self.lists).fill_list(
+                    &mut rows,
+                    first,
+                    claims,
+                    gpow(z as u64).0,
+                    Some((scheme as u64, false)),
+                    true,
+                );
+                out.copy_from_slice(&trace.keccak.last().expect("the list's last call").output[..16]);
+                row.set(&cells.has, 1);
+                row.set(&cells.count, gpow(claims.len() as u64).0);
+                row.set(&cells.entry, gpow(first as u64).0);
+                row.set(&cells.request, request);
+            }
+            for (column, &lane) in cells.out.iter().zip(&out) {
+                row.set(column, lane);
+            }
+            message.extend(&out[..4]);
         }
+        // The child's public input is the hash of the seed, the two lists' digests and no DA digest.
+        message.extend([0; 4]);
+        let digest = trace.call(gpow(c.chain + z as u64).0, one_block_lanes(&message), true, false);
+        assert_eq!(digest[..4], public, "the child's public input, of the claims it states");
         for (column, &value) in c.digest.iter().zip(&digest[..16]) {
             row.set(column, value);
         }
@@ -2037,7 +2174,6 @@ impl Node {
             }
         }
         trace.push(c.table, row);
-        [digest[0], digest[1], digest[2], digest[3]]
     }
 }
 
@@ -2306,14 +2442,21 @@ impl Child {
         rows: Count,
         log_inv_rate: usize,
         spare: usize,
+        claim_lists: &ClaimList,
     ) -> Self {
         let base_req = requests.take();
         let chain_req = requests.take();
         let mut t = TableBuilder::new("node child", rows);
         let iv: [Expr; 4] = t.committed_array("iv");
         let public: [Expr; 4] = t.committed_array("public");
-        let digest_before: [Expr; 4] = t.committed_array("digest before");
         let digest: [Expr; 16] = t.committed_array("digest");
+        let lists: [ChildList; 2] = std::array::from_fn(|scheme| ChildList {
+            has: t.boolean(format!("list {scheme}")),
+            count: t.committed(format!("list {scheme} claims")),
+            entry: t.committed(format!("list {scheme} entry")),
+            request: t.committed(format!("list {scheme} request")),
+            out: t.committed_array(&format!("list {scheme} digest")),
+        });
         let init_out = Ext::committed(&mut t, "init out");
         let [
             act,
@@ -2527,16 +2670,54 @@ impl Child {
                 Kinds::read(bus, &at, reads * gpow(1), fields),
             );
         }
-        // The node's statement is a chain over its children: the row takes the digest the child before left, hashes
-        // it with the node's seed and the child's IV and public input, and leaves the hash to the next.
+        // The children's rows are a chain from the statement's row, which each takes its `act` on.
         t.pull(
-            "child: digest before",
-            Statement::link(bus, id.clone(), &digest_before, act.clone()),
+            "child: from the row before",
+            Statement::link(bus, id.clone(), act.clone()),
         );
+        t.push(
+            "child: to the row after",
+            Statement::link(bus, &id * gpow(1), act.clone()),
+        );
+        // The child's two lists of claims, a scheme each. A list the child has is hashed by the lists' rows, which
+        // put its claims on the channel, and its digest is what its last call leaves; a scheme the child has no
+        // claim of has the empty list's digest, and no row of the lists.
+        let empty = empty_list_digest();
+        for (scheme, list) in lists.iter().enumerate() {
+            let none = &act + &list.has;
+            for (l, lane) in list.out.iter().enumerate() {
+                let constant = empty.get(l).copied().unwrap_or(0);
+                t.constrain(&(&none * &(lane.clone() + K(constant))));
+            }
+            for unused in [&list.count, &list.entry, &list.request] {
+                t.constrain(&(&none * unused));
+            }
+            let of = Expr::constant(K(scheme as u64));
+            t.flush(
+                Direction::Push,
+                format!("child: list {scheme}"),
+                claim_lists.start_at(&list.entry, &id, list.count.clone(), of.clone(), Expr::zero()),
+                Some(&list.has),
+            );
+            t.flush(
+                Direction::Pull,
+                format!("child: list {scheme}'s end"),
+                claim_lists.end_of(&id, of, Expr::zero(), list.request.clone()),
+                Some(&list.has),
+            );
+            verifier::circuit::keccak_outputs(
+                &mut t,
+                &shared.keccak,
+                &format!("child: list {scheme}'s digest"),
+                &list.request,
+                &CallOutput::Wide(Box::new(list.out.clone())),
+                Some(&list.has),
+            );
+        }
+        // The child's public input is the hash of the statement's seed, its two lists' digests and no DA digest.
         let message: Vec<Expr> = (statement_seed().iter().map(|&l| &act * K(l)))
-            .chain(digest_before.iter().cloned())
-            .chain(iv.iter().cloned())
-            .chain(public.iter().cloned())
+            .chain(lists.iter().flat_map(|list| list.out[..4].to_vec()))
+            .chain((0..4).map(|_| Expr::zero()))
             .collect();
         let chain = t.structure("chain req", row_ids(chain_req, 1));
         keccak_call(
@@ -2548,15 +2729,9 @@ impl Child {
             &CallOutput::Wide(Box::new(digest.clone())),
             None,
         );
-        t.push(
-            "child: digest",
-            Statement::link(
-                bus,
-                &id * gpow(1),
-                &std::array::from_fn(|l| digest[l].clone()),
-                act.clone(),
-            ),
-        );
+        for (opened, word) in digest.iter().zip(&public) {
+            t.constrain(&(opened + word));
+        }
         // The first permutation: the IV and the public input over the zero state.
         let req = t.structure("req", row_ids(base_req, 1));
         let input: [Expr; STATE_LANES] = std::array::from_fn(|l| match l {
@@ -3339,8 +3514,8 @@ impl Child {
             table,
             requests: base_req,
             chain: chain_req,
-            before: digest_before,
             digest,
+            lists,
             iv,
             public,
             init_out,
@@ -3454,43 +3629,146 @@ impl Child {
 }
 
 impl Statement {
-    /// The node's statement, one row. A node's public input is a chain over its children, in their rows' order: a
-    /// child's digest is the hash of the node's seed, the digest of the child before, and the child's IV and public
-    /// input. The row starts the chain from zero and takes the last child's digest.
-    fn build(tables: &mut Vec<TableKind>, shared: &SharedChannels, bus: &Bus) -> Self {
+    /// The node's statement, one row. A node's public input is a leaf's: the hash of the statement's seed, the
+    /// digests of the two lists of claims it states and no DA digest. The row starts the lists that take the
+    /// stated claims off the channel, and two more that take what the children state beside them.
+    fn build(
+        tables: &mut Vec<TableKind>,
+        shared: &SharedChannels,
+        bus: &Bus,
+        requests: &mut Requests,
+        lists: &ClaimList,
+    ) -> Self {
+        let request = requests.take();
         let mut t = TableBuilder::new("node statement", 1);
         let count = t.committed("children");
-        let output: [Expr; 4] = t.committed_array("statement");
+        let entries: [Expr; 4] = t.committed_array("list entry");
+        let counts: [Expr; 4] = t.committed_array("list claims");
+        let list_requests: [Expr; 4] = t.committed_array("list request");
+        let digests: [[Expr; 16]; 2] = std::array::from_fn(|scheme| t.committed_array(&format!("digest {scheme}")));
+        let output: [Expr; 16] = t.committed_array("statement");
+        let others: [[Expr; 2]; 2] = std::array::from_fn(|scheme| t.committed_array(&format!("other {scheme}")));
         t.pull(
             "node statement: public",
-            [vec![Expr::constant(shared.public)], output.to_vec()].concat(),
+            [vec![Expr::constant(shared.public)], output[..4].to_vec()].concat(),
         );
+        // The children's rows are a chain from this row to the row past the last.
         t.push(
-            "node statement: before the first child",
-            Self::link(bus, Expr::one(), &std::array::from_fn(|_| Expr::zero()), Expr::one()),
+            "node statement: the first child",
+            Self::link(bus, Expr::one(), Expr::one()),
         );
         t.pull(
-            "node statement: the last child's digest",
-            Self::link(bus, count.clone(), &output, Expr::one()),
+            "node statement: past the last child",
+            Self::link(bus, count.clone(), Expr::one()),
+        );
+        let constant = |value: u64| Expr::constant(K(value));
+        for i in 0..4 {
+            let (scheme, caller) = (constant(i as u64 % 2), constant(i as u64 / 2));
+            t.push(
+                format!("node statement: list {i}"),
+                lists.start_at(&entries[i], &caller, counts[i].clone(), scheme.clone(), Expr::one()),
+            );
+            t.pull(
+                format!("node statement: list {i}'s end"),
+                lists.end_of(&caller, scheme, Expr::one(), list_requests[i].clone()),
+            );
+        }
+        for (scheme, digest) in digests.iter().enumerate() {
+            verifier::circuit::keccak_outputs(
+                &mut t,
+                &shared.keccak,
+                &format!("node statement: list {scheme}'s digest"),
+                &list_requests[scheme],
+                &CallOutput::Wide(Box::new(digest.clone())),
+                None,
+            );
+        }
+        for (scheme, lanes) in others.iter().enumerate() {
+            keccak_output_part(
+                &mut t,
+                &shared.keccak,
+                &format!("node statement: the other list {scheme}'s last call"),
+                &list_requests[2 + scheme],
+                0,
+                lanes,
+                None,
+            );
+        }
+        let message: Vec<Expr> = (statement_seed().iter().map(|&l| constant(l)))
+            .chain(digests.iter().flat_map(|digest| digest[..4].to_vec()))
+            .chain((0..4).map(|_| Expr::zero()))
+            .collect();
+        keccak_call(
+            &mut t,
+            &shared.keccak,
+            "node statement",
+            &Expr::constant(gpow(request)),
+            &one_block_expr(&message),
+            &CallOutput::Wide(Box::new(output.clone())),
+            None,
         );
         let table = tables.len();
         tables.push(t.build());
-        Self { table, count, output }
+        Self {
+            table,
+            request,
+            count,
+            entries,
+            counts,
+            requests: list_requests,
+            digests,
+            output,
+            others,
+        }
     }
 
-    /// The chain's tuple before the child of identifier `id`: the digest so far, and the `act` a child's row takes.
-    fn link(bus: &Bus, id: Expr, digest: &[Expr; 4], act: Expr) -> Vec<Expr> {
-        [vec![Expr::constant(bus.child), id], digest.to_vec(), vec![act]].concat()
+    /// The chain's tuple before the child of identifier `id`: the `act` a child's row takes.
+    fn link(bus: &Bus, id: Expr, act: Expr) -> Vec<Expr> {
+        vec![Expr::constant(bus.child), id, act]
     }
 
-    /// Fill the row for `children` children, the last of which left `digest`: the node's public input.
-    fn fill(&self, trace: &mut Trace, children: usize, digest: [u64; 4]) -> [u8; 32] {
+    /// Fill the row for `children` children: the lists of the claims the node states, a scheme each, and of the
+    /// `others` its children state. Returns the node's public input.
+    fn fill(
+        &self,
+        trace: &mut Trace,
+        lists: &ClaimList,
+        children: usize,
+        stated: &[Vec<[u64; CLAIM_LANES]>; 2],
+        others: &[Vec<[u64; CLAIM_LANES]>; 2],
+    ) -> [u8; 32] {
         let mut row = trace.row(self.table);
         row.set(&self.count, gpow(children as u64).0);
-        for (column, value) in self.output.iter().zip(digest) {
-            row.set(column, value);
+        let mut message: Vec<u64> = statement_seed().to_vec();
+        for (i, claims) in stated.iter().chain(others).enumerate() {
+            let first = trace.len(lists.table);
+            let mut rows = TraceRows {
+                trace: &mut *trace,
+                table: lists.table,
+            };
+            let cover = Some((i as u64 % 2, true));
+            let (_, request) = lists.fill_list(&mut rows, first, claims, i as u64 / 2, cover, i < 2);
+            row.set(&self.entries[i], gpow(first as u64).0);
+            row.set(&self.counts[i], gpow(claims.len() as u64).0);
+            row.set(&self.requests[i], request);
+            let out = trace.keccak.last().expect("the list's last call").output;
+            if i < 2 {
+                for (column, &lane) in self.digests[i].iter().zip(&out[..16]) {
+                    row.set(column, lane);
+                }
+                message.extend(&out[..4]);
+            } else {
+                for (column, &lane) in self.others[i - 2].iter().zip(&out[..2]) {
+                    row.set(column, lane);
+                }
+            }
+        }
+        message.extend([0; 4]);
+        let out = trace.call(gpow(self.request).0, one_block_lanes(&message), true, false);
+        for (column, &lane) in self.output.iter().zip(&out[..16]) {
+            row.set(column, lane);
         }
         trace.push(self.table, row);
-        bytes_of(digest)
+        bytes_of([out[0], out[1], out[2], out[3]])
     }
 }
