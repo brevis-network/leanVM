@@ -21,7 +21,8 @@
 //! Any walk that ends there sums the same run: which nodes a row takes is the prover's choice, and no soundness
 //! hangs on it. The runs come in the order of the claims, a table after another, so the powers of `s` run on.
 //!
-//! Not sound yet: which runs a child has, beside its tables', is the kind's.
+//! The runs a child has beside its tables' are the Keccak component's, which every kind has: the child's row gives
+//! them.
 
 use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
 use verifier::{E, K};

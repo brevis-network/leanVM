@@ -18,10 +18,8 @@
 //! A level's challenges, its high part, `lambda` and the running sum ride beside the rows' states, from the level
 //! row down the bit rows to each one's queries and back.
 //!
-//! Not checked yet: the claim the first level starts from; that the last level's queries fold to the final
-//! polynomial's values; the last sumcheck and what it ends in; the zero words a level-0 leaf leads with.
-//! Nor are a level's query count, word count and domain: they are free values of the level row until the shape
-//! table binds them.
+//! Not checked yet: the zero words a level-0 leaf leads with, for the lanes the commitment leaves out. Nor are a
+//! level's query count, word count and domain: they are free values of the level row.
 
 use keccak256::STATE_LANES;
 use verifier::circuit::{

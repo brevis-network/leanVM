@@ -11,11 +11,13 @@
 //! node's statement hashes the lists the node states, which takes theirs off. So a claim the node states is one a
 //! child it verified states.
 //!
-//! **It is not a sound verifier yet.** Every step is checked against the next, but from inputs that are free
-//! values still: the programs and the other data of the child's kind (its tables' least heights, which table and
-//! side a flush is of, which columns are in the stack, how many constraints and parameters it has); the tables'
-//! rows, which are to come from the proof's parameters, the first scalars the node reads; and the child's
-//! Fiat-Shamir IV, which is to be its kind's.
+//! What a step takes of the child's kind, its programs, its tables, its flushes, its columns and its counts, the
+//! rows read among the node's kinds, a table of constants; the child's tables' rows are counts of its parameters,
+//! the first scalars of its transcript; and a child of another kind starts its transcript from that kind's IV.
+//!
+//! **It is not a sound verifier yet.** These are free values still: a WHIR level's query count, word count and
+//! domain, which the stack's size and the rate set; the zero words a level-0 leaf leads with; and, of a child of the
+//! node's own kind, the IV its transcript starts from and the evaluations of its table of kinds' constant columns.
 //!
 //! The node is one kind of circuit: its parameters are its tables' rows, and one key takes children of every size.
 
@@ -242,7 +244,7 @@ pub struct Bus {
     ko_lanes: [K; 4],
     ko_point: K,
     kl_mu_end: [K; 3],
-    /// The loop that puts a point no table derives yet on the point channel.
+    /// The loop that puts the Keccak table's point on the point channel.
     ps_wire: K,
     ps_ret: K,
     /// The ring switch: its rows' state, the map's challenges beside it, its target's return, and the slices it
@@ -431,7 +433,7 @@ struct Loop {
     last: Expr,
 }
 
-/// The sampling loop: a row draws one challenge. Its values are not read yet.
+/// The sampling loop: a row draws one challenge.
 #[derive(Clone, Debug)]
 struct Samples {
     at: Loop,
@@ -453,12 +455,14 @@ struct Sink {
     value: Ext,
 }
 
-/// The loop that puts a point's coordinates on the point channel: a point no table derives yet.
-/// Nothing binds the coordinates: it stands in for the rows that will.
+/// The loop that puts a run of a relay's values on the point channel, the last first: the Keccak table's point,
+/// which is the table sumcheck's from its last challenge back, as far as the table is high.
 #[derive(Clone, Debug)]
 struct Source {
     at: Loop,
     wr: Expr,
+    rd: Expr,
+    reads: Expr,
     value: Ext,
 }
 
@@ -1382,7 +1386,7 @@ impl Node {
         row.set(&c.point, gpow(end.point_exponent).0);
 
         // The table sumcheck: its challenge, under a grind if its batching needs one, then its rounds from the claim
-        // the bus leaves. The point goes to the point channel, and a sink takes it off for now.
+        // the bus leaves. The point goes to the point channel, and a sink takes it off to the relay channel.
         let script = Script::after_gkr(circuit, &layout, self.log_inv_rate);
         let ground = script.xi_bits > 0;
         row.set(&c.xi_ground, u64::from(ground));
@@ -1455,8 +1459,6 @@ impl Node {
             base + SAMES,
         );
 
-        // The tables' evaluations: no table checks them yet. The walk goes round those of the Keccak table's output
-        // lanes, which the first claim's value reads.
         // The tables' evaluations, a row each, on the relay channel: the Keccak table's output lanes' are among
         // them, which the first claim's value reads.
         row.set(&c.entries[5], gpow(trace.len(self.evals.table) as u64).0);
@@ -1859,7 +1861,7 @@ impl Node {
 
         // Its point is the Keccak table's past the coordinates of an instance of a pack, then the segment's
         // challenge; its instance weights are those coordinates' kernel. The table's point is the table sumcheck's
-        // from its last challenge back, as far as the table is high: no table derives it yet, a loop puts it on the
+        // from its last challenge back, as far as the table is high: a loop takes it from the relay channel to the
         // point channel.
         let len = first.first_point.len();
         assert_eq!(
@@ -1887,7 +1889,9 @@ impl Node {
         self.source.walk(
             trace,
             base + KECCAK_POINT,
-            &instance,
+            &mut challenges,
+            script.table_rounds - 1,
+            instance.len(),
             gpow(KECCAK_SINK_RET + z as u64).0,
         );
         row.set(&c.entries[9], gpow(trace.len(self.keccak.table) as u64).0);
@@ -2381,13 +2385,19 @@ impl Source {
     fn build(tables: &mut Vec<TableKind>, bus: &Bus, rows: Count) -> Self {
         let mut t = TableBuilder::new("node point source", rows);
         let (cnt, ret, act, cont, last) = Loop::columns(&mut t);
-        let wr = t.committed("wr");
+        let [wr, rd, reads] = ["wr", "rd", "reads"].map(|name| t.committed(name));
         let value = Ext::committed(&mut t, "value");
         let c = |channel: K| Expr::constant(channel);
         let id = t.structure("id", row_ids(0, 1));
         let next_id = t.structure("next id", next_ids());
-        let state = |id: Expr, wr: Expr, cnt: Expr| vec![c(bus.ps_wire), id, wr, cnt, ret.clone(), act.clone()];
-        t.pull("source: state", state(id, wr.clone(), cnt.clone()));
+        let state =
+            |id: Expr, wr: Expr, rd: Expr, cnt: Expr| vec![c(bus.ps_wire), id, wr, rd, cnt, ret.clone(), act.clone()];
+        t.pull("source: state", state(id, wr.clone(), rd.clone(), cnt.clone()));
+        t.pull("source: the relay's value", Relay::at(bus, &rd, reads.clone(), &value));
+        t.push(
+            "source: the relay's value back",
+            Relay::at(bus, &rd, &reads * gpow(1), &value),
+        );
         t.push(
             "source: coordinate",
             [vec![c(bus.point), wr.clone()], value.coords().to_vec()].concat(),
@@ -2395,7 +2405,7 @@ impl Source {
         t.flush(
             Direction::Push,
             "source: next state".into(),
-            state(next_id, &wr * gpow(1), &cnt * g_inv()),
+            state(next_id, &wr * gpow(1), &rd * g_inv(), &cnt * g_inv()),
             Some(&cont),
         );
         t.flush(
@@ -2416,16 +2426,22 @@ impl Source {
                 last,
             },
             wr,
+            rd,
+            reads,
             value,
         }
     }
 
-    /// Put the coordinates of `point` on the point channel, their identifiers from exponent `from` on.
-    fn walk(&self, trace: &mut Trace, from: u64, point: &[E], ret: u64) {
-        for (k, &value) in point.iter().enumerate() {
+    /// Put `count` of the relay's values on the point channel, from its value `last` back, their identifiers there
+    /// from exponent `from` on.
+    fn walk(&self, trace: &mut Trace, from: u64, relay: &mut Relay, last: usize, count: usize, ret: u64) {
+        for k in 0..count {
+            let (rd, reads, value) = relay.read(last - k);
             let mut row = trace.row(self.at.table);
-            self.at.fill(&mut row, (point.len() - k) as u64, ret);
+            self.at.fill(&mut row, (count - k) as u64, ret);
             row.set(&self.wr, gpow(from + k as u64).0);
+            row.set(&self.rd, rd);
+            row.set(&self.reads, reads);
             row.set_ext(&self.value, value);
             trace.push(self.at.table, row);
         }
@@ -2597,8 +2613,7 @@ impl Child {
             ["xi bits", "sid xi", "table rounds", "sid table", "cid table"].map(|name| t.committed(name));
         let xi_ground = t.boolean("xi ground");
         let [xi, table_claim, table_end] = ["xi", "table claim", "table end"].map(|name| Ext::committed(&mut t, name));
-        // The batched claim WHIR starts from, and the stacked claims' batched weight at the point it ends on: free
-        // until the stacked claims have their tables.
+        // The batched claim WHIR starts from, and the stacked claims' batched weight at the point it ends on.
         let target = Ext::committed(&mut t, "whir target");
         let whir_weight = Ext::committed(&mut t, "whir weight");
         let rate = Ext::committed(&mut t, "rate");
@@ -2863,8 +2878,7 @@ impl Child {
             .concat(),
         );
         // The table sumcheck's challenge: under a grind, whose nonce is one more scalar, if the row says so. Whether
-        // it is, and of how many bits, is the child's kind's to say: free until the kind's description binds them,
-        // as are the sumcheck's rounds and the claim it starts from.
+        // it is, and of how many bits, is the child's kind's to say: its header's.
         t.constrain(&(&(&act + &xi_ground) * &(&xi_bits + &act)));
         t.constrain(&(&(&sid_gkr * &(&act + &(&xi_ground * (K(1) + gpow(1))))) + &sid_xi));
         t.pull(
@@ -2879,7 +2893,7 @@ impl Child {
         let table_point = &base * gpow(TABLE_POINT);
         // The child's shape, a row a table: the greatest height is the rounds the table sumcheck runs, and the
         // Keccak table's is how long the Keccak reduction's points are, less the coordinates of an instance of a
-        // pack and with the segment's. How many tables the child has is its kind's: a free value for now.
+        // pack and with the segment's. How many tables the child has is its kind's: its header's.
         t.push(
             "child: shape",
             Shape::call(
@@ -2951,9 +2965,9 @@ impl Child {
             ),
         );
         t.pull("child: table weights return", vec![c(bus.tw_ret), id.clone()]);
-        // The tables' evaluations, a row each, as many as the row says: they go on the relay channel, by their
-        // column's index among the child's. Nothing reads them yet but the first claim's value, which reads those of
-        // the Keccak table's output lanes, at an index that is the kind's: a free value for now.
+        // The tables' evaluations, a row each, as many as the kind's header says: they go on the relay channel, by
+        // their column's index among the child's. The first claim's value reads those of the Keccak table's output
+        // lanes, at an index that is the header's too.
         t.push(
             "child: evaluations",
             Evals::call(
@@ -2978,7 +2992,7 @@ impl Child {
         assert_eq(&mut t, &target, &ring_target.plus(&gamma.times(&stacked)));
         t.pull("child: evaluations return", Evals::returned(bus, &id, &sid_keccak));
         // The child's constraints and flushes at the table sumcheck's point, a row a multiplication of the kind's
-        // program: how long the program is is the kind's, a free value for now. The rows read the bus's weights and
+        // program: how long the program is is the kind's, its header's. The rows read the bus's weights and
         // `beta`, `xi` and the constant one beside the evaluations: this row puts the first weight, `xi` and one
         // there, and the sampling loop the others.
         let before = |back: u64| &base * gpow(EVALS - back);
@@ -3312,8 +3326,9 @@ impl Child {
             .concat(),
         );
         // Its point: the Keccak table's point past the coordinates of an instance of a pack, then the segment's
-        // challenge. The table's point is a free value until the tables' claims have their rows: a loop puts it on
-        // the point channel. The layers read the claim's point there and write each its own past it.
+        // challenge. The table's point is the table sumcheck's from its last challenge back: a loop takes it from
+        // the relay channel to the point channel. The layers read the claim's point there and write each its own
+        // past it.
         let instance = &base * gpow(KECCAK_POINT);
         let first_point = &instance * gpow(PACK_BITS as u64);
         let short = &keccak_len * gpow(u64::MAX - 1);
@@ -3324,6 +3339,7 @@ impl Child {
                 c(bus.ps_wire),
                 entries[10].clone(),
                 instance.clone(),
+                &(&base * &table_rounds) * gpow(TABLE_CHALLENGES - 1),
                 &short * gpow(PACK_BITS as u64),
                 point_loop.clone(),
                 Expr::one(),
@@ -3421,7 +3437,7 @@ impl Child {
             ),
         );
         // The ring switch. Its map's challenges are drawn under the batching grind, whose nonce is a scalar and whose
-        // bits the stacked claims' count sets: a free value until the child's shape has its rows. The batching
+        // bits the stacked claims' count sets, which is the kind's: its header's. The batching
         // challenge follows them.
         let sid_ring = &sid_openings * gpow(1);
         for (j, challenge) in ring_map.iter().chain([&gamma]).enumerate() {

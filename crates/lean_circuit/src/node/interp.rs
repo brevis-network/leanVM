@@ -36,8 +36,8 @@
 //! power of its power, each multiplication a unit that puts its product on the relay channel. A quotient by a
 //! constant is a number the prover gives, with its remainder, which a unit that must end in zero binds.
 //!
-//! Not sound yet: the program, which is the child's kind's, is free values here. It is to be the table's structure
-//! columns, whose claims a parent defers.
+//! A row's step is the child's kind's: the row reads it among the node's kinds, by the kind and the step's place
+//! in its program.
 
 use std::collections::BTreeMap;
 

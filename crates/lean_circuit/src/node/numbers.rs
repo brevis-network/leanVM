@@ -9,7 +9,7 @@
 //! scalar's high half zero. Every row puts its power on the relay channel, for the rows that derive the child's
 //! shape.
 //!
-//! Not sound yet: how many parameters a child has is its kind's to say, a free value here.
+//! How many parameters a child has is its kind's to say: the child's row reads it in the kind's header.
 
 use verifier::circuit::{Count, Direction, Expr, PARAM_BITS, TableBuilder, TableKind, gpow};
 use verifier::{E, K};

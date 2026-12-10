@@ -3,7 +3,7 @@
 //! After the table sumcheck a proof gives every column of every table at the sumcheck's point.
 //! A row reads one from the transcript and puts it on the relay channel, by the column's index among the child's
 //! columns, where whatever uses it reads it as often as it asks: the Keccak reduction's first claim reads the Keccak
-//! table's output lanes there, and the rows that evaluate the child's constraints will read the others.
+//! table's output lanes there, and the rows that evaluate the child's constraints and flushes read the others.
 //!
 //! The evaluations of the columns in the child's stack are claims of its one opening, which batches them by the
 //! powers of a challenge: the claim WHIR starts from is `sum_i s^i value_i` over the ring switch's claim, these, the
