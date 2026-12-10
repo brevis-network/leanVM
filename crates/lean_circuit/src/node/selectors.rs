@@ -11,6 +11,10 @@
 //! The child's stack is a third tree, over the point WHIR ends on: the rows that weigh the stacked columns take
 //! its nodes. A row can also show its own node's selector, to the child's row, which needs the Keccak states'
 //! block's while the columns in that block's slots take nodes under it.
+//!
+//! A row hands a child on at least, so a node the rows hand out has a block under it. A tree's root tells the
+//! child's row whether a block lies under its second child: a tree whose blocks fit its first half is deeper than
+//! its blocks need.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,6 +30,7 @@ pub struct Selectors {
     /// Its index among the circuit's tables.
     pub table: usize,
     ret: Expr,
+    act: Expr,
     side: Expr,
     /// The node, as a power of `g`, and its square, its first child.
     node: Expr,
@@ -37,10 +42,12 @@ pub struct Selectors {
     selector: Ext,
     /// The second child's selector; the first's is the node's less it.
     second: Ext,
-    /// Whether a block lies under each child, and whether the row shows its own selector.
+    /// Whether a block lies under each child, whether the row shows its own selector, and whether its node is the
+    /// tree's root.
     first_on: Expr,
     second_on: Expr,
     shows: Expr,
+    root: Expr,
 }
 
 impl Selectors {
@@ -49,12 +56,19 @@ impl Selectors {
         let mut t = TableBuilder::new("node selectors", rows);
         let [ret, side, node, square, level, reads] =
             ["ret", "side", "node", "square", "level", "reads"].map(|name| t.committed(name));
-        let [first_on, second_on, shows] = ["first on", "second on", "shows"].map(|name| t.boolean(name));
+        let [act, first_on, second_on, shows, root] =
+            ["act", "first on", "second on", "shows", "root"].map(|name| t.boolean(name));
+        // A block lies under one child at least; the root is node 1.
+        t.constrain(&(&(&act + &first_on) * &(&act + &second_on)));
+        t.constrain(&(&root * &(node.clone() + gpow(1))));
         let [zeta, selector] = ["zeta", "selector"].map(|name| Ext::committed(&mut t, name));
         let second = define(&mut t, "second", &selector.times(&zeta));
         t.constrain(&(&square + &(&node * &node)));
 
-        t.pull("selector: node", Self::node(bus, &ret, &side, &node, &level, &selector));
+        t.pull(
+            "selector: node",
+            Self::node(bus, &ret, &side, &node, &level, &selector, &act),
+        );
         t.pull("selector: variable", Relay::at(bus, &level, reads.clone(), &zeta));
         t.push(
             "selector: variable back",
@@ -64,14 +78,20 @@ impl Selectors {
         t.flush(
             Direction::Push,
             "selector: first child".into(),
-            Self::node(bus, &ret, &side, &square, &below, &selector.plus(&second)),
+            Self::node(bus, &ret, &side, &square, &below, &selector.plus(&second), &act),
             Some(&first_on),
         );
         t.flush(
             Direction::Push,
             "selector: second child".into(),
-            Self::node(bus, &ret, &side, &(&square * gpow(1)), &below, &second),
+            Self::node(bus, &ret, &side, &(&square * gpow(1)), &below, &second, &act),
             Some(&second_on),
+        );
+        t.flush(
+            Direction::Push,
+            "selector: root's second child".into(),
+            Self::top(bus, &ret, &side, &second_on),
+            Some(&root),
         );
         t.flush(
             Direction::Push,
@@ -84,6 +104,7 @@ impl Selectors {
         Self {
             table,
             ret,
+            act,
             side,
             node,
             square,
@@ -95,7 +116,14 @@ impl Selectors {
             first_on,
             second_on,
             shows,
+            root,
         }
+    }
+
+    /// The tuple that tells the caller `ret` whether a block lies under the second child of the root of the side
+    /// `side`.
+    pub fn top(bus: &Bus, ret: &Expr, side: &Expr, second_on: &Expr) -> Vec<Expr> {
+        vec![Expr::constant(bus.sl_top), ret.clone(), side.clone(), second_on.clone()]
     }
 
     /// The tuple that shows the caller `ret` the selector of the node `node` of the side `side`, a node above blocks.
@@ -108,8 +136,16 @@ impl Selectors {
     }
 
     /// The tuple of the caller `ret`'s node `node` of the side `side`: `level` is the relay's identifier of the
-    /// variable below the node, and `selector` the node's selector.
-    pub fn node(bus: &Bus, ret: &Expr, side: &Expr, node: &Expr, level: &Expr, selector: &Ext) -> Vec<Expr> {
+    /// variable below the node, `selector` the node's selector, and `act` the one a row that walks the tree takes.
+    pub fn node(
+        bus: &Bus,
+        ret: &Expr,
+        side: &Expr,
+        node: &Expr,
+        level: &Expr,
+        selector: &Ext,
+        act: &Expr,
+    ) -> Vec<Expr> {
         [
             vec![
                 Expr::constant(bus.sl_node),
@@ -119,6 +155,7 @@ impl Selectors {
                 level.clone(),
             ],
             selector.coords().to_vec(),
+            vec![act.clone()],
         ]
         .concat()
     }
@@ -127,7 +164,7 @@ impl Selectors {
     /// and `depth` deep, `point` is its point on the relay channel, `blocks` its blocks' nodes, and `shown` the nodes
     /// above blocks whose rows show their selectors.
     /// Returns, by node, each block's and each shown node's selector, with the relay's identifier of the variable
-    /// below the node, which the selector comes with.
+    /// below the node, which the selector comes with; and whether a block lies under the root's second child.
     ///
     /// # Panics
     ///
@@ -141,7 +178,8 @@ impl Selectors {
         side: u64,
         blocks: &[u64],
         shown: &[u64],
-    ) -> BTreeMap<u64, (u64, E)> {
+    ) -> (BTreeMap<u64, (u64, E)>, bool) {
+        let mut top = false;
         let blocks: BTreeSet<u64> = blocks.iter().copied().collect();
         // The nodes above a block, the root first.
         let mut above = BTreeSet::new();
@@ -167,8 +205,13 @@ impl Selectors {
             let on = |child: u64| u64::from(above.contains(&child) || blocks.contains(&child));
             let mut row = trace.row(self.table);
             row.set(&self.ret, ret);
+            row.set(&self.act, 1);
             row.set(&self.side, side);
             row.set(&self.node, gpow(node).0);
+            if node == 1 {
+                row.set(&self.root, 1);
+                top = on(3) == 1;
+            }
             row.set(&self.square, gpow(2 * node).0);
             row.set(&self.level, level);
             row.set(&self.reads, reads);
@@ -188,6 +231,6 @@ impl Selectors {
         for &block in &blocks {
             out.insert(block, (below(point, block), selectors[&block]));
         }
-        out
+        (out, top)
     }
 }

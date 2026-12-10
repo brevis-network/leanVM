@@ -13,7 +13,7 @@
 //! values still: the programs and the other data of the child's kind (its tables' least heights, which table and
 //! side a flush is of, which columns are in the stack, how many constraints it has); the tables' rows, which are to
 //! come from the proof's parameters; and the child's Fiat-Shamir IV, which is to be the kind's with those
-//! parameters. The depths of the bus and of the stack are not checked to be the least.
+//! parameters.
 //!
 //! The node is one kind of circuit: its parameters are its tables' rows, and one key takes children of every size.
 
@@ -298,6 +298,7 @@ pub struct Bus {
     /// A node of a bus's tree, with its selector, and a node above blocks that shows its selector.
     sl_node: K,
     sl_show: K,
+    sl_top: K,
     /// The rows that weigh the stacked columns: their state, in two tuples, their return, and a run of columns.
     cw_wire: K,
     cw_more: K,
@@ -521,6 +522,8 @@ struct Child {
     /// rows.
     products: Expr,
     scans: Expr,
+    /// Whether a block lies under the second child of the root of each tree: the bus's two, and the stack's.
+    tops: [Expr; 3],
     /// The public tuple's block in the push side's tree: its node, as a power of `g`, and its selector.
     public_node: Expr,
     public_selector: Ext,
@@ -747,6 +750,7 @@ impl Node {
             od_public: fresh(),
             sl_node: fresh(),
             sl_show: fresh(),
+            sl_top: fresh(),
             cw_wire: fresh(),
             cw_more: fresh(),
             cw_ret: fresh(),
@@ -1402,8 +1406,11 @@ impl Node {
             sides[usize::from(pull)].push(block_nodes[f]);
         }
         let walked = [0, 1].map(|side| {
-            self.selectors
-                .walk(trace, id, &mut zeta, depth, side as u64, &sides[side], &[])
+            let (walked, top) = self
+                .selectors
+                .walk(trace, id, &mut zeta, depth, side as u64, &sides[side], &[]);
+            row.set(&c.tops[side], u64::from(top));
+            walked
         });
         assert_eq!(walked[0][&public_node].1, public_block.1, "the public tuple's selector");
         row.set(&c.public_node, gpow(public_node).0);
@@ -1695,9 +1702,14 @@ impl Node {
             })
             .collect();
         let taken: Vec<u64> = planned.iter().flat_map(|(_, _, taken)| taken.iter().copied()).collect();
-        let stack_selectors =
+        let (stack_selectors, stack_top) =
             self.selectors
                 .walk(trace, id, &mut relay, stack_log, STACK_SIDE.0, &taken, &[states_node]);
+        row.set(&c.tops[2], u64::from(stack_top));
+        assert!(
+            stack_top || stack_log == verifier::MIN_STACKED_LOG,
+            "the stack is as deep as its blocks need"
+        );
         row.set_ext(&c.states_selector, stack_selectors[&states_node].1);
         let steps: Vec<(Run, Vec<columns::Step>)> = planned.into_iter().map(|(run, steps, _)| (run, steps)).collect();
         row.set(&c.entries[26], gpow(trace.len(self.columns.table) as u64).0);
@@ -2166,6 +2178,7 @@ impl Child {
         let products_count = t.committed("id products");
         let scans_count = t.committed("padding sums");
         let public_node = t.committed("public node");
+        let tops: [Expr; 3] = t.committed_array("top");
         let states_node = t.committed("states node");
         let states_slots: [Expr; SLOT_BITS] = t.committed_array("states slots");
         let weights_rows = t.committed("column weights");
@@ -2637,6 +2650,7 @@ impl Child {
                 &c(gpow(1)),
                 &(&base * &stack),
                 &Ext::base(&Expr::one()),
+                &Expr::one(),
             ),
         );
         t.pull(
@@ -2712,9 +2726,24 @@ impl Child {
         for side in [Expr::zero(), Expr::one()] {
             t.push(
                 "child: a tree's root",
-                Selectors::node(bus, &id, &side, &c(gpow(1)), &top, &Ext::base(&Expr::one())),
+                Selectors::node(
+                    bus,
+                    &id,
+                    &side,
+                    &c(gpow(1)),
+                    &top,
+                    &Ext::base(&Expr::one()),
+                    &Expr::one(),
+                ),
             );
         }
+        // The trees are no deeper than their blocks need. The bus is as deep as the deeper of its two sides: one of
+        // them has a block past its first half. The stack is as deep as its blocks, or the least a commitment takes.
+        for (side, on) in [Expr::zero(), Expr::one(), c(STACK_SIDE)].iter().zip(&tops) {
+            t.pull("child: a root's second child", Selectors::top(bus, &id, side, on));
+        }
+        t.constrain(&(&(&act + &tops[0]) * &(&act + &tops[1])));
+        t.constrain(&(&(&act + &tops[2]) * &(stack.clone() + gpow(verifier::MIN_STACKED_LOG as u64 - 1))));
         t.pull(
             "child: public tuple's selector",
             Selectors::node(
@@ -2724,6 +2753,7 @@ impl Child {
                 &public_node,
                 &(&base * gpow(ZETA - 1)),
                 &public_selector,
+                &Expr::one(),
             ),
         );
         // The evaluations are scalars: no challenge is drawn among them.
@@ -3025,6 +3055,7 @@ impl Child {
             leaf_program: leaf_steps,
             products: products_count,
             scans: scans_count,
+            tops,
             public_node,
             public_selector,
             states_node,

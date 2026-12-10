@@ -418,7 +418,7 @@ impl Columns {
         t.flush(
             Direction::Pull,
             "column weights: node's selector".into(),
-            Selectors::node(bus, &ret, &c(STACK_SIDE), &node, &level, &selector),
+            Selectors::node(bus, &ret, &c(STACK_SIDE), &node, &level, &selector, &Expr::one()),
             Some(&take),
         );
         t.flush(

@@ -192,7 +192,7 @@ impl Flushes {
         );
         t.pull(
             "flush: selector",
-            Selectors::node(bus, &ret, &pull, &node, &level, &selector),
+            Selectors::node(bus, &ret, &pull, &node, &level, &selector, &act),
         );
         let nothing = Ext::zero();
         let zero = Expr::zero;
