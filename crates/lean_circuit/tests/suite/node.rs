@@ -1,5 +1,5 @@
-//! The node's first chain on real leaf proofs: a child's transcript, its out-of-domain sample and its bus's GKR,
-//! walked by loop tables whose counts are data.
+//! The recursion node on real proofs: leaves of every size and of two kinds, proofs of the node's own kind, the
+//! claims a node states, and what a changed cell does.
 
 use lean_circuit::node::{ChildProof, Node};
 use lean_circuit::programs::xmss::XmssCircuit;

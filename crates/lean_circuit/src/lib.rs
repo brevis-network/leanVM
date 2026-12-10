@@ -1,4 +1,5 @@
-//! leanCircuit's prover: a fixed circuit proved over leanVM's proof system, with no virtual machine.
+//! leanCircuit's prover: a circuit, or an instance of a kind of circuit, proved over leanVM's proof system, with no
+//! virtual machine.
 //!
 //! A circuit is the verifier crate's description: tables of committed and structure columns, degree-two constraints,
 //! and tuples flushed to one bus.
@@ -11,7 +12,7 @@ mod check;
 pub mod node;
 pub mod programs;
 mod prove;
-// Not built on this branch yet: written against the proof format and the leanXMSS of an older main.
+// Not built: it is written against another proof format and another leanXMSS than this tree's.
 #[cfg(any())]
 pub mod recursion;
 mod witness;

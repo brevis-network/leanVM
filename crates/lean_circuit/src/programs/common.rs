@@ -128,7 +128,7 @@ impl SharedChannels {
 /// count its rows keep, so that one table holds lists of every length.
 ///
 /// A row holds its block's 17 lanes, the 7 lanes after them (a claim may run into the next block) and the state
-/// entering the block. A claim is 8 lanes, so the claims start at lane `8 - b mod 8` of block `b`, the row's class,
+/// entering the block. A claim is 8 lanes, so the claims start at lane `(8 - b) mod 8` of block `b`, the row's class,
 /// and every 8 lanes after: three in a row of class 0, two in another. The rows carry the class, the claims left and
 /// the index of the next claim. A row hands out every claim that starts in it while claims are left. The row that
 /// leaves a place unused ends the list: the padding starts where its last claim ends, and it returns its call's
@@ -136,7 +136,8 @@ impl SharedChannels {
 ///
 /// A leaf's list hands each claim out by its index, for the signature of that index to take. A node's lists hand
 /// theirs out by their scheme alone, and a list either puts its claims on the channel or takes them off: the lists
-/// that take are the claims the node states, and they are covered by those its children's lists put.
+/// that take are the ones the node states and the ones of the claims its children state beside those, and what they
+/// take is what its children's lists put.
 #[derive(Clone, Debug)]
 pub struct ClaimList {
     /// The number of claims, of a leaf's one list.

@@ -102,8 +102,7 @@ const TABLE_POINT: u64 = 1 << 31;
 const TABLE_SINK_RET: u64 = 1 << 46;
 /// The exponent, past a child's base, its Keccak reduction's points start from: the first claim's, then each layer's.
 const KECCAK_POINT: u64 = 1 << 30;
-/// The exponent that sets a child row's return from the sink of the Keccak reduction's last point apart from its
-/// other returns from the sink.
+/// The exponent of a child row's return from the loop that puts the Keccak table's point on the point channel.
 const KECCAK_SINK_RET: u64 = 1 << 43;
 /// The coordinates of an instance of a pack: the low ones of the Keccak table's point.
 const PACK_BITS: usize = verifier::keccak::PACK.trailing_zeros() as usize;
@@ -122,10 +121,10 @@ const NUMBERS: u64 = 1 << 21;
 /// point, two a scan, and the values the program puts on the channel itself.
 const TABLE_SCANS: u64 = 1 << 25;
 const PUBLISHED: u64 = 1 << 26;
-/// And where the scans find each table's rows and height, and put their sums at the bus's point, two a scan.
 /// The variables of a slot of the Keccak states' block in a child's stack: the block is that many variables higher
 /// than the Keccak table.
 const SLOT_BITS: usize = 6;
+/// And where the scans find each table's rows and height, and put their sums at the bus's point, two a scan.
 const SHAPES: u64 = 1 << 27;
 const SUFFIXES: u64 = 1 << 28;
 /// Where `eq` of the table sumcheck's point and the point WHIR ends on is, by height.
@@ -220,7 +219,7 @@ pub struct Bus {
     gl_ret: K,
     gr_wire: K,
     gr_ret: K,
-    /// The coordinates of the GKR's points, by index.
+    /// The coordinates of the sumchecks' points, by index.
     point: K,
     /// The loop that takes the last point, until the phases after the GKR do.
     zs_wire: K,
@@ -368,7 +367,8 @@ pub struct Bus {
     qg_wire: K,
     lf_wire: K,
     lf_ret: K,
-    /// A child's IV and public input, from the statement.
+    /// The chain of the children's rows from the statement's: the row's `act`, the node's kind's IV, and the
+    /// digest the batch's challenges come from.
     child: K,
 }
 
@@ -539,7 +539,6 @@ struct Source {
 struct Child {
     table: usize,
     requests: u64,
-    /// The request identifiers of the statement's chain, and the row's link: the digest before it and its own.
     /// The request identifiers of the calls that open the children's public inputs, what the row's call leaves,
     /// and the child's two lists of claims, a scheme each.
     chain: u64,
@@ -743,18 +742,19 @@ struct BatchRound {
     reads: Expr,
 }
 
-/// The seed of the digest the children's rows chain, and of the state a batch's challenges come from.
+/// The seed of the digest the children's rows chain.
 fn chain_seed() -> [u64; 4] {
     lanes(&keccak256::hash(b"leanCircuit node chain v1"))
 }
 
+/// The seed of the state a batch's challenges come from.
 fn batch_seed() -> [u64; 4] {
     lanes(&keccak256::hash(b"leanCircuit node batch v1"))
 }
 
 /// What a child's walk leaves for the batch: whether it is of the node's kind, the challenge its Keccak reduction
 /// starts with, and, of a child of the node's kind, its table of kinds' constants at its point, that point, and the
-/// claim it states. Zeros of a child of another kind.
+/// claim it states: those are zeros of a child of another kind.
 #[derive(Clone, Debug)]
 struct Carried {
     own: bool,
@@ -1518,8 +1518,9 @@ impl Node {
             (kind.tables.iter().enumerate())
                 .flat_map(|(t, table)| {
                     (table.columns.iter().enumerate())
-                        .filter(|(_, column)| {
-                            matches!(column, verifier::circuit::ColumnKind::Structure(recipe) if recipe.registered.is_some())
+                        .filter(|(_, column)| match column {
+                            verifier::circuit::ColumnKind::Structure(recipe) => recipe.registered.is_some(),
+                            _ => false,
                         })
                         .map(move |(c, _)| (t, c))
                 })
@@ -2134,6 +2135,10 @@ impl Node {
     ///
     /// The first check the proof fails; a shape error if a list is out of order or states a claim twice, or if the
     /// table of kinds has another value at the point.
+    ///
+    /// # Panics
+    ///
+    /// If called from a task of the prover's pool: the table's value is summed across the pool.
     pub fn verify(
         &self,
         claims: [&[[u64; CLAIM_LANES]]; 2],
@@ -3530,8 +3535,8 @@ impl Child {
             ["parameters", "numbers", "first scalar"].map(|name| t.committed(name));
         // The child's kind among the node's, as the identifier its entries start from, and what the row reads of
         // the kind's header there: the kind's IV, whether the kind is the node's own, and where the Keccak table's
-        // output lanes' evaluations start, past the child's base. The prover names the kind, and the header is
-        // that kind's.
+        // output lanes' evaluations start, past the child's base. The prover names the kind: the header's last
+        // entry carries a mark no other entry has, so what it names is a kind's base.
         let kind_base = t.committed("kind");
         let kind_iv: [Expr; 4] = t.committed_array("kind's iv");
         let own = t.boolean("own kind");
@@ -3696,7 +3701,7 @@ impl Child {
             ),
         );
         t.pull("child: numbers return", Numbers::returned(bus, &id));
-        // The kind's header, three entries among the node's kinds: what the row holds of the kind is what they say.
+        // The kind's header, a few entries among the node's kinds: what the row holds of the kind is what they say.
         t.constrain(&(&(&base * &outputs_from) + &outputs_at));
         let header: [Vec<Expr>; interp::HEADER] = [
             [&kind_iv[..], &[own.clone(), scans_count.clone()]].concat(),
@@ -4384,8 +4389,9 @@ impl Child {
         );
         // The evaluations are scalars: no challenge is drawn among them.
         t.constrain(&(&cid_table + &cid_keccak));
-        // The Keccak reduction's first claim. Its challenges: the segment's under a grind, whose nonce counts as a
-        // scalar, then the lanes'. The scalar it adds, the committed state's, follows them.
+        // The Keccak reduction's first claim. Its challenges: the segment's, under a grind if its bits ask for one,
+        // whose nonce then counts as a scalar; then the lanes'. The scalar it adds, the committed state's, follows
+        // them.
         let first_bits = verifier::grinding_bits((1 + verifier::keccak::LANE_BITS) as u128);
         let sid_first = &sid_keccak * gpow(u64::from(first_bits > 0));
         t.pull(
@@ -4749,8 +4755,8 @@ impl Child {
 }
 
 impl Statement {
-    /// The node's statement, one row. A node's public input is a leaf's: the hash of the statement's seed, the
-    /// digests of the two lists of claims it states and no DA digest. The row starts the lists that take the
+    /// The node's statement, one row. A node's public input is the hash of what it leads with, the digests of the
+    /// two lists of claims it states and no DA digest. The row starts the lists that take the
     /// stated claims off the channel, and two more that take what the children state beside them.
     fn build(
         tables: &mut Vec<TableKind>,

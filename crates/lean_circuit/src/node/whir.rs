@@ -2,8 +2,8 @@
 //! Merkle path to the level's root.
 //!
 //! A fold row is one fold: the four scalars it reads, its two challenges, and the claim it leaves.
-//! A level row calls its folds, walks its out-of-domain sample (through `skip`, until it has tables), reads the next
-//! level's root, and hands its queries to the bit rows.
+//! A level row calls its folds, walks its out-of-domain sample, reads the next level's root, and hands its queries
+//! to the bit rows.
 //! A bit row is one challenge the queries are cut from: its 128 bits, pushed one by one to whoever reads them.
 //! A query row takes its position's bits from them, a path row a bit a level, and the leaf rows hash the leaf the
 //! path starts from.
@@ -22,8 +22,10 @@
 //! whether it is the last are WHIR's configuration at the child's rate and stack: the level's row reads them among
 //! the node's kinds, by the rate, the stack and the level.
 //!
-//! Not checked: the zero words a level-0 leaf leads with, for the lanes the commitment leaves out. No claim but the
-//! out-of-domain one weighs those lanes.
+//! Not checked: the zero words a level-0 leaf leads with, for the lanes the commitment leaves out. No stacked claim
+//! but the out-of-domain one weighs those lanes, and WHIR proves its claims for any 64 lanes: the node accepts a
+//! commitment with other words there, which the native verifier refuses, and what that commitment's proof claims of
+//! the placed words holds.
 
 use keccak256::STATE_LANES;
 use verifier::circuit::{
@@ -70,7 +72,8 @@ const HEAD_LANES: usize = 9;
 const TAIL_IDS: u64 = 1 << 48;
 /// The identifiers a level row keeps for its last sumcheck's point.
 const TAIL_RANGE: u64 = 256;
-/// The exponent that sets a level row's returns from the point sink and the plain rounds apart from a child row's.
+/// The exponent that sets a level row's returns from the `eq` products and the plain rounds apart from a child
+/// row's.
 const SINK_RET: u64 = 1 << 47;
 /// The least variables WHIR's last level leaves, and the most.
 const RESIDUAL: [usize; 2] = [2, verifier::RESIDUAL_MAX_LOG];
@@ -772,7 +775,7 @@ impl Whir {
     }
 
     /// A level's bit rows and, under each, the queries it gives, over the challenges `samples` the transcript drew.
-    /// Returns the level's sum and the weight past its last query.
+    /// Returns the level's sum, the weight past its last query, and the weight the queries induce at the last point.
     #[allow(clippy::too_many_arguments)]
     fn fill_queries(
         &self,
@@ -875,7 +878,8 @@ impl Whir {
 
     /// One query: its row, its leaf's blocks, its path's levels and its point's subspace values. `key` is the exponent
     /// of the identifier of its position's first bit, `left` the queries its bit row still gives, this one among
-    /// them, and `sum` the level's sum and weight before it. Returns them after it.
+    /// them, and `sum` the level's sum and weight before it. Returns them after it, with the weight the query
+    /// induces at the last point.
     #[allow(clippy::too_many_arguments)]
     fn fill_query(
         &self,
@@ -1817,8 +1821,9 @@ impl Bits {
         }
         // The first challenge of a level comes after the query grind's nonce.
         t.constrain(&(&(&sid * &(&act + &(&first * (K(1) + gpow(1))))) + &sid_next));
-        // The row gives a word's worth of queries, or the queries left if they are fewer: more than a word holds
-        // would read bits the row has not, and fewer than are left leaves the counter short of its end.
+        // The row gives a word's worth of queries, or the queries left if they are fewer: a full word where fewer
+        // are left runs the counter past its end. Which bits a row uses, and whether it is full, the bus pins: every
+        // bit a row puts on the channel is one a query takes.
         t.constrain(&(&(&full * &(&taken + &per_word)) + &(&(&act + &full) * &(&taken + &left))));
         t.constrain(&(&(&left_next * &taken) + &left));
         t.constrain(&(&last * &(&left_next + &act)));

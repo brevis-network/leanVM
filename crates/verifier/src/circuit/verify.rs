@@ -165,18 +165,20 @@ pub struct CircuitRead {
     pub scalars: Vec<E>,
     /// Every Merkle opening as one whole path per query, a level of WHIR each.
     pub openings: Vec<Vec<MerklePath>>,
-    /// The claim the table sumcheck starts from, and the one it ends in, which the terminal meets.
+    /// The claim the table sumcheck starts from.
     pub table_target: E,
+    /// The claim the table sumcheck ends in, which the terminal meets.
     pub table_terminal: E,
     /// What the walk of the Keccak reduction derived.
     pub keccak: KeccakTrace,
-    /// The batched claim WHIR starts from.
     /// The ring switch's target.
     pub ring_target: E,
+    /// The batched claim WHIR starts from.
     pub whir_target: E,
     /// The point WHIR ends on: every fold's first challenge, then the last sumcheck's.
     pub whir_point: Vec<E>,
-    /// The stacked claims' batched weight at that point: zero when the walk checks nothing.
+    /// The stacked claims' batched weight where WHIR's last check takes it, that point with its first level's
+    /// coordinates last: zero when the walk checks nothing.
     pub whir_weight: E,
 }
 

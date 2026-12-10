@@ -534,6 +534,13 @@ impl TableKind {
         if log_height > crate::MAX_TABLE_LOG {
             return Err(fail("taller than a table gets"));
         }
+        // A registered column's values are a table's whole rows: a verifier weighs them over the table's height,
+        // which a proof's parameters must not choose.
+        let registered = (self.columns.iter())
+            .any(|column| matches!(column, ColumnKind::Structure(recipe) if recipe.registered.is_some()));
+        if registered && !matches!(self.rows, Count::Const(_)) {
+            return Err(fail("a registered column in a table whose rows are no constant"));
+        }
         let mut columns = Vec::with_capacity(self.columns.len());
         for (c, column) in self.columns.iter().enumerate() {
             columns.push(match column {
@@ -729,9 +736,77 @@ mod tests {
         assert_eq!((Count::from(3) * 4 + 5) / 2, Count::Const(8));
     }
 
+    /// A kind's IV binds every part of the kind: a change to any of them is another key.
+    #[test]
+    fn the_kind_iv_binds_every_part() {
+        use super::super::{Channels, Direction, Expr, KeccakChannels, Structure, TableBuilder, keccak_component_kind};
+        let mut channels = Channels::default();
+        let public_channel = channels.fresh();
+        let channel = channels.fresh();
+        let keccak = KeccakChannels::new(&mut channels);
+        let mut t = TableBuilder::new("t", n() * 3 + 1);
+        let gate = t.boolean("g");
+        let x = t.committed("x");
+        let id = t.structure("id", Recipe::gpow_rows(5, 3) + Recipe::below(n()));
+        t.constrain(&(&x * &gate));
+        t.flush(
+            Direction::Push,
+            "push".into(),
+            vec![Expr::constant(channel), x.clone(), id],
+            Some(&gate),
+        );
+        let mut u = TableBuilder::new("u", n());
+        let y = u.committed("y");
+        let registered = u.structure("constants", Recipe::constant(K(1)));
+        u.pull("pull", vec![Expr::constant(channel), y, registered]);
+        let base = CircuitKind {
+            name: "kind".into(),
+            params: 1,
+            tables: vec![t.build(), u.build(), keccak_component_kind(&keccak, n())],
+            keccak: KeccakSpec {
+                table: 2,
+                channels: keccak,
+            },
+            public_channel,
+        };
+        let iv = base.iv();
+        fn recipe(kind: &mut CircuitKind) -> &mut Recipe {
+            let table = &mut kind.tables[0];
+            let column = (table
+                .columns
+                .iter()
+                .position(|column| matches!(column, ColumnKind::Structure(_))))
+            .expect("a structure column");
+            let ColumnKind::Structure(recipe) = &mut table.columns[column] else {
+                unreachable!("a structure column")
+            };
+            recipe
+        }
+        let edits: [&dyn Fn(&mut CircuitKind); 13] = [
+            &|kind| kind.name.push('x'),
+            &|kind| kind.params = 2,
+            &|kind| kind.public_channel = K(kind.public_channel.0 ^ 1),
+            &|kind| kind.keccak.table = 1,
+            &|kind| kind.tables[0].rows = n() * 3 + 2,
+            &|kind| kind.tables[0].min_log_height += 1,
+            &|kind| kind.tables[0].padding[1] = K(9),
+            &|kind| kind.tables[0].constraints[0] = Expr::col(1),
+            &|kind| kind.tables[0].flushes[0].gate = None,
+            &|kind| kind.tables[0].flushes[0].coords.truncate(2),
+            &|kind| recipe(kind).terms[0].scalars.push(Scalar::Const(K(3))),
+            &|kind| recipe(kind).terms[0].atoms.clear(),
+            &|kind| recipe(kind).registered = Structure::registered(vec![7]).registered,
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let mut kind = base.clone();
+            edit(&mut kind);
+            assert_ne!(kind.iv(), iv, "edit {i}");
+        }
+    }
+
     /// Each recipe is, at every height, the column the height-specific constructor gives.
     #[test]
-    fn recipes_are_the_structure_columns_they_replace() {
+    fn recipes_are_the_columns_of_every_height() {
         for log_height in 0..8usize {
             let at = |r: &Recipe, params: &[u64]| r.instantiate(params, log_height).expect("in range");
             assert_eq!(

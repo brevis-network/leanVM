@@ -1115,12 +1115,13 @@ pub const HEADER_MARK: K = K(0x6865_6164_6572_2033);
 /// The header of `kind`, the kind of number `number` among a node's: what a child's row reads of its kind.
 ///
 /// The first entry is the kind's IV, four words, then whether the kind is the node's own, whose IV the node's kind
-/// cannot hold: `iv` is none for it; then `g` to the scans the kind has at the bus's point. The second is, each as a power of `g`: the kind's parameters, the numbers its
-/// shape takes, its tables, its flushes, its columns, and the steps of its constraints' program. The third is the
-/// steps of its flushes' program, as a power of `g`; where its Keccak table's first output lane's evaluation is,
-/// past the child's base; whether the table sumcheck's challenge is drawn under a grind, and `g` to the grind's
-/// bits; `g` to the bits of the grind its opening's batching challenge is drawn under; and `g` to the scans the kind
-/// has at the table sumcheck's point. The fourth is how many constraints it has, as a word.
+/// cannot hold: `iv` is none for it; then `g` to the scans the kind has at the bus's point. The second is, each as a
+/// power of `g`: the kind's parameters, the numbers its shape takes, its tables, its flushes, its columns, and the
+/// steps of its constraints' program. The third is the steps of its flushes' program, as a power of `g`; where its
+/// Keccak table's first output lane's evaluation is, past the child's base; whether the table sumcheck's challenge
+/// is drawn under a grind, and `g` to the grind's bits; `g` to the bits of the grind its opening's batching
+/// challenge is drawn under; and `g` to the scans the kind has at the table sumcheck's point. The fourth is how many
+/// constraints it has, as a word, and the header's mark.
 ///
 /// # Panics
 ///

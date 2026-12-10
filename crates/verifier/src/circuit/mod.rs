@@ -535,7 +535,7 @@ impl Channels {
     /// A channel no other call of this registry returns.
     pub fn fresh(&mut self) -> K {
         self.next += 1;
-        // Far from every identifier a circuit forms, which are small powers of g.
+        // A channel's name is a tuple's first coordinate and nothing else's: the names need only differ.
         gpow(1 << 40 | self.next)
     }
 }

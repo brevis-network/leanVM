@@ -3,8 +3,8 @@
 //!
 //! The ring switch weighs its claim at the point the Keccak reduction's inputs' opening leaves, which three
 //! sumchecks drew. The opening's row holds the first and the last of the three and puts them on the ring switch's
-//! channel itself; the middle one, the last claim's own point, is as long as the reduction is tall and sits on the
-//! point channel, where this table takes it from.
+//! channel itself; the middle one, the last claim's own point less its segment's coordinate, sits on the point
+//! channel, where this table takes it from.
 
 use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
 use verifier::{E, K};

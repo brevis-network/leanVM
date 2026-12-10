@@ -1,7 +1,7 @@
 //! leanXMSS aggregation as a circuit: `n` signatures verified against `n` claims, the claims' list hashed into the
 //! statement.
 //!
-//! The circuit is one kind, its parameter the number of signatures: every table's rows are a multiple of it, and no
+//! The circuit is one kind, its parameter the number of signatures: every table's rows are a count of it, and no
 //! column, constraint or flush depends on it, so one key verifies an aggregation of any size.
 //!
 //! A signature is a WOTS+C one-time signature authenticated by a Merkle path of height 32.

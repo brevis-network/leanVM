@@ -231,6 +231,8 @@ struct GluedClaim {
 /// and its queries, each opened row folded as the lanes were and corrected by the high part. The final level sends
 /// the whole folded lane, checks the queries against it, and closes with a sumcheck over the low part. Level 0
 /// commits the first `lanes` of its lanes, the others zero.
+///
+/// Returns the point the opening ends on and `evaluate_basis` there, which is zero when the walk checks nothing.
 pub fn verify_whir(
     transcript: &mut Transcript,
     log_n: usize,
