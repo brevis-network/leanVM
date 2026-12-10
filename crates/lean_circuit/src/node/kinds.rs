@@ -28,6 +28,8 @@ const SECTION_LOG: u32 = 24;
 /// A section of a kind's data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
+    /// What a child's row reads of its kind: its IV, and how many of each thing it has.
+    Header = 0,
     /// The steps of the constraints' program.
     Constraints = 1,
     /// The steps of the flushes' program.

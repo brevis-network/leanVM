@@ -990,6 +990,83 @@ fn step_fields(step: &Step, leaves: bool) -> [K; kinds::FIELDS] {
     [first, second, step.to_sum, step.to_leaf, out, K(flags)]
 }
 
+/// Entries of a kind's header.
+pub const HEADER: usize = 3;
+
+/// The header of `kind`, the kind of number `number` among a node's: what a child's row reads of its kind.
+///
+/// The first entry is the kind's IV, four words, then whether the kind is the node's own, whose IV the node's kind
+/// cannot hold: `iv` is none for it. The second is, each as a power of `g`: the kind's parameters, the numbers its
+/// shape takes, its tables, its flushes, its columns, and the steps of its constraints' program. The third is the
+/// steps of its flushes' program, as a power of `g`; where its Keccak table's first output lane's evaluation is,
+/// past the child's base; whether the table sumcheck's challenge is drawn under a grind, and `g` to the grind's
+/// bits; and `g` to the bits of the grind its opening's batching challenge is drawn under.
+///
+/// # Panics
+///
+/// If the kind's Keccak table has no output lane.
+pub fn header_entries(kind: &CircuitKind, number: usize, iv: Option<verifier::Digest>) -> Vec<Entry> {
+    let power = |count: usize| gpow(count as u64);
+    let program = programs(kind);
+    let flushes_count: usize = kind.tables.iter().map(|table| table.flushes.len()).sum();
+    let columns: usize = kind.tables.iter().map(TableKind::width).sum();
+    let table = &kind.tables[kind.keccak.table];
+    let first_output = (table.columns.iter())
+        .position(|column| matches!(column, ColumnKind::KeccakOut(0)))
+        .expect("a Keccak table's output lanes");
+    let outputs: usize = (kind.tables[..kind.keccak.table].iter())
+        .map(TableKind::width)
+        .sum::<usize>()
+        + first_output;
+    let constraints_count: usize = kind.tables.iter().map(|table| table.constraints.len()).sum();
+    let xi_bits = verifier::grinding_bits((constraints_count + verifier::N_BUS_TREES) as u128 - 1);
+    // The claims of the kind's one opening: the ring switch's, one a column in its stack, the Keccak reduction's on
+    // its committed outputs, and the out-of-domain one. A committed column is in the stack, and so are the Keccak
+    // table's input lanes.
+    let stacked = (kind.tables.iter().enumerate())
+        .flat_map(|(t, table)| table.columns.iter().map(move |column| (t, column)))
+        .filter(|&(t, column)| match column {
+            ColumnKind::Committed => true,
+            ColumnKind::KeccakIn(_) => t == kind.keccak.table,
+            _ => false,
+        })
+        .count();
+    let ring_bits = verifier::batch_grinding_bits(stacked + 3);
+    let words = iv.map_or([0; 4], |iv| iv.words());
+    let fields = [
+        [
+            K(words[0]),
+            K(words[1]),
+            K(words[2]),
+            K(words[3]),
+            K(u64::from(iv.is_none())),
+            K(0),
+        ],
+        [
+            power(kind.params),
+            power(kind.params + program.derived.len()),
+            power(kind.tables.len()),
+            power(flushes_count),
+            power(columns),
+            power(constraints(kind).len()),
+        ],
+        [
+            power(flushes(kind).len() + program.steps.len()),
+            gpow(super::EVALS + outputs as u64),
+            K(u64::from(xi_bits > 0)),
+            gpow(u64::from(xi_bits)),
+            gpow(u64::from(ring_bits)),
+            K(0),
+        ],
+    ];
+    (fields.into_iter().enumerate())
+        .map(|(at, fields)| Entry {
+            at: kinds::exponent(number, Section::Header, at as u64),
+            fields,
+        })
+        .collect()
+}
+
 /// The entries of the two programs of `kind`, the kind of number `number` among a node's: the constraints', and
 /// the flushes', its leaves' steps then those past them.
 pub fn program_entries(kind: &CircuitKind, number: usize) -> Vec<Entry> {

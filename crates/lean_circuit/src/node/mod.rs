@@ -486,8 +486,14 @@ struct Child {
     params: Expr,
     numbers: Expr,
     first: Expr,
-    /// The child's kind among the node's: the identifier its entries there start from.
+    /// The child's kind among the node's: the identifier its entries there start from. And what the row reads of
+    /// the kind's header: its IV, whether it is the node's own, where the Keccak table's output lanes' evaluations
+    /// start past the child's base, and how often each entry of the header was read before.
     kind: Expr,
+    kind_iv: [Expr; 4],
+    own: Expr,
+    outputs_from: Expr,
+    header_reads: [Expr; interp::HEADER],
     cid_ood: Expr,
     cid_bus: Expr,
     sid_gkr: Expr,
@@ -692,10 +698,18 @@ impl Node {
     ///
     /// If a kind has a form the node's programs do not take.
     pub fn new(log_inv_rate: usize, others: &[&CircuitKind]) -> Self {
+        let ivs: Vec<verifier::Digest> = others.iter().map(|kind| kind.iv()).collect();
         let entries = |own: Option<&CircuitKind>| -> Vec<Entry> {
-            (own.into_iter().chain(others.iter().copied()))
-                .enumerate()
-                .flat_map(|(number, kind)| interp::program_entries(kind, number + usize::from(own.is_none())))
+            let kinds = (own.map(|kind| (0, kind, None)).into_iter())
+                .chain((others.iter().zip(&ivs).enumerate()).map(|(other, (&kind, &iv))| (1 + other, kind, Some(iv))));
+            kinds
+                .flat_map(|(number, kind, iv)| {
+                    [
+                        interp::header_entries(kind, number, iv),
+                        interp::program_entries(kind, number),
+                    ]
+                    .concat()
+                })
                 .collect()
         };
         let mut node = Self::build(log_inv_rate, entries(None));
@@ -708,7 +722,7 @@ impl Node {
             "the node's kind holds its own data"
         );
         node.iv = node.kind.iv();
-        node.others = others.iter().map(|&kind| (kind.clone(), kind.iv())).collect();
+        node.others = (others.iter().zip(ivs)).map(|(&kind, iv)| (kind.clone(), iv)).collect();
         node
     }
 
@@ -1057,6 +1071,18 @@ impl Node {
         let mut row = trace.row(c.table);
         row.set(&c.act, 1);
         row.set(&c.kind, gpow(kinds::base(number)).0);
+        // The kind's header: the row's cells are to be what it says.
+        let mut header = [[K(0); kinds::FIELDS]; interp::HEADER];
+        for (j, fields) in header.iter_mut().enumerate() {
+            let (_, reads, entry) = (self.kinds).take(trace, kinds::exponent(number, Section::Header, j as u64));
+            row.set(&c.header_reads[j], reads);
+            *fields = entry;
+        }
+        for (column, word) in c.kind_iv.iter().zip(header[0]) {
+            row.set(column, word.0);
+        }
+        row.set(&c.own, header[0][4].0);
+        row.set(&c.outputs_from, header[2][1].0);
         for (column, value) in c.iv.iter().zip(iv).chain(c.public.iter().zip(public)) {
             row.set(column, value);
         }
@@ -1951,6 +1977,28 @@ impl Node {
         tr.finish(trace, &sponge);
         assert!(scalars.next().is_none(), "every scalar the native verifier read");
 
+        // What the walk found of the child's kind is what the kind's header says.
+        let held = [
+            vec![
+                &c.params,
+                &c.numbers,
+                &c.tables,
+                &c.flushes,
+                &c.evaluations_count,
+                &c.program,
+            ],
+            vec![&c.leaf_program, &c.outputs_from, &c.xi_ground, &c.xi_bits, &c.ring_bits],
+        ];
+        for (j, columns) in held.iter().enumerate() {
+            for (f, column) in columns.iter().enumerate() {
+                assert_eq!(
+                    K(row.get(column)),
+                    header[1 + j][f],
+                    "the kind's header {}, field {f}",
+                    1 + j
+                );
+            }
+        }
         trace.push(c.table, row);
         [digest[0], digest[1], digest[2], digest[3]]
     }
@@ -2257,9 +2305,19 @@ impl Child {
         let entries: [Expr; 28] = t.committed_array("entry");
         let [params_count, numbers_count, first] =
             ["parameters", "numbers", "first scalar"].map(|name| t.committed(name));
-        // The child's kind among the node's, as the identifier its entries start from: a free value until the
-        // child's row reads its kind's IV there.
+        // The child's kind among the node's, as the identifier its entries start from, and what the row reads of
+        // the kind's header there: the kind's IV, whether the kind is the node's own, and where the Keccak table's
+        // output lanes' evaluations start, past the child's base. The prover names the kind, and the header is
+        // that kind's.
         let kind_base = t.committed("kind");
+        let kind_iv: [Expr; 4] = t.committed_array("kind's iv");
+        let [own, outputs_from] = ["own kind", "outputs from"].map(|name| t.committed(name));
+        let header_reads: [Expr; interp::HEADER] = t.committed_array("header reads");
+        // A child of another kind starts its transcript from that kind's IV. The node's own kind's IV is not in
+        // the kind: a free value still.
+        for (own_word, kind_word) in iv.iter().zip(&kind_iv) {
+            t.constrain(&(&(&act + &own) * &(own_word + kind_word)));
+        }
         // The Keccak reduction's first claim: the challenge that weighs its segments and those that weigh its
         // output's lanes.
         let keccak_sigma = Ext::committed(&mut t, "keccak sigma");
@@ -2398,6 +2456,37 @@ impl Child {
             ),
         );
         t.pull("child: numbers return", Numbers::returned(bus, &id));
+        // The kind's header, three entries among the node's kinds: what the row holds of the kind is what they say.
+        t.constrain(&(&(&base * &outputs_from) + &outputs_at));
+        let header: [Vec<Expr>; interp::HEADER] = [
+            [&kind_iv[..], std::slice::from_ref(&own)].concat(),
+            vec![
+                params_count.clone(),
+                numbers_count.clone(),
+                tables_count.clone(),
+                flushes_count.clone(),
+                evaluations_count.clone(),
+                program_steps.clone(),
+            ],
+            vec![
+                leaf_steps.clone(),
+                outputs_from.clone(),
+                xi_ground.clone(),
+                xi_bits.clone(),
+                ring_bits.clone(),
+            ],
+        ];
+        for (j, (fields, reads)) in header.iter().zip(&header_reads).enumerate() {
+            let at = &kind_base * gpow(j as u64);
+            t.pull(
+                format!("child: kind's header {j}"),
+                Kinds::read(bus, &at, reads.clone(), fields),
+            );
+            t.push(
+                format!("child: kind's header {j} back"),
+                Kinds::read(bus, &at, reads * gpow(1), fields),
+            );
+        }
         // The node's statement is a chain over its children: the row takes the digest the child before left, hashes
         // it with the node's seed and the child's IV and public input, and leaves the hash to the next.
         t.pull(
@@ -3210,6 +3299,10 @@ impl Child {
             numbers: numbers_count,
             first,
             kind: kind_base,
+            kind_iv,
+            own,
+            outputs_from,
+            header_reads,
             cid_ood,
             cid_bus,
             sid_gkr,
