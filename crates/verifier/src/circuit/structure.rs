@@ -124,17 +124,22 @@ fn scale(values: &mut [K], factor: K) {
 /// `g`, the generator of `K^*` every identifier is a power of.
 pub const G: K = K(2);
 
-/// `g^e`.
+/// `g^e`: the product of `g^(2^i)` over the bits `i` of `e`, the squares computed once.
 pub fn gpow(e: u64) -> K {
+    static SQUARES: std::sync::OnceLock<[K; 64]> = std::sync::OnceLock::new();
+    let squares = SQUARES.get_or_init(|| {
+        let mut power = G;
+        std::array::from_fn(|_| {
+            let own = power;
+            power = power.square();
+            own
+        })
+    });
+    let mut e = e % u64::MAX;
     let mut result = K(1);
-    let mut base = G;
-    let mut e = e % (u64::MAX);
     while e > 0 {
-        if e & 1 == 1 {
-            result = result * base;
-        }
-        base = base.square();
-        e >>= 1;
+        result = result * squares[e.trailing_zeros() as usize];
+        e &= e - 1;
     }
     result
 }
