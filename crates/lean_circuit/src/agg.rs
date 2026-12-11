@@ -44,8 +44,8 @@ pub enum AggregateError {
     InvalidInput(&'static str),
     /// A raw signature is invalid: every one is verified before any proving.
     InvalidSignature,
-    /// A child is invalid: its lists are not strictly sorted, its proof does not verify on its claims, or the claim
-    /// it states on the node's table of kinds does not hold.
+    /// A child is invalid: its lists are not strictly sorted, its proof does not verify on its claims, the claim it
+    /// states on the node's table of kinds does not hold, or its proof is a node's of no child.
     InvalidChild,
     /// No proof was made: the inputs are too large for a leaf's or the node's proof.
     ProvingFailed,
@@ -523,4 +523,38 @@ pub fn aggregate(
         proof,
     };
     Ok((claims, proof))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node's proof of no child verifies on no claim, and is no child: an aggregation refuses it before it proves
+    /// the raw signatures beside it.
+    #[test]
+    fn a_proof_of_no_child_is_refused() {
+        let Backend { node, .. } = backend();
+        let Ok(empty) = node.instance_over(&[], None, None) else {
+            panic!("no child to refuse");
+        };
+        let (proof, _) = prove_kind(
+            node.kind.iv(),
+            &empty.params,
+            &empty.circuit,
+            &empty.witness,
+            &empty.public,
+            1,
+        )
+        .expect("the node proves");
+        let (point, value) = empty.deferred;
+        let nothing = AggregateProof {
+            of: Of::Node { point, value },
+            proof,
+        };
+        let no_claims = AggregateClaims::default();
+        assert!(nothing.verify(&no_claims), "it states nothing");
+        let raw = aggregation::signers_cache::get_signers::<lean_vm_core::StableProver>(1)[..1].to_vec();
+        let refused = aggregate(&[(no_claims, nothing)], raw, vec![], None, OutputClaims::All, 2);
+        assert_eq!(refused.err(), Some(AggregateError::InvalidChild));
+    }
 }

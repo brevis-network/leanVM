@@ -1863,8 +1863,8 @@ impl Node {
     }
 
     /// Whether the node takes `child` as it is given: its public input is its claims', its claim on the table of
-    /// kinds holds, and its proof verifies. What [`Self::try_instance_stating`] refuses a child for, without the
-    /// rest of the instance.
+    /// kinds holds, its proof verifies, and it is of a size the node walks. What [`Self::try_instance_stating`]
+    /// refuses a child for, without the rest of the instance.
     ///
     /// # Panics
     ///
@@ -1878,7 +1878,7 @@ impl Node {
             && child
                 .deferred
                 .is_none_or(|(point, value)| self.kinds.value(point) == value)
-            && read_kind(kind, child.iv, &child.public_input, child.proof).is_ok()
+            && read_kind(kind, child.iv, &child.public_input, child.proof).is_ok_and(|(_, circuit, _)| walked(&circuit))
     }
 
     /// The number of a child's kind among the node's: its own is the first.
@@ -1926,8 +1926,8 @@ impl Node {
     }
 
     /// [`Self::instance_stating`], or the first child that is not what it is given as: whose claims, DA commitment
-    /// and claim on the table of kinds do not give its public input, whose claim on the table does not hold, or
-    /// whose proof does not verify.
+    /// and claim on the table of kinds do not give its public input, whose claim on the table does not hold, whose
+    /// proof does not verify, or whose proof is of a size no node walks, as a node's proof of no child is.
     ///
     /// # Errors
     ///
@@ -1944,6 +1944,17 @@ impl Node {
         da_child: Option<usize>,
     ) -> Result<NodeInstance, usize> {
         assert!(!children.is_empty(), "a node of a child at least");
+        self.instance_over(children, stated, da_child)
+    }
+
+    /// [`Self::try_instance_stating`], of any number of children. A node of no child states nothing, and its proof
+    /// verifies; no node takes that proof.
+    pub(crate) fn instance_over(
+        &self,
+        children: &[ChildProof],
+        stated: Option<[&[[u64; CLAIM_LANES]]; 2]>,
+        da_child: Option<usize>,
+    ) -> Result<NodeInstance, usize> {
         // Each child, before any costly work: of a kind the node takes, with the public input its claims give, and
         // stating of the table of kinds what the table has. The node could not batch a claim that does not hold.
         if let Some(z) = (0..children.len()).find(|&z| !self.states(&children[z])) {
@@ -2008,7 +2019,7 @@ impl Node {
         });
         let mut natives: Vec<Native> = Vec::with_capacity(children.len());
         for (z, native) in read.into_iter().enumerate() {
-            natives.push(native.map_err(|_| z)?);
+            natives.push(native.ok().filter(|(_, circuit, _)| walked(circuit)).ok_or(z)?);
         }
         let (mut trace, carried) = (self.walks(children, &natives, true))
             .or_else(|| self.walks(children, &natives, false))
@@ -5356,10 +5367,58 @@ impl Statement {
     }
 }
 
+/// Whether a node walks a proof of `circuit`: each of its tables has a row, its Keccak table more calls than one
+/// pack, and its stack and bus are as deep as a walk's rows count on. A proof can verify and be none of that: a
+/// node's of no child, a signature circuit's of no signature.
+fn walked(circuit: &Circuit) -> bool {
+    let Ok(layout) = CircuitLayout::new(circuit) else {
+        return false;
+    };
+    circuit.tables.iter().all(|table| table.rows > 0)
+        && 1 << layout.keccak.1.log_steps > verifier::keccak::PACK
+        && layout.stack_log >= 2
+        && bus_depth(circuit) > 3
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::programs::xmss::XmssCircuit;
+
+    /// A node's proof of no child states nothing and verifies. No node takes it, alone or beside a leaf: a walk of
+    /// it would find tables of no rows.
+    #[test]
+    fn a_proof_of_no_child_is_no_child() {
+        let node = Node::new(&[&XmssCircuit::kind()]);
+        let Ok(empty) = node.instance_over(&[], None, None) else {
+            panic!("no child to refuse");
+        };
+        let (proof, _) = crate::prove_kind(
+            node.kind.iv(),
+            &empty.params,
+            &empty.circuit,
+            &empty.witness,
+            &empty.public,
+            1,
+        )
+        .expect("the node proves");
+        let deferred = (&empty.deferred.0[..], empty.deferred.1);
+        assert!(
+            node.verify([&[], &[]], None, deferred, &proof).is_ok(),
+            "it states nothing"
+        );
+        let child = ChildProof {
+            kind: &node.kind,
+            iv: node.kind.iv(),
+            public_input: empty.public,
+            proof: &proof,
+            claims: [&[], &[]],
+            deferred: Some(deferred),
+            da: None,
+        };
+        assert!(!node.takes(&child));
+        assert_eq!(node.try_instance_stating(&[child], None, None).err(), Some(0));
+    }
 
     /// A walk that adds something else than its shape's did: the children are walked again, one after another.
     #[test]
