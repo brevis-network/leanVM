@@ -201,7 +201,8 @@ fn rejects_tampered_and_truncated_bytes() {
     // Mutation 2: drop the last byte.
     let truncated = &bytes[..bytes.len() - 1];
 
-    // Mutation 3: flip a bit of the deferred point, which the encoding carries first.
+    // Mutation 3: flip a bit near the start: of the deferred point the encoding carries first, or with
+    // `circuit_backend` of a protocol circuit's proof.
     let mut moved = bytes.clone();
     moved[8] ^= 1;
 

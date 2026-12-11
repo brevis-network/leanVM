@@ -508,7 +508,8 @@ pub fn run_node(children: &Children, log_inv_rate: usize, plan: Plan) {
     println!("  not checked                 : the zero words a leaf of WHIR's first Merkle tree leads with");
 }
 
-/// What `run_api` aggregates: children, each the aggregate of some raw inputs, and raw inputs of its own.
+/// What `run_api` aggregates: children, each the aggregate of some raw inputs or an aggregate over that one, and
+/// raw inputs of its own.
 pub struct ApiInputs {
     /// The children, and the leanXMSS signatures and blobs of each.
     pub n: usize,
@@ -516,8 +517,8 @@ pub struct ApiInputs {
     pub blobs_per_child: usize,
     /// The rate the children are aggregated at.
     pub child_log_inv_rate: usize,
-    /// Whether each child is an aggregate over the aggregate of its raw inputs: the node's proof, where the
-    /// aggregate of raw inputs alone is a protocol circuit's.
+    /// Whether each child is an aggregate over the aggregate of its raw inputs, at the rate of the call that is
+    /// timed: the node's proof, where the aggregate of raw inputs alone is a protocol circuit's.
     pub over_aggregates: bool,
     /// The raw inputs of the call that is timed.
     pub xmss: usize,
@@ -555,15 +556,8 @@ pub fn run_api(inputs: &ApiInputs, log_inv_rate: usize, plan: Plan) {
             )
             .expect("a child aggregates");
             if inputs.over_aggregates {
-                aggregate(
-                    &[child],
-                    vec![],
-                    vec![],
-                    None,
-                    OutputClaims::All,
-                    inputs.child_log_inv_rate,
-                )
-                .expect("an aggregate over a child")
+                aggregate(&[child], vec![], vec![], None, OutputClaims::All, log_inv_rate)
+                    .expect("an aggregate over a child")
             } else {
                 child
             }

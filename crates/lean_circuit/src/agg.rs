@@ -29,7 +29,7 @@ pub const MAX_RECURSIONS: usize = 16;
 
 /// Bumped when old proofs or signatures stop verifying. The circuits' versions count in a range of their own, past
 /// every version the virtual machine's aggregation has or will have: a proof of one is none of the other's.
-pub const PROTOCOL_VERSION: u32 = (1 << 31) | 1;
+pub const PROTOCOL_VERSION: u32 = (1 << 31) | 2;
 
 /// The rate a protocol circuit's proof is made at where a node of the same call verifies it, the one such a call is
 /// fastest at: that proof never leaves the call.

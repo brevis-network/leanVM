@@ -280,9 +280,11 @@ fn requests_that_are_refused() {
     );
     let mut longer = bytes.clone();
     longer.push(0);
-    assert!(
-        !AggregateProof::from_bytes(&longer).unwrap().verify(&claims),
-        "a byte past the proof"
+    let longer = AggregateProof::from_bytes(&longer).expect("a proof's bytes, and one more");
+    assert!(!longer.verify(&claims), "a byte past the proof");
+    assert_eq!(
+        refused(aggregate(&[(claims.clone(), longer)], vec![], vec![], None, all, 2)),
+        AggregateError::InvalidChild
     );
     let mut another = bytes.clone();
     another[claim_end(&bytes) - 16] ^= 1;
@@ -311,33 +313,91 @@ fn requests_that_are_refused() {
         )),
         AggregateError::InvalidChild
     );
-    // The leaf's proof cut short, and given as a proof of the other scheme's claims.
+    // The leaf's proof cut short and a byte longer: no proof of the claims, and no child, with raw signatures to
+    // prove first or without.
     let leaf_bytes = proof.to_bytes();
     let cut = AggregateProof::from_bytes(&leaf_bytes[..leaf_bytes.len() - 1]).expect("a proof's bytes, one short");
     assert!(!cut.verify(&claims));
     assert_eq!(
-        refused(aggregate(&[(claims.clone(), cut)], vec![], vec![], None, all, 2)),
+        refused(aggregate(
+            &[(claims.clone(), cut.clone())],
+            vec![],
+            vec![],
+            None,
+            all,
+            2
+        )),
         AggregateError::InvalidChild
     );
+    assert_eq!(
+        refused(aggregate(
+            &[(claims.clone(), cut)],
+            vec![signed(MSG_1)],
+            vec![],
+            None,
+            all,
+            2
+        )),
+        AggregateError::InvalidChild
+    );
+    let mut longer = leaf_bytes.clone();
+    longer.push(0);
+    let longer = AggregateProof::from_bytes(&longer).expect("a proof's bytes, and one more");
+    assert!(!longer.verify(&claims), "a byte past the proof");
+    // Either proof on the other scheme's claims, and on claims it does not prove: no proof of them, and no child.
     let as_sphincs = AggregateClaims {
         lean_sphincs: vec![(lean_sphincs::LeanSphincsPublicKey::from_bytes(&pk.to_bytes()), MSG_0)],
         ..AggregateClaims::default()
     };
-    assert!(!proof.verify(&as_sphincs));
-    assert_eq!(
-        refused(aggregate(&[(as_sphincs, proof.clone())], vec![], vec![], None, all, 2)),
-        AggregateError::InvalidChild
-    );
-    // A child given with claims its proof does not prove.
     let other = AggregateClaims {
         lean_xmss: vec![(pk, MSG_1)],
         ..AggregateClaims::default()
     };
-    assert!(!proof.verify(&other));
-    assert_eq!(
-        refused(aggregate(&[(other, proof)], vec![], vec![], None, all, 2)),
-        AggregateError::InvalidChild
-    );
+    for given in [&proof, &wrapped] {
+        for unproved in [&as_sphincs, &other] {
+            assert!(!given.verify(unproved));
+            assert_eq!(
+                refused(aggregate(
+                    &[(unproved.clone(), given.clone())],
+                    vec![],
+                    vec![],
+                    None,
+                    all,
+                    2
+                )),
+                AggregateError::InvalidChild
+            );
+        }
+    }
+    // The byte a proof's bytes lead with says which circuit's key verifies it. A proof under another circuit's
+    // byte is no proof, on its own claims or on claims that circuit states, and no child.
+    let a_matrix = AggregateClaims {
+        da_commitment: Some([7; 32]),
+        ..AggregateClaims::default()
+    };
+    let under = |bytes: &[u8], circuit: u8| {
+        let mut bytes = bytes.to_vec();
+        bytes[0] = circuit;
+        AggregateProof::from_bytes(&bytes).expect("a circuit's byte, then bytes enough")
+    };
+    for (bytes, circuit, stated) in [
+        (&leaf_bytes, 1, &as_sphincs),
+        (&leaf_bytes, 2, &a_matrix),
+        (&leaf_bytes, 3, &claims),
+        (&bytes, 0, &claims),
+        (&bytes, 1, &as_sphincs),
+        (&bytes, 2, &a_matrix),
+    ] {
+        let moved = under(bytes, circuit);
+        for on in [&claims, stated] {
+            assert!(!moved.verify(on), "a proof under circuit {circuit}'s byte");
+            assert_eq!(
+                refused(aggregate(&[(on.clone(), moved.clone())], vec![], vec![], None, all, 2)),
+                AggregateError::InvalidChild,
+                "a child under circuit {circuit}'s byte"
+            );
+        }
+    }
 }
 
 /// Where the claim a node's proof leads its bytes with ends: the shortest of the bytes that still decode.
@@ -374,9 +434,22 @@ fn one_input_alone_is_its_circuits_proof() {
         ..AggregateClaims::default()
     };
     assert!(!received.verify(&fewer), "the circuit's proof states every claim");
-    // Every claim asked for by name is the same proof; fewer claims are the node's.
-    let (_, whole) = aggregate(&[], raw(), vec![], None, OutputClaims::Only(&claims), 2).unwrap();
-    assert_eq!(circuit(&whole), 0);
+    // Every claim asked for by name is the circuit's proof too; fewer claims are the node's.
+    let (named, whole) = aggregate(&[], raw(), vec![], None, OutputClaims::Only(&claims), 2).unwrap();
+    assert_eq!((circuit(&whole), &named), (0, &claims));
+    assert!(whole.verify(&claims));
+    // At the two highest rates, alone and as a node's children.
+    let at_rates: Vec<_> = [3, 4]
+        .map(|rate| aggregate(&[], raw(), vec![], None, OutputClaims::All, rate).unwrap())
+        .into();
+    assert!(
+        at_rates
+            .iter()
+            .all(|(stated, proof)| circuit(proof) == 0 && proof.verify(stated))
+    );
+    let (over_rates, of_rates) = aggregate(&at_rates, vec![], vec![], None, OutputClaims::All, 2).unwrap();
+    assert_eq!(over_rates, claims);
+    assert!(of_rates.verify(&over_rates));
     let (narrow, narrowed) = aggregate(&[], raw(), vec![], None, OutputClaims::Only(&fewer), 2).unwrap();
     assert_eq!((circuit(&narrowed), &narrow), (3, &fewer));
     assert!(narrowed.verify(&fewer) && !narrowed.verify(&claims));
@@ -397,8 +470,36 @@ fn one_input_alone_is_its_circuits_proof() {
     assert_eq!(circuit(&blob_proof), 2, "the leanDA circuit's proof");
     assert!(blob_proof.verify(&blob_claims));
     // Two kinds of raw input in one call are the node's proof.
-    let (_, mixed) = aggregate(&[], raw(), vec![], Some(&matrix), OutputClaims::All, 2).unwrap();
+    let (both, mixed) = aggregate(&[], raw(), vec![], Some(&matrix), OutputClaims::All, 2).unwrap();
     assert_eq!(circuit(&mixed), 3);
+    assert_eq!(
+        (&both.lean_xmss, both.da_commitment),
+        (&claims.lean_xmss, blob_claims.da_commitment)
+    );
+    assert!(mixed.verify(&both));
+    // The leanDA circuit's proof as a child: its matrix is named, dropped, or gives way to the call's own blobs.
+    let da_children = [
+        (blob_claims.clone(), blob_proof.clone()),
+        (claims.clone(), proof.clone()),
+    ];
+    let (kept, _) = aggregate(&da_children, vec![], vec![], None, OutputClaims::Only(&both), 2).unwrap();
+    assert_eq!(kept, both);
+    let (dropped, without) = aggregate(&da_children, vec![], vec![], None, OutputClaims::Only(&claims), 2).unwrap();
+    assert_eq!(dropped, claims);
+    assert!(without.verify(&claims) && !without.verify(&both));
+    let other_blobs: Vec<lean_da::Blob> = vec![std::array::from_fn(|i| 11 * i as u128)];
+    let other_matrix = lean_da::BlobMatrix::build(&other_blobs).unwrap();
+    let (own, of_own) = aggregate(
+        &da_children[..1],
+        vec![],
+        vec![],
+        Some(&other_matrix),
+        OutputClaims::All,
+        2,
+    )
+    .unwrap();
+    assert_eq!(own.da_commitment, Some(other_matrix.commitment()));
+    assert!(of_own.verify(&own) && !of_own.verify(&blob_claims));
     // The node over the three circuits' proofs: it states what they state.
     let children = [
         (claims.clone(), proof),

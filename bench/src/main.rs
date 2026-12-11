@@ -86,6 +86,10 @@ fn run<P: isa::Prover>(cli: Cli) {
                 "stable",
                 "the circuit proves on the stable prover's pool: pass --prover stable"
             );
+            assert!(
+                n > 0 || !over_aggregates,
+                "--over-aggregates is of the children: pass --n"
+            );
             let inputs = circuit::ApiInputs {
                 n,
                 xmss_per_child,

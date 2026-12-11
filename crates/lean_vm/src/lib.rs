@@ -9,7 +9,8 @@
 //! virtual machine. The interface is the same and the proofs are others: [`PROTOCOL_VERSION`] is then the
 //! circuits', [`set_low_memory`] does nothing, and an invalid signature or child is an error before any proving.
 //! An aggregate is then a proof of one of four circuits, each with a fixed key: of a protocol circuit, where it
-//! aggregates one kind of raw input alone, or of the node that verifies those and its own.
+//! aggregates one kind of raw input alone and states every claim of it, or of the node that verifies those and its
+//! own.
 //!
 //! Example: [`crates/lean_vm/tests/api.rs`](https://github.com/leanEthereum/leanVM/blob/main/crates/lean_vm/tests/api.rs).
 
