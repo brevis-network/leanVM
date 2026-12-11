@@ -574,9 +574,17 @@ impl DaCircuit {
     ///
     /// If the blobs are not as many as the circuit's.
     pub fn witness(&self, blobs: &[Blob]) -> (CircuitWitness, [u8; 32]) {
-        assert_eq!(blobs.len(), self.blobs, "the circuit's blobs");
+        self.witness_of(&BlobMatrix::build(blobs).expect("a matrix of 1 to 32 blobs"))
+    }
+
+    /// The witness of a matrix, and the public input.
+    ///
+    /// # Panics
+    ///
+    /// If the matrix has not the circuit's blobs.
+    pub fn witness_of(&self, matrix: &BlobMatrix) -> (CircuitWitness, [u8; 32]) {
+        assert_eq!(matrix.n_blobs(), self.blobs, "the circuit's blobs");
         let n = self.blobs;
-        let matrix = BlobMatrix::build(blobs).expect("a matrix of 1 to 32 blobs");
         let commitment = matrix.commitment();
         let z = verifier::da::membership_challenge(&commitment);
         let ntt = AdditiveNttF64::standard(POSITION_BITS);

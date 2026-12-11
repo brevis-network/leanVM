@@ -1875,13 +1875,37 @@ impl Node {
         stated: Option<[&[[u64; CLAIM_LANES]]; 2]>,
         da: Option<usize>,
     ) -> NodeInstance {
+        self.try_instance_stating(children, stated, da)
+            .unwrap_or_else(|child| panic!("child {child}'s proof verifies"))
+    }
+
+    /// [`Self::instance_stating`], or the first child whose proof does not verify on the public input it is given
+    /// with.
+    ///
+    /// # Errors
+    ///
+    /// The index of that child.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::instance_stating`], but for a child's proof that does not verify.
+    pub fn try_instance_stating(
+        &self,
+        children: &[ChildProof],
+        stated: Option<[&[[u64; CLAIM_LANES]]; 2]>,
+        da: Option<usize>,
+    ) -> Result<NodeInstance, usize> {
         assert!(!children.is_empty(), "a node of a child at least");
         // The native verifier on every child, then the children's walks: side by side where the node knows where
         // each starts, one after another if a walk added what the node did not expect.
-        let natives: Vec<Native> = parallel::map_collect(children.len(), |z| {
+        let read = parallel::map_collect(children.len(), |z| {
             let child = &children[z];
-            read_kind(child.kind, child.iv, &child.public_input, child.proof).expect("the child's proof verifies")
+            read_kind(child.kind, child.iv, &child.public_input, child.proof)
         });
+        let mut natives: Vec<Native> = Vec::with_capacity(children.len());
+        for (z, native) in read.into_iter().enumerate() {
+            natives.push(native.map_err(|_| z)?);
+        }
         let (mut trace, carried) = (self.walks(children, &natives, true))
             .or_else(|| self.walks(children, &natives, false))
             .expect("walks one after another add what they add");
@@ -1994,7 +2018,7 @@ impl Node {
         }
         witness.keccak = trace.keccak;
         witness.finish_keccak(&circuit);
-        NodeInstance {
+        Ok(NodeInstance {
             params,
             circuit,
             witness,
@@ -2002,7 +2026,7 @@ impl Node {
             claims,
             deferred: (batched.point, batched.value),
             da,
-        }
+        })
     }
 
     /// The children's walks, into one trace. A walk starts where the walks before it end: with `ahead`, a child
@@ -2235,10 +2259,26 @@ impl Node {
                 return Err(verifier::VerifierError::CircuitShape);
             }
         }
-        let tag = node_tag(self.iv.words(), point, value);
-        let da = verifier::Digest(verifier::da::digest(da)).words();
-        let public = statement_under(tag, claims.map(list_digest), da);
+        let public = self.public_input(claims, da, deferred);
         verifier::circuit::verify_kind(&self.kind, self.iv, &public, proof)
+    }
+
+    /// The public input of a proof of the node that states `claims`, the DA commitment `da` and the claim
+    /// `deferred` on its table of kinds.
+    pub fn public_input(
+        &self,
+        claims: [&[[u64; CLAIM_LANES]]; 2],
+        da: Option<[u8; 32]>,
+        deferred: (&[E], E),
+    ) -> [u8; 32] {
+        let tag = node_tag(self.iv.words(), deferred.0, deferred.1);
+        let da = verifier::Digest(verifier::da::digest(da)).words();
+        statement_under(tag, claims.map(list_digest), da)
+    }
+
+    /// The coordinates of the point a proof states its claim on the table of kinds at.
+    pub fn deferred_variables(&self) -> usize {
+        self.kinds.variables()
     }
 
     /// One child's rows: its row `z` of the child table, and the rows of every loop it calls.
