@@ -355,6 +355,9 @@ pub struct SpongeShape<'a> {
     pub free: usize,
     /// Whether the consumer of the digest reads 32 bytes, rather than 16.
     pub wide_digest: bool,
+    /// The log of the messages the table always has room for: what an owner's columns read of a row's index past
+    /// its message's rows.
+    pub min_log_groups: usize,
     /// What the owner adds to the sponge's table, from its message columns: more columns, constraints and flushes.
     pub extend: Option<&'a Extension<'a>>,
 }
@@ -382,7 +385,7 @@ impl Sponge {
         let header_channel = channels.fresh();
         let active = shape.groups.clone() * rows as u64;
         // A row's class is its index in its message: the low bits.
-        let mut t = TableBuilder::with_height(name, active.clone(), row_bits);
+        let mut t = TableBuilder::with_height(name, active.clone(), row_bits + shape.min_log_groups);
         let message: Vec<Expr> = (0..SPONGE_LANES).map(|l| t.committed(format!("m{l}"))).collect();
         let state: [Expr; STATE_LANES] = t.committed_array("state");
         let middle: [Expr; STATE_LANES] = t.committed_array("middle");

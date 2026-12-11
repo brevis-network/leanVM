@@ -262,6 +262,7 @@ impl SphincsCircuit {
                 item_offset: &|i| Chains::tip_exponent::<SphincsChains>(0, i),
                 free: 0,
                 wide_digest: false,
+                min_log_groups: 0,
                 extend: None,
             },
         );
@@ -287,6 +288,7 @@ impl SphincsCircuit {
                 item_offset: &|c| c as u64,
                 free: 0,
                 wide_digest: false,
+                min_log_groups: 0,
                 extend: None,
             },
         );

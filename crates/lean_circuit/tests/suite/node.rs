@@ -857,3 +857,13 @@ fn one_node_walks_leaves_of_two_kinds() {
         instance.params
     );
 }
+
+/// One node's key holds the three protocol circuits' kinds beside its own.
+#[test]
+fn a_node_takes_the_three_leaf_kinds() {
+    use lean_circuit::programs::da::DaCircuit;
+    use lean_circuit::programs::sphincs::SphincsCircuit;
+    let node = Node::new(&[&XmssCircuit::kind(), &SphincsCircuit::kind(), &DaCircuit::kind()]);
+    let again = Node::new(&[&XmssCircuit::kind(), &SphincsCircuit::kind(), &DaCircuit::kind()]);
+    assert_eq!(node.kind.iv(), again.kind.iv(), "the key is the kinds'");
+}

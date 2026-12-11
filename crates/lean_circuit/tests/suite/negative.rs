@@ -7,7 +7,7 @@ use lean_circuit::programs::da::DaCircuit;
 use lean_circuit::programs::sphincs::SphincsCircuit;
 use lean_circuit::programs::xmss::XmssCircuit;
 use lean_circuit::{CheckError, CircuitWitness, check, prove};
-use lean_da::{BLOB_SYMBOLS, BlobMatrix, DA_MAX_ROWS};
+use lean_da::BLOB_SYMBOLS;
 use lean_vm_core::StableProver;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use verifier::circuit::{Circuit, Column, verify_circuit};
@@ -59,10 +59,9 @@ fn sphincs() -> (SphincsCircuit, CircuitWitness, [u8; 32]) {
 
 fn da() -> (DaCircuit, CircuitWitness, [u8; 32]) {
     let mut rng = StdRng::seed_from_u64(3);
-    let symbols: Vec<u128> = (0..DA_MAX_ROWS * BLOB_SYMBOLS).map(|_| rng.random()).collect();
+    let symbols: Vec<u128> = (0..2 * BLOB_SYMBOLS).map(|_| rng.random()).collect();
     let blobs = symbols.as_chunks().0.to_vec();
-    let commitment = BlobMatrix::build(&blobs).expect("a full matrix").commitment();
-    let da = DaCircuit::new(verifier::da::membership_challenge(&commitment));
+    let da = DaCircuit::new(2);
     let (w, public) = da.witness(&blobs);
     (da, w, public)
 }
@@ -184,6 +183,46 @@ fn da_weights_are_their_running_products() {
     let t = table(c, "da weights");
     w.tables[t].columns[column(c, t, "product 3_0")][5] ^= 1;
     rejected(c, &w, &public, "da weights", 1);
+}
+
+/// The powers of the challenge a weights row holds are each the square of the one before.
+#[test]
+fn da_powers_are_squares() {
+    let (da, mut w, public) = da();
+    let c = &da.circuit;
+    let t = table(c, "da weights");
+    w.tables[t].columns[column(c, t, "power 5_0")][7] ^= 1;
+    rejected(c, &w, &public, "da weights", 1);
+}
+
+/// The blob count the commitment hashes is the one the proof's parameters name.
+#[test]
+fn da_count_is_the_parameter() {
+    let (da, mut w, public) = da();
+    let c = &da.circuit;
+    let t = table(c, "da head");
+    w.tables[t].columns[column(c, t, "count product_3")][0] ^= 1;
+    rejected(c, &w, &public, "da head", 1);
+}
+
+/// A blob root in the tree over the roots is four lanes: the lanes past them are zero.
+#[test]
+fn da_blob_roots_are_four_lanes() {
+    let (da, mut w, public) = da();
+    let c = &da.circuit;
+    let t = table(c, "da top");
+    w.tables[t].columns[column(c, t, "left_5")][20] = 1;
+    rejected(c, &w, &public, "da top", 1);
+}
+
+/// The row that takes a blob's root has no right child.
+#[test]
+fn da_root_rows_have_one_child() {
+    let (da, mut w, public) = da();
+    let c = &da.circuit;
+    let t = table(c, "da blob trees");
+    w.tables[t].columns[column(c, t, "right_3")][128] = 1;
+    rejected(c, &w, &public, "da blob trees", 1);
 }
 
 /// The batching grind covers the stacked opening's claims: leanSPHINCS's 961 take one bit more than leanVM's 13.

@@ -118,13 +118,13 @@ impl Program for Da {
         self.circuit.witness(&self.blobs)
     }
     fn verifier_side(&self) -> (verifier::circuit::Circuit, [u8; 32]) {
-        // From the commitment alone: its challenge, the circuit it fixes, and the DA digest `H(commitment | z)`.
-        let z = verifier::da::membership_challenge(&self.commitment);
-        let mut preimage = self.commitment.to_vec();
-        preimage.extend([z.c0, z.c1, 0, 0].iter().flat_map(|l| l.to_le_bytes()));
-        let da: [u64; 4] = lean_circuit::programs::common::lanes(&keccak256::hash(&preimage));
+        // From the commitment alone: the DA digest `H(commitment | z)`, its challenge derived from it.
+        let da: [u64; 4] = lean_circuit::programs::common::lanes(&verifier::da::digest(Some(self.commitment)));
         let statement = native_statement([empty_list_digest(), empty_list_digest()], da);
-        (DaCircuit::new(z).circuit, statement)
+        (DaCircuit::new(self.blobs.len()).circuit, statement)
+    }
+    fn kind(&self) -> Option<(&CircuitKind, Vec<u64>)> {
+        Some((&self.circuit.kind, self.circuit.params().to_vec()))
     }
 }
 
@@ -212,10 +212,7 @@ pub fn describe_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize) {
     } else if n_sphincs > 0 {
         SphincsCircuit::new(n_sphincs).circuit
     } else {
-        assert_eq!(n_blobs, lean_da::DA_MAX_ROWS, "the leanDA circuit proves a full matrix");
-        let blobs = crate::benchmark::blobs(n_blobs, 0);
-        let commitment = lean_da::BlobMatrix::build(&blobs).expect("a full matrix").commitment();
-        DaCircuit::new(verifier::da::membership_challenge(&commitment)).circuit
+        DaCircuit::new(n_blobs).circuit
     };
     println!("{}", description(&circuit));
 }
@@ -247,10 +244,9 @@ pub fn run_circuit(n_xmss: usize, n_sphincs: usize, n_blobs: usize, log_inv_rate
             Some((n_sphincs, "signatures")),
         )
     } else {
-        assert_eq!(n_blobs, lean_da::DA_MAX_ROWS, "the leanDA circuit proves a full matrix");
         let blobs = crate::benchmark::blobs(n_blobs, 0);
-        let commitment = lean_da::BlobMatrix::build(&blobs).expect("a full matrix").commitment();
-        let circuit = DaCircuit::new(verifier::da::membership_challenge(&commitment));
+        let commitment = lean_da::BlobMatrix::build(&blobs).expect("a matrix").commitment();
+        let circuit = DaCircuit::new(n_blobs);
         let label = format!("{} blobs", pretty_integer(n_blobs));
         (
             Box::new(Da {

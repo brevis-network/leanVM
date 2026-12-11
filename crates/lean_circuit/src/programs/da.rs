@@ -7,28 +7,28 @@
 //! `L(i) = prod_(j < 13) (1 + z^(2^j) Vhat_j(x_i))`, `Vhat_j` the normalized subspace polynomials of the encoding's
 //! domain and `z` the membership challenge.
 //!
-//! The verifier derives `z` from the commitment, as it does to rebuild the statement, so `z` is a constant of the
-//! circuit.
+//! The circuits are one kind: its parameters are the number of blobs, 1 to `DA_MAX_ROWS`, and the padding blobs' rows.
+//! The challenge is a value the prover gives. The statement carries `H(commitment | z)`, and the verifier derives `z`
+//! from the commitment to rebuild it, so a proof under another challenge is a proof of another statement.
 //!
-//! The circuit proves full matrices, of `DA_MAX_ROWS` blobs: the whole tree's leaves are then all cells, so its inner
-//! nodes are one heap. A matrix of fewer blobs, whose last roots are the padding blob's constant root, would take the
-//! count as a parameter and those roots as constant children, which this circuit does not do; the benchmark compares
-//! the VM and the circuit on full matrices.
 //! Its tables:
 //! - `cells`, eight rows a cell (the sponge gadget): the cell's 2 KiB hashed two Keccak blocks a row, and each row's 17
-//!   symbols weighed by the weights it pulls, their sum carried row to row along the blob, from 0 back to 0.
-//! - `weights`, one row a position: `L(i)` as a running product of its 13 factors, each a structure column, since
-//!   `Vhat_j(x_i)` is linear in the bits of `i`; it pushes `L(i)` once per blob.
-//! - `merkle`, one row per inner node of the whole tree, whose 4096 leaves are the cells: node `k`'s children are
-//!   `2k` and `2k + 1`, an affine map of the row index.
-//! - `head`, one row: the root, the commitment `H(root | n)`, the DA digest `H(commitment | z)`, and each blob's sum's
-//!   ends.
+//!   symbols weighed by the weights it reads, their sum carried row to row along the blob, from 0 back to 0.
+//! - `weights`, one row a position: `L(i)` as a running product of its 13 factors, each `1 + z^(2^j) Vhat_j(x_i)` with
+//!   `Vhat_j(x_i)` a structure column, linear in the bits of `i`, and the powers of `z` cells every row holds; the row
+//!   hands `L(i)` to each blob's read, a read under a count.
+//! - `blob trees`, 128 rows a blob: the blob's inner nodes as a heap, node `k`'s children `2k` and `2k + 1`, and in
+//!   the row no node takes the blob's root, handed to the tree above, and the ends of the blob's sum.
+//! - `padding`, one row a blob the matrix lacks, and one more: the padding blob's root.
+//! - `top`, one row per inner node of the tree over the 32 blob roots.
+//! - `head`, one row: the root, the blob count, the commitment `H(root | n)`, the challenge and the DA digest
+//!   `H(commitment | z)`.
 
 use lean_da::{BLOB_SYMBOLS, Blob, BlobMatrix, CELL_SYMBOLS, CELLS_PER_ROW, CODEWORD_SYMBOLS, DA_MAX_ROWS};
 use pcs::ntt::AdditiveNttF64;
 use verifier::circuit::{
-    CallOutput, Channels, Circuit, CircuitKind, Direction, Expr, Structure, TableBuilder, gpow, keccak_call,
-    keccak_component_kind, keccak_inputs, keccak_outputs,
+    CallOutput, Channels, Circuit, CircuitKind, Count, Direction, Expr, Recipe, Scalar, Structure, TableBuilder, gpow,
+    keccak_call, keccak_component_kind, keccak_inputs, keccak_outputs,
 };
 use verifier::{E, K};
 
@@ -48,11 +48,18 @@ const FACTORS: usize = 13;
 const CELL_ROWS: usize = 8;
 /// Symbols a cell row weighs: its 34 lanes.
 const ROW_SYMBOLS: usize = 17;
-/// Cells of the whole tree's leaves.
-const LEAVES: usize = DA_MAX_ROWS * CELLS_PER_ROW;
+/// The row-index bits of the cells table below a blob's: a blob's 128 cells of eight rows.
+const BLOB_ROW_BITS: usize = 10;
+/// The row-index bits of the blob trees' table below a blob's: its 127 inner nodes, and a row for its root.
+const TREE_BITS: usize = 7;
+/// The parameters of the kind: the blobs, and the rows of the padding table.
+const PARAMS: usize = 2;
+/// The bits of a blob count less one.
+const COUNT_BITS: usize = 5;
 
 const _: () = assert!(CODEWORD_SYMBOLS == 1 << POSITION_BITS && BLOB_SYMBOLS == 1 << FACTORS);
-const _: () = assert!(CELL_SYMBOLS == 128 && CELLS_PER_ROW == 128 && LEAVES == 4096);
+const _: () = assert!(CELL_SYMBOLS == 128 && CELLS_PER_ROW == 128 && DA_MAX_ROWS == 1 << COUNT_BITS);
+const _: () = assert!(CELL_ROWS * CELLS_PER_ROW == 1 << BLOB_ROW_BITS && CELLS_PER_ROW == 1 << TREE_BITS);
 
 /// An exponent of `g` from a signed integer, modulo the order of `g`.
 fn exponent(e: i128) -> u64 {
@@ -68,15 +75,6 @@ fn vhat_basis(ntt: &AdditiveNttF64, j: usize) -> Vec<(usize, u64)> {
     terms
 }
 
-/// `z^(2^j)` for each factor.
-fn powers_of(z: E) -> [E; FACTORS] {
-    let mut out = [z; FACTORS];
-    for j in 1..FACTORS {
-        out[j] = out[j - 1].square();
-    }
-    out
-}
-
 /// The lanes of `a * b` in `E = K[y] / (y^2 + x y + 1)`, as polynomials: `(a0 b0 + a1 b1, a0 b1 + a1 b0 + x a1 b1)`.
 fn mul_lanes(a: &[Expr; 2], b: &[Expr; 2]) -> [Expr; 2] {
     let high = &a[1] * &b[1];
@@ -86,6 +84,11 @@ fn mul_lanes(a: &[Expr; 2], b: &[Expr; 2]) -> [Expr; 2] {
     ]
 }
 
+/// The padding blob's root, as the lanes a tree's node hashes.
+fn padding_root() -> [u64; 4] {
+    lanes(&lean_da::root_of_padding_blob())
+}
+
 /// The columns of the cells table beyond the sponge's.
 #[derive(Clone, Debug)]
 struct CellColumns {
@@ -93,86 +96,140 @@ struct CellColumns {
     acc: [Expr; 2],
 }
 
-/// The leanDA circuit for a full matrix under challenge `z`, and what its witness needs to fill it.
+/// The columns of the weights table: the powers of the challenge, and for each factor past the first the running
+/// product times the power, then the running product.
+#[derive(Clone, Debug)]
+struct WeightColumns {
+    powers: Vec<[Expr; 2]>,
+    scaled: Vec<[Expr; 2]>,
+    products: Vec<[Expr; 2]>,
+}
+
+/// The columns of the head.
+#[derive(Clone, Debug)]
+struct HeadColumns {
+    root: [Expr; 16],
+    commitment: [Expr; 16],
+    challenge: [Expr; 2],
+    /// The bits of the blob count less one, the running products that tie them to `g^n`, and the carries of the
+    /// count's own bits.
+    bits: [Expr; COUNT_BITS],
+    products: [Expr; COUNT_BITS - 1],
+    carries: [Expr; COUNT_BITS - 1],
+}
+
+/// The leanDA circuit of a matrix of some blobs, and what its witness needs to fill it.
 #[derive(Clone, Debug)]
 pub struct DaCircuit {
-    /// The circuit.
+    /// The circuit: the instance of the kind at this many blobs.
     pub circuit: Circuit,
-    z: E,
+    /// The kind, which reads neither the blobs' number nor the challenge.
+    pub kind: CircuitKind,
+    /// The blobs of the matrix.
+    pub blobs: usize,
     cells: Sponge,
     cell_columns: CellColumns,
     weights_table: usize,
-    products: Vec<[Expr; 2]>,
-    merkle_table: usize,
-    children: [[Expr; 16]; 2],
-    merkle_requests: u64,
+    weights: WeightColumns,
+    trees_table: usize,
+    tree_children: [[Expr; 16]; 2],
+    tree_requests: u64,
+    padding_table: usize,
+    padding: [Expr; 4],
+    top_table: usize,
+    top_children: [[Expr; 16]; 2],
+    top_requests: u64,
     head_table: usize,
-    root: [Expr; 16],
-    commitment: [Expr; 16],
+    head: HeadColumns,
     head_requests: u64,
     statement: Statement,
 }
 
 impl DaCircuit {
-    /// The circuit of a matrix of `DA_MAX_ROWS` blobs under the membership challenge `z`.
-    pub fn new(z: E) -> Self {
-        let blobs = DA_MAX_ROWS as u64;
+    /// The kind of every leanDA circuit.
+    pub fn kind() -> CircuitKind {
+        Self::build(DA_MAX_ROWS).kind
+    }
+
+    /// The circuit of a matrix of `blobs` blobs.
+    ///
+    /// # Panics
+    ///
+    /// If `blobs` is not 1 to `DA_MAX_ROWS`.
+    pub fn new(blobs: usize) -> Self {
+        assert!(
+            (1..=DA_MAX_ROWS).contains(&blobs),
+            "a matrix of 1 to {DA_MAX_ROWS} blobs"
+        );
+        Self::build(blobs)
+    }
+
+    /// The parameters of this instance: its blobs, and the padding table's rows.
+    pub fn params(&self) -> [u64; PARAMS] {
+        [self.blobs as u64, (DA_MAX_ROWS + 1 - self.blobs) as u64]
+    }
+
+    /// The kind, in which nothing reads the number of blobs, then its instance.
+    fn build(blobs: usize) -> Self {
         let mut channels = Channels::default();
         let shared = SharedChannels::new(&mut channels);
-        let [weight_ch, acc_ch] = std::array::from_fn(|_| channels.fresh());
+        let [weight_ch, acc_ch, challenge_ch, root_ch] = std::array::from_fn(|_| channels.fresh());
         let mut requests = Requests::default();
-        let merkle_requests = requests.take();
+        let tree_requests = requests.take();
+        let top_requests = requests.take();
         let head_requests = requests.take();
         let mut tables = Vec::new();
         let k = &shared.keccak;
         let ntt = AdditiveNttF64::standard(POSITION_BITS);
-        let zs = powers_of(z);
+        let n = Count::Param(0);
+        let c = |v: K| Expr::constant(v);
+        // `g` to the number of blobs: what a weight's reads leave its count at, and where the padding roots start.
+        let g_to_n = || Recipe::scalar(Scalar::Gpow(Count::Param(0)));
 
         // The cells: the sponge, its rows weighing their symbols. A row of cell `h` of blob `b` is row
         // `8 (128 b + h) + r`; its slot `s` holds symbol `17 r + s` of the cell, position `128 h + 17 r + s`.
         let cell_columns = std::cell::RefCell::new(None);
         let extend = |t: &mut TableBuilder, message: &[Expr]| {
-            let bits = t.log_height();
             let weights: Vec<[Expr; 2]> = (0..ROW_SYMBOLS)
                 .map(|s| t.committed_array(&format!("weight {s}")))
                 .collect();
             let acc: [Expr; 2] = t.committed_array("acc");
+            // A blob reads each weight once, under the count its number is: the row's bits past a blob's.
+            let count = t.structure("blob count", Recipe::gpow_high(0, BLOB_ROW_BITS, 1));
             let mut sum = [acc[0].clone(), acc[1].clone()];
             for (s, weight) in weights.iter().enumerate() {
                 let valid: Vec<K> = (0..CELL_ROWS)
                     .map(|r| K(u64::from(ROW_SYMBOLS * r + s < CELL_SYMBOLS)))
                     .collect();
-                let steps: Vec<u64> = (0..bits)
+                let steps: Vec<u64> = (0..BLOB_ROW_BITS)
                     .map(|i| if i < 3 { 17 << i } else { 128 << (i - 3) })
                     .collect();
                 let id = t.structure(format!("weight id {s}"), Structure::gpow_affine(s as u64, &steps));
-                let tuple = vec![Expr::constant(weight_ch), id, weight[0].clone(), weight[1].clone()];
+                let read = |count: Expr| vec![c(weight_ch), id.clone(), count, weight[0].clone(), weight[1].clone()];
+                let (taken, put) = (read(count.clone()), read(&count * gpow(1)));
                 if valid.iter().all(|&v| v == K(1)) {
-                    t.flush(Direction::Pull, format!("da cells: weight {s}"), tuple, None);
+                    t.flush(Direction::Pull, format!("da cells: weight {s}"), taken, None);
+                    t.flush(Direction::Push, format!("da cells: weight {s} back"), put, None);
                 } else {
                     // Past the cell's symbols the lanes hold the padding, and the weight is zero.
                     let gate = t.structure(format!("weight gate {s}"), Structure::by_low_bits(&valid));
                     for lane in weight {
                         t.constrain(&(&(gate.clone() + K(1)) * lane));
                     }
-                    t.flush(Direction::Pull, format!("da cells: weight {s}"), tuple, Some(&gate));
+                    t.flush(Direction::Pull, format!("da cells: weight {s}"), taken, Some(&gate));
+                    t.flush(Direction::Push, format!("da cells: weight {s} back"), put, Some(&gate));
                 }
                 let symbol = [message[2 * s].clone(), message[2 * s + 1].clone()];
                 let [p0, p1] = mul_lanes(weight, &symbol);
                 sum = [sum[0].clone() + p0, sum[1].clone() + p1];
             }
             // The sum runs along a blob's 1024 rows; its identifiers skip one between blobs.
-            let skip: Vec<u64> = (0..bits)
-                .map(|i| (1 << i) + if i >= 10 { 1 << (i - 10) } else { 0 })
-                .collect();
-            let id = t.structure("sum id", Structure::gpow_affine(0, &skip));
-            let next = t.structure("next sum id", Structure::gpow_affine(1, &skip));
-            t.pull(
-                "da cells: sum in",
-                vec![Expr::constant(acc_ch), id, acc[0].clone(), acc[1].clone()],
-            );
+            let blob = Recipe::gpow_high(0, BLOB_ROW_BITS, 1);
+            let id = t.structure("sum id", Recipe::gpow_rows(0, 1).times(&blob));
+            let next = t.structure("next sum id", Recipe::gpow_rows(1, 1).times(&blob));
+            t.pull("da cells: sum in", vec![c(acc_ch), id, acc[0].clone(), acc[1].clone()]);
             let [s0, s1] = sum;
-            t.push("da cells: sum out", vec![Expr::constant(acc_ch), next, s0, s1]);
+            t.push("da cells: sum out", vec![c(acc_ch), next, s0, s1]);
             *cell_columns.borrow_mut() = Some(CellColumns { weights, acc });
         };
         let cells = Sponge::build(
@@ -182,7 +239,7 @@ impl DaCircuit {
             &mut requests,
             &SpongeShape {
                 name: "da cells",
-                groups: (LEAVES as u64).into(),
+                groups: n.clone() * CELLS_PER_ROW as u64,
                 header: &[],
                 items: 0,
                 item_channel: K(0),
@@ -190,80 +247,206 @@ impl DaCircuit {
                 item_offset: &|_| 0,
                 free: 2 * CELL_SYMBOLS,
                 wide_digest: true,
+                // A blob's cells: the weights' identifiers read a row's place in its blob.
+                min_log_groups: TREE_BITS,
                 extend: Some(&extend),
             },
         );
         let cell_columns = cell_columns.into_inner().expect("the sponge extends its table");
 
-        // The weights: L(i) as the running product of its factors, each a structure column of i's bits.
+        // The weights: L(i) as the running product of its factors, each one more than a power of the challenge times
+        // a structure column of i's bits. The challenge comes down the rows from the head.
         let weights_table = tables.len();
-        let mut t = TableBuilder::new("da weights", CODEWORD_SYMBOLS as u64);
-        let factors: Vec<[Expr; 2]> = (0..FACTORS)
+        let mut t = TableBuilder::with_height("da weights", CODEWORD_SYMBOLS as u64, POSITION_BITS);
+        let vhat: Vec<Expr> = (0..FACTORS)
             .map(|j| {
-                // 1 + z_j Vhat_j(x_i), Vhat_j(x_i) = sum_k i_k Vhat_j(beta_k): its two lanes.
-                let mut lanes = [Structure::constant(K(1)), Structure::default()];
-                for (bit, v) in vhat_basis(&ntt, j) {
-                    let term = |c: K| bit_indicator(bit).scaled(c);
-                    lanes[0] = std::mem::take(&mut lanes[0]) + term(K(zs[j].c0) * K(v));
-                    lanes[1] = std::mem::take(&mut lanes[1]) + term(K(zs[j].c1) * K(v));
-                }
-                let [lo, hi] = lanes;
-                [
-                    t.structure(format!("factor {j} lo"), lo),
-                    t.structure(format!("factor {j} hi"), hi),
-                ]
+                // Vhat_j(x_i) = sum_k i_k Vhat_j(beta_k).
+                let column = vhat_basis(&ntt, j)
+                    .into_iter()
+                    .fold(Structure::default(), |sum, (bit, v)| {
+                        sum + bit_indicator(bit).scaled(K(v))
+                    });
+                t.structure(format!("vhat {j}"), column)
             })
             .collect();
-        let products: Vec<[Expr; 2]> = (1..FACTORS)
+        let powers: Vec<[Expr; 2]> = (0..FACTORS).map(|j| t.committed_array(&format!("power {j}"))).collect();
+        for j in 1..FACTORS {
+            let [s0, s1] = mul_lanes(&powers[j - 1], &powers[j - 1]);
+            t.assert_eq(&powers[j][0], &s0);
+            t.assert_eq(&powers[j][1], &s1);
+        }
+        let scaled: Vec<[Expr; 2]> = (1..FACTORS)
+            .map(|j| t.committed_array(&format!("scaled {j}")))
+            .collect();
+        let products: Vec<[Expr; 2]> = (0..FACTORS)
             .map(|j| t.committed_array(&format!("product {j}")))
             .collect();
-        let mut previous = factors[0].clone();
-        for (j, product) in products.iter().enumerate() {
-            let [q0, q1] = mul_lanes(&previous, &factors[j + 1]);
-            t.assert_eq(&product[0], &q0);
-            t.assert_eq(&product[1], &q1);
-            previous = product.clone();
+        // 1 + z_0 Vhat_0, then each product the one before times 1 + z_j Vhat_j.
+        t.assert_eq(&products[0][0], &((&powers[0][0] * &vhat[0]) + K(1)));
+        t.assert_eq(&products[0][1], &(&powers[0][1] * &vhat[0]));
+        for j in 1..FACTORS {
+            let [s0, s1] = mul_lanes(&products[j - 1], &powers[j]);
+            t.assert_eq(&scaled[j - 1][0], &s0);
+            t.assert_eq(&scaled[j - 1][1], &s1);
+            for lane in 0..2 {
+                let next = &products[j - 1][lane] + &(&scaled[j - 1][lane] * &vhat[j]);
+                t.assert_eq(&products[j][lane], &next);
+            }
         }
-        let weight = previous;
-        for b in 0..blobs {
-            let id = t.structure(format!("weight id {b}"), row_ids((CODEWORD_SYMBOLS as u64) * b, 1));
-            t.push(
-                format!("da weights: blob {b}"),
-                vec![Expr::constant(weight_ch), id, weight[0].clone(), weight[1].clone()],
-            );
-        }
+        let weight = &products[FACTORS - 1];
+        let challenge = |id: Expr| vec![c(challenge_ch), id, powers[0][0].clone(), powers[0][1].clone()];
+        let id = t.structure("id", row_ids(0, 1));
+        let next = t.structure("next id", row_ids(1, 1));
+        t.pull("da weights: challenge", challenge(id.clone()));
+        t.push("da weights: challenge on", challenge(next));
+        let reads = t.structure("reads", g_to_n());
+        let handed = |count: Expr| vec![c(weight_ch), id.clone(), count, weight[0].clone(), weight[1].clone()];
+        t.push("da weights: weight", handed(c(K(1))));
+        t.pull("da weights: weight back", handed(reads));
         tables.push(t.build());
+        let weights = WeightColumns {
+            powers,
+            scaled,
+            products,
+        };
 
-        // The tree: inner node k (row k - 1) hashes its children 2k and 2k + 1, nodes below 2048 or cells.
-        let merkle_table = tables.len();
-        let mut t = TableBuilder::new("da merkle", LEAVES as u64 - 1);
-        let bits = t.log_height();
-        let children: [[Expr; 16]; 2] = [t.committed_array("left"), t.committed_array("right")];
-        let inner = Structure::less_than(LEAVES as u64 / 2 - 1, bits);
-        let leaf = Structure::constant(K(1)) + inner.clone();
+        // A blob's tree: node k (row 128 b + k) hashes its children 2k and 2k + 1, nodes below 64 or cells. Row
+        // 128 b takes the blob's root and hands it on, and gives the blob's sum its ends.
+        let trees_table = tables.len();
+        let mut t = TableBuilder::with_height("da blob trees", n.clone() * CELLS_PER_ROW as u64, TREE_BITS);
+        let tree_children: [[Expr; 16]; 2] = [t.committed_array("left"), t.committed_array("right")];
+        let class = |pick: &dyn Fn(u64) -> K| -> Structure {
+            let values: Vec<K> = (0..1 << TREE_BITS).map(pick).collect();
+            Structure::by_low_bits(&values)
+        };
+        let node = t.structure("node", class(&|k| K(u64::from(k > 0))));
+        let top = t.structure("blob root", class(&|k| K(u64::from(k == 0))));
         let (cell_base, cell_stride) = cells.digest_requests();
-        for (side, child) in children.iter().enumerate() {
-            // Node child 2k + side is row 2z + 1 + side, or cell 2z + 2 + side - 4096.
-            let node = Structure::gpow_affine(merkle_requests + 1 + side as u64, &steps(2, bits));
+        let half = 1 << (TREE_BITS - 1);
+        for (side, child) in tree_children.iter().enumerate() {
+            let side = side as u64;
+            // Node 2k + side of the blob is the call `128 b + 2k + side` of the trees; cell 2k + side - 128 of the
+            // blob is cell `128 b + 2k + side - 128` of the cells.
+            let inner = Recipe::gpow_high(tree_requests + side, TREE_BITS, 1 << TREE_BITS)
+                .times(&class(&|k| if (1..half).contains(&k) { gpow(2 * k) } else { K(0) }).into());
             let cell_exponent =
-                exponent(i128::from(cell_base) + i128::from(cell_stride) * (2 + side as i128 - LEAVES as i128));
-            let cell = Structure::gpow_affine(cell_exponent, &steps(2 * cell_stride, bits));
-            let req = inner.times(&node) + leaf.times(&cell);
+                exponent(i128::from(cell_base) + i128::from(cell_stride) * (i128::from(side) - (1 << TREE_BITS)));
+            let cell = Recipe::gpow_high(cell_exponent, TREE_BITS, cell_stride << TREE_BITS)
+                .times(&class(&|k| if k >= half { gpow(2 * cell_stride * k) } else { K(0) }).into());
+            let mut req = inner + cell;
+            let gate = if side == 0 {
+                // The row of no node takes the root of the blob: node 1's.
+                req = req
+                    + Recipe::gpow_high(tree_requests + 1, TREE_BITS, 1 << TREE_BITS)
+                        .times(&class(&|k| K(u64::from(k == 0))).into());
+                None
+            } else {
+                Some(&node)
+            };
             let req = t.structure(format!("child req {side}"), req);
             let output = CallOutput::Wide(Box::new(child.clone()));
-            keccak_outputs(&mut t, k, &format!("da merkle: child {side}"), &req, &output, None);
+            keccak_outputs(&mut t, k, &format!("da blob trees: child {side}"), &req, &output, gate);
         }
-        let req = t.structure("req", row_ids(merkle_requests, 1));
-        let message: Vec<Expr> = children.iter().flat_map(|c| c[..4].iter().cloned()).collect();
-        keccak_inputs(&mut t, k, "da merkle: node", &req, &one_block_expr(&message), None);
+        let req = t.structure("req", row_ids(tree_requests, 1));
+        let message: Vec<Expr> = tree_children.iter().flat_map(|c| c[..4].iter().cloned()).collect();
+        keccak_inputs(
+            &mut t,
+            k,
+            "da blob trees: node",
+            &req,
+            &one_block_expr(&message),
+            Some(&node),
+        );
+        // The row of no node has no right child.
+        for lane in &tree_children[1] {
+            t.constrain(&(&top * lane));
+        }
+        let blob = t.structure("blob", Recipe::gpow_high(0, TREE_BITS, 1));
+        let handed: Vec<Expr> = [c(root_ch), blob]
+            .into_iter()
+            .chain(tree_children[0][..4].iter().cloned())
+            .collect();
+        t.flush(Direction::Push, "da blob trees: root".into(), handed, Some(&top));
+        // The blob's sum: its 1024 rows' identifiers start at 1025 b.
+        let blob_rows = 1 << BLOB_ROW_BITS;
+        let start = t.structure("sum start", Recipe::gpow_high(0, TREE_BITS, blob_rows + 1));
+        let end = t.structure("sum end", Recipe::gpow_high(blob_rows, TREE_BITS, blob_rows + 1));
+        let zero = || [Expr::zero(), Expr::zero()];
+        let sum = |id: Expr| [c(acc_ch), id].into_iter().chain(zero()).collect::<Vec<Expr>>();
+        t.flush(
+            Direction::Push,
+            "da blob trees: sum start".into(),
+            sum(start),
+            Some(&top),
+        );
+        t.flush(Direction::Pull, "da blob trees: sum end".into(), sum(end), Some(&top));
         tables.push(t.build());
 
-        // The head: the root, the commitment, the DA digest, and each blob's sum, from zero to zero.
+        // The padding: the root of a blob the matrix lacks, numbered past the matrix's own.
+        let padding_table = tables.len();
+        let mut t = TableBuilder::new("da padding", Count::Param(1));
+        let padding: [Expr; 4] = t.committed_array("root");
+        for (lane, value) in padding.iter().zip(padding_root()) {
+            t.constrain(&(lane.clone() + K(value)));
+            t.pad(lane, K(value));
+        }
+        // Root `n + z` on row `z`: a column of the parameters is the same on every row, so the identifier is two.
+        let first = t.structure("first", g_to_n());
+        let row = t.structure("row", Recipe::gpow_rows(0, 1));
+        let handed: Vec<Expr> = [c(root_ch), &first * &row]
+            .into_iter()
+            .chain(padding.iter().cloned())
+            .collect();
+        t.push("da padding: root", handed);
+        tables.push(t.build());
+
+        // The tree over the blob roots: inner node k (row k - 1) hashes its children 2k and 2k + 1, nodes below 16
+        // or blob roots.
+        let top_table = tables.len();
+        let mut t = TableBuilder::with_height("da top", DA_MAX_ROWS as u64 - 1, COUNT_BITS);
+        let bits = t.log_height();
+        let top_children: [[Expr; 16]; 2] = [t.committed_array("left"), t.committed_array("right")];
+        let inner = Structure::less_than(DA_MAX_ROWS as u64 / 2 - 1, bits);
+        let leaf = Structure::constant(K(1)) + inner.clone();
+        let inner_gate = t.structure("inner", inner);
+        let leaf_gate = t.structure("leaf", leaf);
+        for (side, child) in top_children.iter().enumerate() {
+            // Node child 2k + side is row 2z + 1 + side, and blob root 2k + side - 32 is root 2z + 2 + side - 32.
+            let req = Structure::gpow_affine(top_requests + 1 + side as u64, &steps(2, bits));
+            let req = t.structure(format!("child req {side}"), req);
+            let output = CallOutput::Wide(Box::new(child.clone()));
+            keccak_outputs(
+                &mut t,
+                k,
+                &format!("da top: child {side}"),
+                &req,
+                &output,
+                Some(&inner_gate),
+            );
+            let blob = Structure::gpow_affine(exponent(2 + side as i128 - DA_MAX_ROWS as i128), &steps(2, bits));
+            let blob = t.structure(format!("blob {side}"), blob);
+            let taken: Vec<Expr> = [c(root_ch), blob]
+                .into_iter()
+                .chain(child[..4].iter().cloned())
+                .collect();
+            t.flush(Direction::Pull, format!("da top: root {side}"), taken, Some(&leaf_gate));
+            // A blob root is four lanes: the others a node's output would fill are zero.
+            for lane in &child[4..] {
+                t.constrain(&(&leaf_gate * lane));
+            }
+        }
+        let req = t.structure("req", row_ids(top_requests, 1));
+        let message: Vec<Expr> = top_children.iter().flat_map(|c| c[..4].iter().cloned()).collect();
+        keccak_inputs(&mut t, k, "da top: node", &req, &one_block_expr(&message), None);
+        tables.push(t.build());
+
+        // The head: the root, the count, the commitment, the challenge and the DA digest.
         let head_table = tables.len();
         let mut t = TableBuilder::new("da head", 1);
         let root: [Expr; 16] = t.committed_array("root");
         let commitment: [Expr; 16] = t.committed_array("commitment");
-        let root_req = Expr::constant(gpow(merkle_requests));
+        let challenge: [Expr; 2] = t.committed_array("challenge");
+        let root_req = Expr::constant(gpow(top_requests));
         keccak_outputs(
             &mut t,
             k,
@@ -272,9 +455,29 @@ impl DaCircuit {
             &CallOutput::Wide(Box::new(root.clone())),
             None,
         );
-        let count = [
+        // The count: the bits of one less, which `g^n` fixes, then its own bits, one more.
+        let bits: [Expr; COUNT_BITS] = std::array::from_fn(|i| t.boolean(format!("count bit {i}")));
+        let factor = |i: usize| (&bits[i] * (gpow(1 << i) + K(1))) + K(1);
+        let products: [Expr; COUNT_BITS - 1] = t.committed_array("count product");
+        let mut previous = factor(0);
+        for (i, product) in products.iter().enumerate() {
+            t.assert_eq(product, &(&previous * &factor(i + 1)));
+            previous = product.clone();
+        }
+        let named = t.structure("g to n", g_to_n());
+        t.assert_eq(&named, &(&previous * gpow(1)));
+        let carries: [Expr; COUNT_BITS - 1] = t.committed_array("count carry");
+        let mut carry = bits[0].clone();
+        let mut count = bits[0].clone() + K(1);
+        for i in 1..COUNT_BITS {
+            count = &count + &(&(&bits[i] + &carry) * K(1 << i));
+            t.assert_eq(&carries[i - 1], &(&bits[i] * &carry));
+            carry = carries[i - 1].clone();
+        }
+        let count = &count + &(&carry * K(1 << COUNT_BITS));
+        let counted = [
             root[..4].to_vec(),
-            vec![Expr::constant(K(blobs)), Expr::zero(), Expr::zero(), Expr::zero()],
+            vec![count, Expr::zero(), Expr::zero(), Expr::zero()],
         ];
         let req = Expr::constant(gpow(head_requests));
         let output = CallOutput::Wide(Box::new(commitment.clone()));
@@ -283,13 +486,13 @@ impl DaCircuit {
             k,
             "da head: commitment",
             &req,
-            &one_block_expr(&count.concat()),
+            &one_block_expr(&counted.concat()),
             &output,
             None,
         );
         let digest_input = [
             commitment[..4].to_vec(),
-            [z.c0, z.c1, 0, 0].map(|l| Expr::constant(K(l))).to_vec(),
+            vec![challenge[0].clone(), challenge[1].clone(), Expr::zero(), Expr::zero()],
         ];
         let req = Expr::constant(gpow(head_requests + 1));
         keccak_inputs(
@@ -300,25 +503,25 @@ impl DaCircuit {
             &one_block_expr(&digest_input.concat()),
             None,
         );
-        for b in 0..blobs {
-            let blob_rows = (CELL_ROWS * CELLS_PER_ROW) as u64;
-            let start = gpow(b * (blob_rows + 1));
-            let end = gpow(b * (blob_rows + 1) + blob_rows);
-            t.push(
-                format!("da head: sum start {b}"),
-                vec![
-                    Expr::constant(acc_ch),
-                    Expr::constant(start),
-                    Expr::zero(),
-                    Expr::zero(),
-                ],
-            );
-            t.pull(
-                format!("da head: sum end {b}"),
-                vec![Expr::constant(acc_ch), Expr::constant(end), Expr::zero(), Expr::zero()],
-            );
-        }
+        // The challenge goes down the weights' rows and comes back.
+        let sent = |id: u64| vec![c(challenge_ch), c(gpow(id)), challenge[0].clone(), challenge[1].clone()];
+        t.push("da head: challenge", sent(0));
+        t.pull("da head: challenge back", sent(CODEWORD_SYMBOLS as u64));
+        // The padding has one root more than the matrix lacks, so that it is never empty.
+        let spare: Vec<Expr> = [c(root_ch), c(gpow(DA_MAX_ROWS as u64))]
+            .into_iter()
+            .chain(padding_root().map(|lane| c(K(lane))))
+            .collect();
+        t.pull("da head: spare padding", spare);
         tables.push(t.build());
+        let head = HeadColumns {
+            root,
+            commitment,
+            challenge,
+            bits,
+            products,
+            carries,
+        };
 
         let parts = [
             Part::Constant(empty_list_digest()),
@@ -326,13 +529,14 @@ impl DaCircuit {
             Part::List((head_requests + 1).into()),
         ];
         let statement = Statement::build(&mut tables, &shared, &mut requests, parts);
-        let calls = LEAVES as u64 * 2 * CELL_ROWS as u64 + (LEAVES as u64 - 1) + 2 + 1;
+        // A blob's cells and inner nodes, then the top's nodes, the head's two calls and the statement's.
+        let per_blob = (CELLS_PER_ROW * 2 * CELL_ROWS + CELLS_PER_ROW - 1) as u64;
+        let calls = n * per_blob + (DA_MAX_ROWS as u64 - 1 + 2 + 1);
         let keccak = tables.len();
-        tables.push(keccak_component_kind(k, calls.into()));
-        // Every count is a constant: the circuit is the one instance of a kind with no parameter.
+        tables.push(keccak_component_kind(k, calls));
         let kind = CircuitKind {
-            name: format!("leanDA, {blobs} blobs, challenge {:016x}{:016x}", z.c1, z.c0),
-            params: 0,
+            name: "leanDA".into(),
+            params: PARAMS,
             tables,
             keccak: verifier::circuit::KeccakSpec {
                 table: keccak,
@@ -340,60 +544,74 @@ impl DaCircuit {
             },
             public_channel: shared.public,
         };
+        let params = [blobs as u64, (DA_MAX_ROWS + 1 - blobs) as u64];
         Self {
-            circuit: kind.instantiate(&[]).expect("a circuit of constant counts"),
-            z,
+            circuit: kind.instantiate(&params).expect("a matrix a circuit's tables hold"),
+            kind,
+            blobs,
             cells,
             cell_columns,
             weights_table,
-            products,
-            merkle_table,
-            children,
-            merkle_requests,
+            weights,
+            trees_table,
+            tree_children,
+            tree_requests,
+            padding_table,
+            padding,
+            top_table,
+            top_children,
+            top_requests,
             head_table,
-            root,
-            commitment,
+            head,
             head_requests,
             statement,
         }
     }
 
-    /// The witness of a full matrix of blobs, and the public input.
+    /// The witness of a matrix of the circuit's blobs, and the public input.
     ///
     /// # Panics
     ///
-    /// If there are not `DA_MAX_ROWS` blobs, or a row is not a codeword under the challenge.
+    /// If the blobs are not as many as the circuit's.
     pub fn witness(&self, blobs: &[Blob]) -> (CircuitWitness, [u8; 32]) {
-        assert_eq!(blobs.len(), DA_MAX_ROWS, "a full matrix");
-        let matrix = BlobMatrix::build(blobs).expect("a full matrix");
+        assert_eq!(blobs.len(), self.blobs, "the circuit's blobs");
+        let n = self.blobs;
+        let matrix = BlobMatrix::build(blobs).expect("a matrix of 1 to 32 blobs");
+        let commitment = matrix.commitment();
+        let z = verifier::da::membership_challenge(&commitment);
         let ntt = AdditiveNttF64::standard(POSITION_BITS);
-        let zs = powers_of(self.z);
+        let mut powers = [z; FACTORS];
+        for j in 1..FACTORS {
+            powers[j] = powers[j - 1].square();
+        }
         let bases: Vec<Vec<(usize, u64)>> = (0..FACTORS).map(|j| vhat_basis(&ntt, j)).collect();
-        // L(i), and each running product, by its definition.
-        let weights: Vec<[E; FACTORS]> = parallel::map_collect(CODEWORD_SYMBOLS, |i| {
+        // L(i): each running product, and before each factor past the first the product times the factor's power.
+        let weights: Vec<([E; FACTORS], [E; FACTORS])> = parallel::map_collect(CODEWORD_SYMBOLS, |i| {
             let mut products = [E::new(0, 0); FACTORS];
+            let mut scaled = [E::new(0, 0); FACTORS];
             let mut acc = E::new(1, 0);
             for j in 0..FACTORS {
                 let v = bases[j]
                     .iter()
                     .filter(|&&(bit, _)| i >> bit & 1 == 1)
                     .fold(0u64, |a, &(_, t)| a ^ t);
-                acc *= E::new(1, 0) + zs[j] * K(v);
+                scaled[j] = acc * powers[j];
+                acc += scaled[j] * K(v);
                 products[j] = acc;
             }
-            products
+            (products, scaled)
         });
 
         let mut w = CircuitWitness::zeros(&self.circuit);
         let slots = [self.cells.table];
         let widths = slots.map(|t| self.circuit.tables[t].width());
-        let codewords: Vec<&[u128]> = (0..DA_MAX_ROWS).map(|b| &matrix.row(b).expect("a row")[..]).collect();
+        let codewords: Vec<&[u128]> = (0..n).map(|b| &matrix.row(b).expect("a row")[..]).collect();
         let product = |b: usize, i: usize| {
             let symbol = codewords[b][i];
-            weights[i][FACTORS - 1] * E::new(symbol as u64, (symbol >> 64) as u64)
+            weights[i].0[FACTORS - 1] * E::new(symbol as u64, (symbol >> 64) as u64)
         };
         // Each blob's running sum before each cell.
-        let prefixes: Vec<Vec<E>> = parallel::map_collect(DA_MAX_ROWS, |b| {
+        let prefixes: Vec<Vec<E>> = parallel::map_collect(n, |b| {
             let mut sums = vec![E::new(0, 0); CELLS_PER_ROW + 1];
             for h in 0..CELLS_PER_ROW {
                 let cell = (CELL_SYMBOLS * h..CELL_SYMBOLS * (h + 1)).fold(E::new(0, 0), |acc, i| acc + product(b, i));
@@ -409,7 +627,7 @@ impl DaCircuit {
             );
         }
         let fragments = crate::stage!("Cells", || {
-            parallel::map_collect(LEAVES, |leaf| {
+            parallel::map_collect(n * CELLS_PER_ROW, |leaf| {
                 let (b, h) = (leaf / CELLS_PER_ROW, leaf % CELLS_PER_ROW);
                 let mut f = Fragment::new(&widths);
                 let cell = &codewords[b][CELL_SYMBOLS * h..CELL_SYMBOLS * (h + 1)];
@@ -422,7 +640,7 @@ impl DaCircuit {
                     for s in 0..ROW_SYMBOLS {
                         let t = ROW_SYMBOLS * r + s;
                         if t < CELL_SYMBOLS {
-                            let weight = weights[CELL_SYMBOLS * h + t][FACTORS - 1];
+                            let weight = weights[CELL_SYMBOLS * h + t].0[FACTORS - 1];
                             f.set_all(0, row, &self.cell_columns.weights[s], &[weight.c0, weight.c1]);
                             acc += product(b, CELL_SYMBOLS * h + t);
                         }
@@ -435,43 +653,80 @@ impl DaCircuit {
         crate::stage!("Fill", || assemble(&mut w, &self.circuit, &slots, &fragments));
         // The weights' rows.
         let table = &mut w.tables[self.weights_table];
-        for (i, products) in weights.iter().enumerate() {
-            for (column, value) in self.products.iter().zip(&products[1..]) {
+        for (i, (products, scaled)) in weights.iter().enumerate() {
+            for (j, column) in self.weights.powers.iter().enumerate() {
+                fill_lanes(table, i, column, &[powers[j].c0, powers[j].c1]);
+            }
+            for (column, value) in self.weights.products.iter().zip(products) {
+                fill_lanes(table, i, column, &[value.c0, value.c1]);
+            }
+            for (column, value) in self.weights.scaled.iter().zip(&scaled[1..]) {
                 fill_lanes(table, i, column, &[value.c0, value.c1]);
             }
         }
 
-        // The tree, from the cells up: node k's digest at nodes[k], the cells' at nodes[4096 + c].
-        let mut nodes = vec![[0u64; 25]; 2 * LEAVES];
-        nodes[LEAVES..].copy_from_slice(&digests);
-        let table = &mut w.tables[self.merkle_table];
-        let mut merkle_calls = Vec::with_capacity(LEAVES);
-        for node in (1..LEAVES).rev() {
-            let (left, right) = (nodes[2 * node], nodes[2 * node + 1]);
-            fill_lanes(table, node - 1, &self.children[0], &left[..16]);
-            fill_lanes(table, node - 1, &self.children[1], &right[..16]);
-            let input = one_block_lanes(&[&left[..4], &right[..4]].concat());
-            let mut output = input;
-            keccak256::keccak_f(&mut output);
-            merkle_calls.push(crate::KeccakCall {
-                req: gpow(self.merkle_requests + node as u64 - 1).0,
-                input,
-                wide: true,
-                full: false,
-                output,
-            });
-            nodes[node] = output;
+        // Each blob's tree, from its cells up: node k's digest at nodes[k], the cells' at nodes[128 + c].
+        let mut roots = vec![[0u64; 25]; DA_MAX_ROWS];
+        let mut calls = Vec::with_capacity(n * CELLS_PER_ROW);
+        let table = &mut w.tables[self.trees_table];
+        for b in 0..n {
+            let mut nodes = vec![[0u64; 25]; 2 * CELLS_PER_ROW];
+            nodes[CELLS_PER_ROW..].copy_from_slice(&digests[CELLS_PER_ROW * b..CELLS_PER_ROW * (b + 1)]);
+            for node in (1..CELLS_PER_ROW).rev() {
+                let row = CELLS_PER_ROW * b + node;
+                let (left, right) = (nodes[2 * node], nodes[2 * node + 1]);
+                fill_lanes(table, row, &self.tree_children[0], &left[..16]);
+                fill_lanes(table, row, &self.tree_children[1], &right[..16]);
+                nodes[node] = hash_node(&mut calls, self.tree_requests + row as u64, &left, &right);
+            }
+            fill_lanes(table, CELLS_PER_ROW * b, &self.tree_children[0], &nodes[1][..16]);
+            roots[b] = nodes[1];
         }
-        w.keccak.extend(merkle_calls);
+        // The roots of the blobs the matrix lacks, and one more.
+        let padding = padding_root();
+        let table = &mut w.tables[self.padding_table];
+        for row in 0..=DA_MAX_ROWS - n {
+            fill_lanes(table, row, &self.padding, &padding);
+        }
+        for root in &mut roots[n..] {
+            root[..4].copy_from_slice(&padding);
+        }
+        // The tree over the roots: node k's digest at nodes[k], the roots at nodes[32 + b].
+        let mut nodes = vec![[0u64; 25]; 2 * DA_MAX_ROWS];
+        nodes[DA_MAX_ROWS..].copy_from_slice(&roots);
+        let table = &mut w.tables[self.top_table];
+        for node in (1..DA_MAX_ROWS).rev() {
+            let (left, right) = (nodes[2 * node], nodes[2 * node + 1]);
+            // A blob root is its four lanes: a row keeps the other lanes of a node's output alone.
+            let kept = if node < DA_MAX_ROWS / 2 { 16 } else { 4 };
+            fill_lanes(table, node - 1, &self.top_children[0], &left[..kept]);
+            fill_lanes(table, node - 1, &self.top_children[1], &right[..kept]);
+            nodes[node] = hash_node(&mut calls, self.top_requests + node as u64 - 1, &left, &right);
+        }
+        w.keccak.extend(calls);
         let root = nodes[1];
-        let commitment = matrix.commitment();
+
+        // The head: the count's bits, the commitment and the digest.
         let head = &mut w.tables[self.head_table];
-        fill_lanes(head, 0, &self.root, &root[..16]);
-        let input = one_block_lanes(&[root[0], root[1], root[2], root[3], DA_MAX_ROWS as u64, 0, 0, 0]);
+        fill_lanes(head, 0, &self.head.root, &root[..16]);
+        fill_lanes(head, 0, &self.head.challenge, &[z.c0, z.c1]);
+        let less = n as u64 - 1;
+        let bit = |i: usize| less >> i & 1;
+        let factor = |i: usize| if bit(i) == 1 { gpow(1 << i) } else { K(1) };
+        let (mut product, mut carry) = (factor(0), bit(0));
+        for i in 1..COUNT_BITS {
+            product = product * factor(i);
+            carry &= bit(i);
+            fill_lanes(head, 0, &[self.head.bits[i].clone()], &[bit(i)]);
+            fill_lanes(head, 0, &[self.head.products[i - 1].clone()], &[product.0]);
+            fill_lanes(head, 0, &[self.head.carries[i - 1].clone()], &[carry]);
+        }
+        fill_lanes(head, 0, &[self.head.bits[0].clone()], &[bit(0)]);
+        let input = one_block_lanes(&[root[0], root[1], root[2], root[3], n as u64, 0, 0, 0]);
         let out = w.keccak(gpow(self.head_requests).0, input, true, false);
         assert_eq!(lanes::<4>(&commitment), out[..4], "the commitment is leanDA's");
-        fill_lanes(&mut w.tables[self.head_table], 0, &self.commitment, &out[..16]);
-        let digest_input = one_block_lanes(&[out[0], out[1], out[2], out[3], self.z.c0, self.z.c1, 0, 0]);
+        fill_lanes(&mut w.tables[self.head_table], 0, &self.head.commitment, &out[..16]);
+        let digest_input = one_block_lanes(&[out[0], out[1], out[2], out[3], z.c0, z.c1, 0, 0]);
         let digest = w.keccak(gpow(self.head_requests + 1).0, digest_input, true, false);
         let native = lanes::<4>(&verifier::da::digest(Some(commitment)));
         assert_eq!(native, digest[..4], "the DA digest is the statement's");
@@ -481,6 +736,21 @@ impl DaCircuit {
         w.finish_keccak(&self.circuit);
         (w, public)
     }
+}
+
+/// A tree's node: the hash of its children's digests, as the call `request` of the trees.
+fn hash_node(calls: &mut Vec<crate::KeccakCall>, request: u64, left: &[u64; 25], right: &[u64; 25]) -> [u64; 25] {
+    let input = one_block_lanes(&[&left[..4], &right[..4]].concat());
+    let mut output = input;
+    keccak256::keccak_f(&mut output);
+    calls.push(crate::KeccakCall {
+        req: gpow(request).0,
+        input,
+        wide: true,
+        full: false,
+        output,
+    });
+    output
 }
 
 /// The indicator of the rows whose bit `bit` is set.
