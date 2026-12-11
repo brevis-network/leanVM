@@ -71,6 +71,8 @@ fn start(threads: usize) -> Result<usize, Error> {
 /// Builds the aggregation guest, which decoding, verifying and proving read, unless another process is building it.
 fn build_guest() -> Result<(), Error> {
     claim(&GUEST_OWNER)?;
+    // The circuits read no guest.
+    #[cfg(not(feature = "circuit_backend"))]
     aggregation::unified_guest();
     GUEST_OWNER.store(BUILT, Ordering::Release);
     Ok(())

@@ -398,9 +398,8 @@ fn node_over_a_leaf(node: &Node) -> (lean_circuit::node::NodeInstance, Vec<u8>) 
     (below, proof)
 }
 
-/// A child of the node's kind comes with the claim it states on its table of kinds.
+/// A child of the node's kind comes with the claim it states on its table of kinds: without, it is refused.
 #[test]
-#[should_panic(expected = "a claim on the table of kinds")]
 fn a_child_of_the_nodes_kind_brings_its_claim() {
     let node = Node::new(&[&XmssCircuit::kind()]);
     let (below, proof) = node_over_a_leaf(&node);
@@ -413,12 +412,13 @@ fn a_child_of_the_nodes_kind_brings_its_claim() {
         deferred: None,
         da: None,
     };
-    node.instance(&[child]);
+    assert!(!node.takes(&child));
+    assert_eq!(node.try_instance_stating(&[child], None, None).err(), Some(0));
 }
 
-/// The claim a child of the node's kind comes with is the one its public input leads with.
+/// The claim a child of the node's kind comes with is the one its public input leads with, and holds of the
+/// table: a child with another is refused, and so is a child that states of the table what it has not.
 #[test]
-#[should_panic(expected = "the child's public input, of the claims it states")]
 fn a_child_of_the_nodes_kind_brings_the_claim_it_states() {
     let node = Node::new(&[&XmssCircuit::kind()]);
     let (below, proof) = node_over_a_leaf(&node);
@@ -431,12 +431,28 @@ fn a_child_of_the_nodes_kind_brings_the_claim_it_states() {
         deferred: Some((&below.deferred.0, below.deferred.1 + verifier::E::ONE)),
         da: None,
     };
-    node.instance(&[child]);
+    assert!(!node.takes(&child));
+    assert_eq!(node.try_instance_stating(&[child], None, None).err(), Some(0));
+    // A child given with a claim the table does not bear out, and with the public input that claim gives: it is
+    // refused for the claim, before its proof is looked at. No node above could batch such a claim.
+    let honest = ChildProof {
+        deferred: Some((&below.deferred.0, below.deferred.1)),
+        ..child
+    };
+    assert!(node.takes(&honest));
+    let wrong = below.deferred.1 + verifier::E::ONE;
+    let stated = node.public_input([&below.claims[0], &below.claims[1]], None, (&below.deferred.0, wrong));
+    let lying = ChildProof {
+        public_input: stated,
+        deferred: Some((&below.deferred.0, wrong)),
+        ..child
+    };
+    assert!(!node.takes(&lying), "a claim the table does not bear out");
+    assert_eq!(node.try_instance_stating(&[honest, lying], None, None).err(), Some(1));
 }
 
-/// The claims a child comes with are the ones its public input is of.
+/// The claims a child comes with are the ones its public input is of: with others it is refused.
 #[test]
-#[should_panic(expected = "the child's public input, of the claims it states")]
 fn a_child_brings_the_claims_it_states() {
     let node = Node::new(&[&XmssCircuit::kind()]);
     let leaf = leaf(2);
@@ -446,7 +462,11 @@ fn a_child_brings_the_claims_it_states() {
         claims: [&claims, &[]],
         ..leaf.child()
     };
-    node.instance(&[child]);
+    assert!(node.takes(&leaf.child()) && !node.takes(&child));
+    assert_eq!(
+        node.try_instance_stating(&[leaf.child(), child], None, None).err(),
+        Some(1)
+    );
 }
 
 /// A kind with a registered column is none a node takes: no program checks such a column's values.

@@ -185,6 +185,122 @@ fn requests_that_are_refused() {
         )),
         AggregateError::InvalidInput("the requested DA root is not a child's")
     );
+    assert_eq!(
+        refused(aggregate(&[], vec![signed(MSG_0)], vec![], None, all, 0)),
+        AggregateError::InvalidInput("log_inv_rate out of range")
+    );
+    let seventeen = vec![(claims.clone(), proof.clone()); 17];
+    assert_eq!(
+        refused(aggregate(&seventeen, vec![], vec![], None, all, 2)),
+        AggregateError::InvalidInput("more than MAX_RECURSIONS children")
+    );
+    // Lists out of order: a child's, and the ones asked for.
+    let (two, of_two) = aggregate(&[], vec![signed(MSG_0), signed(MSG_1)], vec![], None, all, 2).unwrap();
+    let mut swapped = two.clone();
+    swapped.lean_xmss.swap(0, 1);
+    assert_eq!(
+        refused(aggregate(
+            &[(swapped.clone(), of_two.clone())],
+            vec![],
+            vec![],
+            None,
+            all,
+            2
+        )),
+        AggregateError::InvalidChild
+    );
+    assert_eq!(
+        refused(aggregate(
+            &[(two.clone(), of_two.clone())],
+            vec![],
+            vec![],
+            None,
+            OutputClaims::Only(&swapped),
+            2
+        )),
+        AggregateError::InvalidInput("the requested claim lists are not strictly sorted")
+    );
+    // A node with blobs publishes their root, and no other and not none.
+    let blobs: Vec<lean_da::Blob> = vec![std::array::from_fn(|i| i as u128)];
+    let matrix = lean_da::BlobMatrix::build(&blobs).unwrap();
+    for da_commitment in [None, Some([7; 32])] {
+        let other_root = AggregateClaims {
+            da_commitment,
+            ..claims.clone()
+        };
+        assert_eq!(
+            refused(aggregate(
+                &[(claims.clone(), proof.clone())],
+                vec![],
+                vec![],
+                Some(&matrix),
+                OutputClaims::Only(&other_root),
+                2
+            )),
+            AggregateError::InvalidInput("a node with blobs publishes their root")
+        );
+    }
+    // A leanSPHINCS signature on another message.
+    let secret = [3; lean_sphincs::SECRET_KEY_LEN];
+    let sphincs_key = lean_sphincs::key_gen(&secret);
+    let sphincs_signature = lean_sphincs::sign(&secret, &MSG_0);
+    assert_eq!(
+        refused(aggregate(
+            &[],
+            vec![],
+            vec![(sphincs_key, MSG_1, sphincs_signature)],
+            None,
+            all,
+            2
+        )),
+        AggregateError::InvalidSignature
+    );
+    // A child's proof cut short, and one whose claim on the node's table of kinds is another: no proof of either.
+    let bytes = proof.to_bytes();
+    assert!(
+        AggregateProof::from_bytes(&bytes[..8]).is_none(),
+        "shorter than the claim it leads with"
+    );
+    let cut = AggregateProof::from_bytes(&bytes[..bytes.len() - 1]).expect("a proof's bytes, one short");
+    assert!(!cut.verify(&claims));
+    assert_eq!(
+        refused(aggregate(&[(claims.clone(), cut)], vec![], vec![], None, all, 2)),
+        AggregateError::InvalidChild
+    );
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert!(
+        !AggregateProof::from_bytes(&longer).unwrap().verify(&claims),
+        "a byte past the proof"
+    );
+    let mut another = bytes.clone();
+    let value_at = bytes.len() - proof_len(&proof) - 16;
+    another[value_at] ^= 1;
+    let another = AggregateProof::from_bytes(&another).expect("the bytes of a proof");
+    assert!(!another.verify(&claims));
+    assert_eq!(
+        refused(aggregate(
+            &[(claims.clone(), another.clone())],
+            vec![],
+            vec![],
+            None,
+            all,
+            2
+        )),
+        AggregateError::InvalidChild
+    );
+    // The same, where the call has raw signatures to prove first: the child is refused before them.
+    assert_eq!(
+        refused(aggregate(
+            &[(claims.clone(), another)],
+            vec![signed(MSG_1)],
+            vec![],
+            None,
+            all,
+            2
+        )),
+        AggregateError::InvalidChild
+    );
     // A child given with claims its proof does not prove.
     let other = AggregateClaims {
         lean_xmss: vec![(pk, MSG_1)],
@@ -195,4 +311,79 @@ fn requests_that_are_refused() {
         refused(aggregate(&[(other, proof)], vec![], vec![], None, all, 2)),
         AggregateError::InvalidChild
     );
+}
+
+/// The bytes of the node's proof in an aggregate's: what follows the claim it leads with.
+fn proof_len(proof: &AggregateProof) -> usize {
+    let bytes = proof.to_bytes();
+    // The claim is a point and a value, sixteen bytes a scalar; the point's length is the same for every proof, so
+    // two proofs' bytes differ in length by their node proofs' alone. Found here by decoding at every cut.
+    (0..bytes.len())
+        .step_by(16)
+        .find(|&cut| AggregateProof::from_bytes(&bytes[..cut]).is_some())
+        .map(|claim| bytes.len() - claim)
+        .expect("a proof's bytes decode")
+}
+
+/// Each kind of input alone, raw signatures that repeat or that a child covers, and what a proof verifies on.
+#[test]
+fn inputs_alone_and_again() {
+    setup(0);
+    let secret_key = lean_xmss::LeanXmssExpandedSecretKey::pruned(&[5; lean_xmss::SECRET_KEY_LEN], 7..=9).unwrap();
+    let signed = |message: [u8; 32]| {
+        (
+            secret_key.public_key(),
+            message,
+            lean_xmss::sign(&secret_key, &message, 8),
+        )
+    };
+    // Blobs alone: the aggregate states no claim and the matrix.
+    let blobs: Vec<lean_da::Blob> = vec![std::array::from_fn(|i| 3 * i as u128), [9; lean_da::BLOB_SYMBOLS]];
+    let matrix = lean_da::BlobMatrix::build(&blobs).unwrap();
+    let (of_blobs, blobs_proof) = aggregate(&[], vec![], vec![], Some(&matrix), OutputClaims::All, 1).unwrap();
+    assert_eq!(of_blobs.num_signature_claims(), 0);
+    assert_eq!(of_blobs.da_commitment, Some(matrix.commitment()));
+    assert!(blobs_proof.verify(&of_blobs));
+    let mut flipped = of_blobs.clone();
+    flipped.da_commitment = flipped.da_commitment.map(|mut root| {
+        root[0] ^= 1;
+        root
+    });
+    assert!(!blobs_proof.verify(&flipped), "another matrix");
+    assert!(!blobs_proof.verify(&AggregateClaims::default()), "no matrix");
+    // A signature given twice is one claim.
+    let (once, proof) = aggregate(
+        &[],
+        vec![signed(MSG_0), signed(MSG_0)],
+        vec![],
+        None,
+        OutputClaims::All,
+        2,
+    )
+    .unwrap();
+    assert_eq!(once.lean_xmss.len(), 1);
+    assert!(proof.verify(&once));
+    // The same claim under the other scheme is not what the proof proves.
+    let as_sphincs = AggregateClaims {
+        lean_xmss: vec![],
+        lean_sphincs: vec![(
+            lean_sphincs::LeanSphincsPublicKey::from_bytes(&once.lean_xmss[0].0.to_bytes()),
+            once.lean_xmss[0].1,
+        )],
+        da_commitment: None,
+    };
+    assert!(!proof.verify(&as_sphincs), "the claim of the other scheme");
+    // A raw signature a child covers adds no claim, and the blobs' child brings its matrix.
+    let (both, merged) = aggregate(
+        &[(once.clone(), proof), (of_blobs.clone(), blobs_proof)],
+        vec![signed(MSG_0), signed(MSG_1)],
+        vec![],
+        None,
+        OutputClaims::All,
+        2,
+    )
+    .unwrap();
+    assert_eq!(both.lean_xmss.len(), 2);
+    assert_eq!(both.da_commitment, of_blobs.da_commitment);
+    assert!(merged.verify(&both));
 }

@@ -6,7 +6,8 @@
 //! Proving runs the stable prover, or with the `experimental_prover` feature the experimental one: the same proofs.
 //! `cpu_tiers` adds the experimental prover's CPU tiers (`crates/experimental_tiers`), which `cargo vendor` cannot copy.
 //! With the `circuit_backend` feature the aggregates are proved by the circuits of `crates/lean_circuit` and no
-//! virtual machine: the interface is the same and the proofs are others.
+//! virtual machine. The interface is the same and the proofs are others: [`PROTOCOL_VERSION`] is then the
+//! circuits', [`set_low_memory`] does nothing, and an invalid signature or child is an error before any proving.
 //!
 //! Example: [`crates/lean_vm/tests/api.rs`](https://github.com/leanEthereum/leanVM/blob/main/crates/lean_vm/tests/api.rs).
 
@@ -30,7 +31,8 @@ type P = experimental_dispatch::ExperimentalProver;
 type P = stable_lean_vm_core::StableProver;
 
 /// Call this function before generating / verifying proofs: it starts the prover's thread pool, with `threads` threads
-/// (0: one per physical core), picks the experimental prover's CPU tier, and builds the aggregation program.
+/// (0: one per physical core), picks the experimental prover's CPU tier, and builds the aggregation program. With
+/// `circuit_backend` it starts the stable prover's pool and builds the circuits' keys, and picks no tier.
 ///
 /// # Panics
 /// If the pool already runs with another thread count, or `LEANVM_TIER` names a tier this build does not run on this CPU.
@@ -46,7 +48,8 @@ pub fn setup(threads: usize) {
 }
 
 /// When `on`, the experimental prover keeps an L0 codeword only up to 1 GiB, not 4 GiB: lower peak memory for large
-/// proofs, slower proving. Off by default. The stable prover, and macOS on Apple silicon, ignore it.
+/// proofs, slower proving. Off by default. The stable prover, and macOS on Apple silicon, ignore it, and so does
+/// the `circuit_backend` feature, whose circuits prove on the stable prover.
 pub fn set_low_memory(on: bool) {
     #[cfg(not(feature = "circuit_backend"))]
     P::set_low_memory(on);
@@ -72,6 +75,8 @@ pub fn set_low_memory(on: bool) {
 ///
 /// # WARNING
 /// - Signatures and children must be valid (children checked with [`AggregateProof::verify`]): otherwise proving fails.
+///   With `circuit_backend`, an invalid signature or child is refused before any proving, as
+///   [`AggregateError::InvalidSignature`] or [`AggregateError::InvalidChild`].
 pub fn aggregate(
     children: &[(AggregateClaims, AggregateProof)],
     raw_lean_xmss: Vec<(LeanXmssPublicKey, ::lean_xmss::Message, LeanXmssSignature)>,

@@ -25,8 +25,9 @@ use crate::prove_kind;
 /// The maximum number of child proofs one [`aggregate`] call can take.
 pub const MAX_RECURSIONS: usize = 16;
 
-/// Bumped when old proofs stop verifying.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Bumped when old proofs or signatures stop verifying. The circuits' versions count in a range of their own, past
+/// every version the virtual machine's aggregation has or will have: a proof of one is none of the other's.
+pub const PROTOCOL_VERSION: u32 = (1 << 31) | 1;
 
 /// The rate the protocol circuits' proofs are made at, the one an aggregation is fastest at: a proof of theirs
 /// never leaves it.
@@ -39,11 +40,12 @@ pub enum AggregateError {
     /// [`OutputClaims::Only`] asking for lists that are not strictly sorted, or for a claim or DA root the inputs
     /// do not cover. The message says which.
     InvalidInput(&'static str),
-    /// A raw signature is invalid.
+    /// A raw signature is invalid: every one is verified before any proving.
     InvalidSignature,
-    /// A child is invalid: its lists are not strictly sorted, or its proof does not verify on its claims.
+    /// A child is invalid: its lists are not strictly sorted, its proof does not verify on its claims, or the claim
+    /// it states on the node's table of kinds does not hold.
     InvalidChild,
-    /// No proof was made: the node is too large for one proof.
+    /// No proof was made: the inputs are too large for a leaf's or the node's proof.
     ProvingFailed,
 }
 
@@ -221,6 +223,29 @@ pub fn aggregate(
     if children.len() > MAX_RECURSIONS {
         return Err(AggregateError::InvalidInput("more than MAX_RECURSIONS children"));
     }
+    // The node's children: a leaf of each raw input there is, then the children given. The DA root the node
+    // states is its own blobs', a child's, or none.
+    let leaves_before_da = usize::from(!raw_lean_xmss.is_empty()) + usize::from(!raw_lean_sphincs.is_empty());
+    let first_child = leaves_before_da + usize::from(blobs.is_some());
+    let da = match (blobs, declare.map(|claims| claims.da_commitment)) {
+        (Some(matrix), declared) => {
+            let root = Some(matrix.commitment());
+            if declared.is_some_and(|declared| declared != root) {
+                return Err(AggregateError::InvalidInput("a node with blobs publishes their root"));
+            }
+            Some(leaves_before_da)
+        }
+        (None, None) => (children.iter())
+            .position(|(claims, _)| claims.da_commitment.is_some())
+            .map(|child| first_child + child),
+        (None, Some(None)) => None,
+        (None, Some(root)) => Some(
+            first_child
+                + (children.iter())
+                    .position(|(claims, _)| claims.da_commitment == root)
+                    .ok_or(AggregateError::InvalidInput("the requested DA root is not a child's"))?,
+        ),
+    };
     if !children.iter().all(|(claims, _)| is_sorted(claims)) {
         return Err(AggregateError::InvalidChild);
     }
@@ -263,35 +288,44 @@ pub fn aggregate(
             ));
         }
     }
-    // The node's children: a leaf of each raw input there is, then the children given. The DA root the node
-    // states is its own blobs', a child's, or none.
-    let leaves_before_da = usize::from(!raw_lean_xmss.is_empty()) + usize::from(!raw_lean_sphincs.is_empty());
-    let first_child = leaves_before_da + usize::from(blobs.is_some());
-    let da = match (blobs, declare.map(|claims| claims.da_commitment)) {
-        (Some(matrix), declared) => {
-            let root = Some(matrix.commitment());
-            if declared.is_some_and(|declared| declared != root) {
-                return Err(AggregateError::InvalidInput("a node with blobs publishes their root"));
-            }
-            Some(leaves_before_da)
-        }
-        (None, None) => (children.iter())
-            .position(|(claims, _)| claims.da_commitment.is_some())
-            .map(|child| first_child + child),
-        (None, Some(None)) => None,
-        (None, Some(root)) => Some(
-            first_child
-                + (children.iter())
-                    .position(|(claims, _)| claims.da_commitment == root)
-                    .ok_or(AggregateError::InvalidInput("the requested DA root is not a child's"))?,
-        ),
-    };
     let stated = asked.as_ref().unwrap_or(&covered);
     if stated.iter().all(Vec::is_empty) && da.is_none() {
         return Err(AggregateError::InvalidInput("nothing to publish"));
     }
 
-    // The raw signatures, before the circuits that would fail on a bad one.
+    // The children, each with the public input its claims give. Where leaves are to be proved first, a child the
+    // node would refuse is refused here, before that work.
+    let node_iv = node.kind.iv();
+    let publics: Vec<[u8; 32]> = (children.iter().zip(&of_children))
+        .map(|((claims, proof), [xmss, sphincs])| {
+            node.public_input([xmss, sphincs], claims.da_commitment, (&proof.point, proof.value))
+        })
+        .collect();
+    let given: Vec<ChildProof> = (children.iter().zip(&of_children).zip(&publics))
+        .map(|(((claims, proof), [xmss, sphincs]), &public_input)| ChildProof {
+            kind: &node.kind,
+            iv: node_iv,
+            public_input,
+            proof: &proof.proof,
+            claims: [xmss, sphincs],
+            deferred: Some((&proof.point, proof.value)),
+            da: claims.da_commitment,
+        })
+        .collect();
+    if first_child > 0 {
+        let taken = parallel::map_collect(given.len(), |child| node.takes(&given[child]));
+        if !taken.into_iter().all(|taken| taken) {
+            return Err(AggregateError::InvalidChild);
+        }
+    }
+    // A leaf's circuit holds so many signatures and no more.
+    let fits = kinds[0].instantiate(&[raw_lean_xmss.len().max(1) as u64]).is_ok()
+        && kinds[1].instantiate(&[raw_lean_sphincs.len().max(1) as u64]).is_ok();
+    if !fits {
+        return Err(AggregateError::ProvingFailed);
+    }
+
+    // The raw signatures, before the circuits, whose witnesses take every one to be valid.
     let valid = parallel::map_collect(raw_lean_xmss.len(), |i| {
         let (pk, message, signature) = &raw_lean_xmss[i];
         lean_xmss::verify(pk, message, signature)
@@ -356,13 +390,7 @@ pub fn aggregate(
         });
     }
 
-    // The node over the leaves and the children, each child's public input the one its claims give.
-    let node_iv = node.kind.iv();
-    let publics: Vec<[u8; 32]> = (children.iter().zip(&of_children))
-        .map(|((claims, proof), [xmss, sphincs])| {
-            node.public_input([xmss, sphincs], claims.da_commitment, (&proof.point, proof.value))
-        })
-        .collect();
+    // The node over the leaves and the children.
     let all: Vec<ChildProof> = (leaves.iter())
         .map(|leaf| ChildProof {
             kind: &kinds[leaf.kind],
@@ -373,21 +401,16 @@ pub fn aggregate(
             deferred: None,
             da: leaf.da,
         })
-        .chain((children.iter().zip(&of_children).zip(&publics)).map(
-            |(((claims, proof), [xmss, sphincs]), &public_input)| ChildProof {
-                kind: &node.kind,
-                iv: node_iv,
-                public_input,
-                proof: &proof.proof,
-                claims: [xmss, sphincs],
-                deferred: Some((&proof.point, proof.value)),
-                da: claims.da_commitment,
-            },
-        ))
+        .chain(given)
         .collect();
-    let instance = node
-        .try_instance_stating(&all, Some([&stated[0], &stated[1]]), da)
-        .map_err(|_| AggregateError::InvalidChild)?;
+    // A leaf this call proved is no child a caller gave: one the node refuses is the prover's failure.
+    let instance = (node.try_instance_stating(&all, Some([&stated[0], &stated[1]]), da)).map_err(|refused| {
+        if refused < leaves.len() {
+            AggregateError::ProvingFailed
+        } else {
+            AggregateError::InvalidChild
+        }
+    })?;
     let (proof, _) = prove_kind(
         node_iv,
         &instance.params,

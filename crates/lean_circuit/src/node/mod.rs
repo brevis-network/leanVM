@@ -1424,6 +1424,9 @@ pub struct Node {
 /// of each scheme.
 type ChildShape = ([u8; 32], Vec<u64>, E, [usize; 2]);
 type Shapes = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ChildShape, std::sync::Arc<Added>>>>;
+/// The shapes a node remembers the walks of: past that many it forgets them all, so that a node that meets a new
+/// shape every time holds a bounded memory of them.
+const SHAPES_KEPT: usize = 32;
 
 /// What the native verifier reads of a child's proof: its parameters, its circuit, and the values it walked.
 type Native = (Vec<u64>, Circuit, verifier::circuit::CircuitRead);
@@ -1841,6 +1844,43 @@ impl Node {
         }
     }
 
+    /// Whether a child's public input is the one its claims, its DA commitment and its claim on the table of kinds
+    /// give: a child of the node's kind states such a claim, at a point of the table's, and no other does.
+    ///
+    /// # Panics
+    ///
+    /// If the child is of no kind the node takes.
+    fn states(&self, child: &ChildProof) -> bool {
+        let lead = match (self.number(child) == 0, child.deferred) {
+            (true, Some((point, value))) if point.len() == self.kinds.variables() => {
+                node_tag(self.iv.words(), point, value)
+            }
+            (false, None) => statement_seed(),
+            _ => return false,
+        };
+        let da = verifier::Digest(verifier::da::digest(child.da)).words();
+        statement_under(lead, child.claims.map(list_digest), da) == child.public_input
+    }
+
+    /// Whether the node takes `child` as it is given: its public input is its claims', its claim on the table of
+    /// kinds holds, and its proof verifies. What [`Self::try_instance_stating`] refuses a child for, without the
+    /// rest of the instance.
+    ///
+    /// # Panics
+    ///
+    /// If the child is of no kind the node takes.
+    pub fn takes(&self, child: &ChildProof) -> bool {
+        let kind = match self.number(child) {
+            0 => &self.kind,
+            other => &self.others[other - 1].0,
+        };
+        self.states(child)
+            && child
+                .deferred
+                .is_none_or(|(point, value)| self.kinds.value(point) == value)
+            && read_kind(kind, child.iv, &child.public_input, child.proof).is_ok()
+    }
+
     /// The number of a child's kind among the node's: its own is the first.
     ///
     /// # Panics
@@ -1882,11 +1922,12 @@ impl Node {
         da_child: Option<usize>,
     ) -> NodeInstance {
         self.try_instance_stating(children, stated, da_child)
-            .unwrap_or_else(|child| panic!("child {child}'s proof verifies"))
+            .unwrap_or_else(|child| panic!("child {child} is what it is given as, and its proof verifies"))
     }
 
-    /// [`Self::instance_stating`], or the first child whose proof does not verify on the public input it is given
-    /// with.
+    /// [`Self::instance_stating`], or the first child that is not what it is given as: whose claims, DA commitment
+    /// and claim on the table of kinds do not give its public input, whose claim on the table does not hold, or
+    /// whose proof does not verify.
     ///
     /// # Errors
     ///
@@ -1894,7 +1935,8 @@ impl Node {
     ///
     /// # Panics
     ///
-    /// As [`Self::instance_stating`], but for a child's proof that does not verify.
+    /// As [`Self::instance_stating`], but for such a child: if there is no child, a child is of a kind the node
+    /// does not take, or what the node is asked to state is not its children's.
     pub fn try_instance_stating(
         &self,
         children: &[ChildProof],
@@ -1902,7 +1944,24 @@ impl Node {
         da_child: Option<usize>,
     ) -> Result<NodeInstance, usize> {
         assert!(!children.is_empty(), "a node of a child at least");
-        // What the node is to state, before any costly work. The blobs: a child's that states some.
+        // Each child, before any costly work: of a kind the node takes, with the public input its claims give, and
+        // stating of the table of kinds what the table has. The node could not batch a claim that does not hold.
+        if let Some(z) = (0..children.len()).find(|&z| !self.states(&children[z])) {
+            return Err(z);
+        }
+        let own: Vec<usize> = (0..children.len())
+            .filter(|&z| self.number(&children[z]) == 0)
+            .collect();
+        let holds = parallel::map_collect(own.len(), |i| {
+            let (point, value) = children[own[i]]
+                .deferred
+                .expect("a child of the node's kind states a claim");
+            self.kinds.value(point) == value
+        });
+        if let Some(i) = holds.iter().position(|&holds| !holds) {
+            return Err(own[i]);
+        }
+        // What the node is to state. The blobs: a child's that states some.
         let da = da_child.map(|z| {
             let child = children.get(z).expect("a child to state the blobs of");
             child.da.expect("a child that states a DA commitment")
@@ -1940,7 +1999,12 @@ impl Node {
         // each starts, one after another if a walk added what the node did not expect.
         let read = parallel::map_collect(children.len(), |z| {
             let child = &children[z];
-            read_kind(child.kind, child.iv, &child.public_input, child.proof)
+            // Under the kind the node holds for the child's IV, whatever the child was given with.
+            let kind = match self.number(child) {
+                0 => &self.kind,
+                other => &self.others[other - 1].0,
+            };
+            read_kind(kind, child.iv, &child.public_input, child.proof)
         });
         let mut natives: Vec<Native> = Vec::with_capacity(children.len());
         for (z, native) in read.into_iter().enumerate() {
@@ -2058,30 +2122,37 @@ impl Node {
             let carried = self.walk(&mut trace, &children[z], z, &natives[z]);
             (trace, carried)
         };
-        let shape = |z: usize| -> ChildShape {
-            let child = &children[z];
-            let (params, _, read) = &natives[z];
-            // The rate is the scalar past the parameters.
-            let rate = read.scalars.get(params.len()).copied().unwrap_or_default();
-            (child.iv.0, params.clone(), rate, child.claims.map(<[_]>::len))
-        };
+        let shapes: Vec<ChildShape> = (children.iter().zip(natives))
+            .map(|(child, (params, _, read))| {
+                // The rate is the scalar past the parameters.
+                let rate = read.scalars.get(params.len()).copied().unwrap_or_default();
+                (child.iv.0, params.clone(), rate, child.claims.map(<[_]>::len))
+            })
+            .collect();
         let known = |shape: &ChildShape| (self.shapes.lock().expect("the shapes")).get(shape).cloned();
+        // A shape's walk is remembered until there are too many to keep.
+        let learn = |shape: &ChildShape, added: std::sync::Arc<Added>| {
+            let mut shapes = self.shapes.lock().expect("the shapes");
+            if shapes.len() >= SHAPES_KEPT {
+                shapes.clear();
+            }
+            shapes.insert(shape.clone(), added);
+        };
         // The shapes not walked before, each by the first child that has it: walked from nothing, side by side, for
-        // what a walk of the shape adds, which is the same wherever the walk starts. The first child's starts
-        // from nothing anyway, and is kept.
+        // what a walk of the shape adds. That is taken to be the same wherever the walk starts, and every walk kept
+        // is checked against it below. Child 0's walk, if its shape is among these, starts from nothing as it
+        // should and is kept.
         let mut kept: Option<(Trace, Carried)> = None;
         if ahead {
             let mut firsts: Vec<usize> = Vec::new();
             for z in 0..children.len() {
-                let new = known(&shape(z)).is_none() && firsts.iter().all(|&first| shape(first) != shape(z));
-                if new {
+                if known(&shapes[z]).is_none() && firsts.iter().all(|&first| shapes[first] != shapes[z]) {
                     firsts.push(z);
                 }
             }
             let sized = parallel::map_collect(firsts.len(), |i| walk(firsts[i], &nothing));
             for (&z, own) in firsts.iter().zip(sized) {
-                let added = std::sync::Arc::new(own.0.added());
-                (self.shapes.lock().expect("the shapes")).insert(shape(z), added);
+                learn(&shapes[z], std::sync::Arc::new(own.0.added()));
                 if z == 0 {
                     kept = Some(own);
                 }
@@ -2095,13 +2166,13 @@ impl Node {
         let mut expected = Vec::with_capacity(children.len());
         for z in 0..children.len() {
             starts.push(before.clone());
-            let (shape, taken) = (shape(z), if ahead { known(&shape(z)) } else { None });
+            let taken = if ahead { known(&shapes[z]) } else { None };
             let (own, added) = match taken {
                 Some(added) => (if z == 0 { kept.take() } else { None }, added),
                 None => {
                     let own = walk(z, &before);
                     let added = std::sync::Arc::new(own.0.added());
-                    (self.shapes.lock().expect("the shapes")).insert(shape, added.clone());
+                    learn(&shapes[z], added.clone());
                     (Some(own), added)
                 }
             };
@@ -2245,7 +2316,7 @@ impl Node {
     }
 
     /// Forget what the walks so far found of the children's shapes: the next instance walks one child of each
-    /// shape in its turn, as a node that has seen none does.
+    /// shape from nothing, beside the others, to learn what it adds, as a node that has seen none does.
     ///
     /// # Panics
     ///
@@ -2272,10 +2343,6 @@ impl Node {
     ///
     /// The first check the proof fails; a shape error if a list is out of order or states a claim twice, or if the
     /// table of kinds has another value at the point.
-    ///
-    /// # Panics
-    ///
-    /// If called from a task of the prover's pool: the table's value is summed across the pool.
     pub fn verify(
         &self,
         claims: [&[[u64; CLAIM_LANES]]; 2],
@@ -2284,7 +2351,7 @@ impl Node {
         proof: &[u8],
     ) -> Result<Vec<u64>, verifier::VerifierError> {
         let (point, value) = deferred;
-        if point.len() != self.kinds.variables() || self.kinds.value(point) != value {
+        if point.len() != self.kinds.variables() {
             return Err(verifier::VerifierError::CircuitShape);
         }
         for list in claims {
@@ -2296,7 +2363,12 @@ impl Node {
             }
         }
         let public = self.public_input(claims, da, deferred);
-        verifier::circuit::verify_kind(&self.kind, self.iv, &public, proof)
+        let params = verifier::circuit::verify_kind(&self.kind, self.iv, &public, proof)?;
+        // The claim on the table last: only a valid proof costs the table's evaluation.
+        if self.kinds.value(point) != value {
+            return Err(verifier::VerifierError::CircuitShape);
+        }
+        Ok(params)
     }
 
     /// The public input of a proof of the node that states `claims`, the DA commitment `da` and the claim
@@ -5308,6 +5380,26 @@ mod tests {
             da: None,
         };
         let node = Node::new(&[&xmss.kind]);
+        // A node that has seen no shape walks children of two shapes side by side all the same, each shape sized
+        // first, and keeps the walks: what a walk adds is the same wherever it starts.
+        let one = XmssCircuit::new(1);
+        let (witness, other_public) = one.witness(&signers[..1]);
+        let (other_proof, _) =
+            crate::prove_kind(iv, &[1], &one.circuit, &witness, &other_public, 2).expect("the leaf proves");
+        let other = ChildProof {
+            public_input: other_public,
+            proof: &other_proof,
+            claims: [&claims[..1], &[]],
+            ..child
+        };
+        for children in [[child, other], [other, child]] {
+            node.forget();
+            assert!(
+                node.walks(&children, &natives_of(&children), true).is_some(),
+                "walks side by side, of shapes sized first"
+            );
+        }
+        node.forget();
         let first = node.instance(&[child, child]);
         // What the node remembers of the shape, made wrong: the walks side by side start at the wrong rows.
         for added in node.shapes.lock().expect("the shapes").values_mut() {

@@ -29,8 +29,6 @@ pub const FIELDS: usize = 6;
 pub const COLUMNS_LOG: usize = 3;
 
 const _: () = assert!(1 + FIELDS < 1 << COLUMNS_LOG);
-/// Rows a task of a sum over the table takes.
-const ROWS_A_TASK: usize = 1 << 10;
 /// The log of the exponents a kind's entries keep to themselves, and of those a section of them does.
 const KIND_LOG: u32 = 44;
 const SECTION_LOG: u32 = 24;
@@ -117,7 +115,8 @@ impl Kinds {
     pub fn build(tables: &mut Vec<TableKind>, bus: &Bus, entries: Vec<Entry>) -> Self {
         let mut t = TableBuilder::new("node kinds", entries.len() as u64);
         let reads = t.committed("reads");
-        let ids: Vec<K> = parallel::map_collect(entries.len(), |row| gpow(entries[row].at));
+        // No task of the prover's pool: a verifier builds the table too, and has no pool.
+        let ids: Vec<K> = entries.iter().map(|entry| gpow(entry.at)).collect();
         let id = t.structure("id", Structure::registered(ids.iter().map(|id| id.0).collect()));
         let fields: [Expr; FIELDS] = std::array::from_fn(|f| {
             t.structure(
@@ -156,35 +155,33 @@ impl Kinds {
     pub fn value(&self, point: &[E]) -> E {
         assert_eq!(point.len(), self.variables(), "a coordinate a variable");
         let kernel = |point: &[E]| {
-            let mut kernel = vec![E::ONE];
-            for &coordinate in point {
-                let high: Vec<E> = kernel.iter().map(|&low| low * coordinate).collect();
-                for (low, &high) in kernel.iter_mut().zip(&high) {
-                    *low += high;
+            let mut kernel = vec![E::ZERO; 1 << point.len()];
+            kernel[0] = E::ONE;
+            for (k, &coordinate) in point.iter().enumerate() {
+                let (low, high) = kernel[..2 << k].split_at_mut(1 << k);
+                for (low, high) in low.iter_mut().zip(high) {
+                    *high = *low * coordinate;
+                    *low += *high;
                 }
-                kernel.extend(high);
             }
             kernel
         };
         let (column, row) = point.split_at(COLUMNS_LOG);
         let (columns, rows) = (kernel(column), kernel(row));
-        let at_row = |row: usize| {
-            let constants = std::iter::once(self.ids[row]).chain(self.entries[row].fields);
-            let at_row = (constants.zip(&columns))
-                .filter(|(constant, _)| constant.0 != 0)
-                .fold(E::ZERO, |sum, (constant, &column)| sum + column * constant);
-            rows[row] * at_row
-        };
-        let tasks = self.entries.len().div_ceil(ROWS_A_TASK);
-        parallel::map_reduce(
-            tasks,
-            || E::ZERO,
-            |task| {
-                let rows = task * ROWS_A_TASK..self.entries.len().min((task + 1) * ROWS_A_TASK);
-                rows.fold(E::ZERO, |sum, row| sum + at_row(row))
-            },
-            |sum, more| sum + more,
-        )
+        // Each column's constants against the rows' weights, then the columns against theirs. Most constants are
+        // zero or one, which cost no product. On the caller's thread: a verifier evaluates the table, and has no
+        // pool.
+        let mut sums = [E::ZERO; 1 + FIELDS];
+        for ((entry, &id), &weight) in self.entries.iter().zip(&self.ids).zip(&rows) {
+            for (sum, constant) in sums.iter_mut().zip(std::iter::once(id).chain(entry.fields)) {
+                match constant.0 {
+                    0 => {}
+                    1 => *sum += weight,
+                    _ => *sum += weight * constant,
+                }
+            }
+        }
+        (sums.iter().zip(&columns)).fold(E::ZERO, |value, (&sum, &column)| value + sum * column)
     }
 
     /// The table's constants on the cube of its variables: the value at a column and a row is at the index whose
