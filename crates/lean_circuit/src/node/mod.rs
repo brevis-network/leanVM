@@ -1441,7 +1441,7 @@ type Shapes = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ChildSha
 const SHAPES_KEPT: usize = 32;
 
 /// What the native verifier reads of a child's proof: its parameters, its circuit, and the values it walked.
-type Native = (Vec<u64>, Circuit, verifier::circuit::CircuitRead);
+type Native = (Vec<u64>, Circuit, verifier::circuit::CircuitRead, [u8; 32]);
 
 /// The programs the node runs for a child of a kind: the constraints', the flushes', and what the flushes' holds
 /// past the flushes' leaves, with the scans and the numbers it reads.
@@ -1463,15 +1463,12 @@ impl Programs {
     }
 }
 
-/// A child of the node: a kind of circuit, and a proof of an instance of it.
+/// A child of the node: a proof of an instance of a kind the node takes, and what it states. Its public input is
+/// what its claims, its DA commitment and its claim on the table of kinds give, which the node works out.
 #[derive(Clone, Copy, Debug)]
 pub struct ChildProof<'a> {
-    /// The child's kind.
-    pub kind: &'a CircuitKind,
-    /// The IV the child's transcript starts from: the kind's.
+    /// The IV the child's transcript starts from: its kind's, by which the node knows the kind.
     pub iv: verifier::Digest,
-    /// The child's public input.
-    pub public_input: [u8; 32],
     /// The child's proof, which leads with its parameters.
     pub proof: &'a [u8],
     /// The claims the child states, a list a scheme, as its statement hashes them.
@@ -1856,41 +1853,51 @@ impl Node {
         }
     }
 
-    /// Whether a child's public input is the one its claims, its DA commitment and its claim on the table of kinds
-    /// give: a child of the node's kind states such a claim, at a point of the table's, and no other does.
+    /// The public input a child's claims, its DA commitment and its claim on the table of kinds give. None if the
+    /// child is not given as its kind's are: a child of the node's kind states a claim on the table, at a point of
+    /// the table's, and no other does.
     ///
     /// # Panics
     ///
     /// If the child is of no kind the node takes.
-    fn states(&self, child: &ChildProof) -> bool {
+    fn stated(&self, child: &ChildProof) -> Option<[u8; 32]> {
         let lead = match (self.number(child) == 0, child.deferred) {
             (true, Some((point, value))) if point.len() == self.kinds.variables() => {
                 node_tag(self.iv.words(), point, value)
             }
             (false, None) => statement_seed(),
-            _ => return false,
+            _ => return None,
         };
         let da = verifier::Digest(verifier::da::digest(child.da)).words();
-        statement_under(lead, child.claims.map(list_digest), da) == child.public_input
+        Some(statement_under(lead, child.claims.map(list_digest), da))
     }
 
-    /// Whether the node takes `child` as it is given: its public input is its claims', its claim on the table of
-    /// kinds holds, its proof verifies, and it is of a size the node walks. What [`Self::try_instance_stating`]
-    /// refuses a child for, without the rest of the instance.
+    /// The kind the node holds for a child's IV.
+    ///
+    /// # Panics
+    ///
+    /// If the child is of no kind the node takes.
+    fn held(&self, child: &ChildProof) -> &CircuitKind {
+        match self.number(child) {
+            0 => &self.kind,
+            other => &self.others[other - 1].0,
+        }
+    }
+
+    /// Whether the node takes `child` as it is given: its claim on the table of kinds holds, its proof verifies on
+    /// the public input its claims give, and it is of a size the node walks. What [`Self::instance`] refuses a
+    /// child for, without the rest of the instance.
     ///
     /// # Panics
     ///
     /// If the child is of no kind the node takes.
     pub fn takes(&self, child: &ChildProof) -> bool {
-        let kind = match self.number(child) {
-            0 => &self.kind,
-            other => &self.others[other - 1].0,
-        };
-        self.states(child)
-            && child
-                .deferred
-                .is_none_or(|(point, value)| self.kinds.value(point) == value)
-            && read_kind(kind, child.iv, &child.public_input, child.proof).is_ok_and(|(_, circuit, _)| walked(&circuit))
+        let holds = (child.deferred).is_none_or(|(point, value)| self.kinds.value(point) == value);
+        holds
+            && self.stated(child).is_some_and(|public| {
+                read_kind(self.held(child), child.iv, &public, child.proof)
+                    .is_ok_and(|(_, circuit, _)| walked(&circuit))
+            })
     }
 
     /// The number of a child's kind among the node's: its own is the first.
@@ -1909,47 +1916,21 @@ impl Node {
     }
 
     /// The node's instance on its children, a row of the child table each: the walk of each child's proof. It
-    /// states every claim its children state, and the DA commitment of the first child that states one.
-    ///
-    /// # Panics
-    ///
-    /// If a child's proof fails a check the walk makes, or is cut short, or there is no child.
-    pub fn instance(&self, children: &[ChildProof]) -> NodeInstance {
-        let da = children.iter().position(|child| child.da.is_some());
-        self.instance_stating(children, None, da)
-    }
-
-    /// The node's instance on its children, stating the claims `stated`: a list a scheme, in the order of the
-    /// claims' bytes with each claim once. With no `stated` it states every claim its children state. It states the
-    /// DA commitment of child `da_child`, or none.
-    ///
-    /// # Panics
-    ///
-    /// As [`Self::instance`]; if a list of `stated` is out of order, has a claim twice or has a claim no child
-    /// states; or if there is no child `da_child`, or it states no DA commitment.
-    pub fn instance_stating(
-        &self,
-        children: &[ChildProof],
-        stated: Option<[&[[u64; CLAIM_LANES]]; 2]>,
-        da_child: Option<usize>,
-    ) -> NodeInstance {
-        self.try_instance_stating(children, stated, da_child)
-            .unwrap_or_else(|child| panic!("child {child} is what it is given as, and its proof verifies"))
-    }
-
-    /// [`Self::instance_stating`], or the first child that is not what it is given as: whose claims, DA commitment
-    /// and claim on the table of kinds do not give its public input, whose claim on the table does not hold, whose
-    /// proof does not verify, or whose proof is of a size no node walks, as a node's proof of no child is.
+    /// states the claims `stated`: a list a scheme, in the order of the claims' bytes with each claim once. With no
+    /// `stated` it states every claim its children state. It states the DA commitment of child `da_child`, or none.
     ///
     /// # Errors
     ///
-    /// The index of that child.
+    /// The index of the first child that is not what it is given as: whose claim on the table of kinds does not
+    /// hold, whose proof does not verify on the public input its claims, DA commitment and claim on the table give,
+    /// or whose proof is of a size no node walks, as a node's proof of no child is.
     ///
     /// # Panics
     ///
-    /// As [`Self::instance_stating`], but for such a child: if there is no child, a child is of a kind the node
-    /// does not take, or what the node is asked to state is not its children's.
-    pub fn try_instance_stating(
+    /// If there is no child, or a child is of a kind the node does not take. If a list of `stated` is out of order,
+    /// has a claim twice or has a claim no child states. If there is no child `da_child`, or it states no DA
+    /// commitment.
+    pub fn instance(
         &self,
         children: &[ChildProof],
         stated: Option<[&[[u64; CLAIM_LANES]]; 2]>,
@@ -1959,18 +1940,19 @@ impl Node {
         self.instance_over(children, stated, da_child)
     }
 
-    /// [`Self::try_instance_stating`], of any number of children. A node of no child states nothing, and its proof
-    /// verifies; no node takes that proof.
+    /// [`Self::instance`], of any number of children. A node of no child states nothing, and its proof verifies; no
+    /// node takes that proof.
     pub(crate) fn instance_over(
         &self,
         children: &[ChildProof],
         stated: Option<[&[[u64; CLAIM_LANES]]; 2]>,
         da_child: Option<usize>,
     ) -> Result<NodeInstance, usize> {
-        // Each child, before any costly work: of a kind the node takes, with the public input its claims give, and
-        // stating of the table of kinds what the table has. The node could not batch a claim that does not hold.
-        if let Some(z) = (0..children.len()).find(|&z| !self.states(&children[z])) {
-            return Err(z);
+        // Each child, before any costly work: of a kind the node takes, given as that kind's are, and stating of the
+        // table of kinds what the table has. The node could not batch a claim that does not hold.
+        let mut publics = Vec::with_capacity(children.len());
+        for (z, child) in children.iter().enumerate() {
+            publics.push(self.stated(child).ok_or(z)?);
         }
         let own: Vec<usize> = (0..children.len())
             .filter(|&z| self.number(&children[z]) == 0)
@@ -2022,16 +2004,12 @@ impl Node {
         // each starts, one after another if a walk added what the node did not expect.
         let read = parallel::map_collect(children.len(), |z| {
             let child = &children[z];
-            // Under the kind the node holds for the child's IV, whatever the child was given with.
-            let kind = match self.number(child) {
-                0 => &self.kind,
-                other => &self.others[other - 1].0,
-            };
-            read_kind(kind, child.iv, &child.public_input, child.proof)
+            read_kind(self.held(child), child.iv, &publics[z], child.proof)
         });
         let mut natives: Vec<Native> = Vec::with_capacity(children.len());
         for (z, native) in read.into_iter().enumerate() {
-            natives.push(native.ok().filter(|(_, circuit, _)| walked(circuit)).ok_or(z)?);
+            let (params, circuit, read) = native.ok().filter(|(_, circuit, _)| walked(circuit)).ok_or(z)?;
+            natives.push((params, circuit, read, publics[z]));
         }
         let (mut trace, carried) = (self.walks(children, &natives, true))
             .or_else(|| self.walks(children, &natives, false))
@@ -2146,7 +2124,7 @@ impl Node {
             (trace, carried)
         };
         let shapes: Vec<ChildShape> = (children.iter().zip(natives))
-            .map(|(child, (params, _, read))| {
+            .map(|(child, (params, _, read, _))| {
                 // The rate is the scalar past the parameters.
                 let rate = read.scalars.get(params.len()).copied().unwrap_or_default();
                 (child.iv.0, params.clone(), rate, child.claims.map(<[_]>::len))
@@ -2414,9 +2392,9 @@ impl Node {
         let (tr, grind) = (&self.tr, &self.grind);
         let c = &self.child;
         let iv = child.iv.words();
-        let public = verifier::Digest(child.public_input).words();
         // The native verifier first: the child's proof verifies, and what it read is what the rows hold.
-        let (params, circuit, read) = native;
+        let (params, circuit, read, public_input) = native;
+        let public = verifier::Digest(*public_input).words();
         let layout = CircuitLayout::new(circuit).expect("a verified circuit has a layout");
         let (stack_log, depth) = (layout.stack_log, bus_depth(circuit));
         // The program past the flushes' leaves, which reads the child's kind alone: the structure columns at the
@@ -2658,7 +2636,7 @@ impl Node {
             .map(|(t, table)| TableShape {
                 rows: table.rows,
                 log_height: table.log_height,
-                least: child.kind.tables[t].min_log_height,
+                least: self.held(child).tables[t].min_log_height,
                 keccak: t == keccak_table,
             })
             .collect();
@@ -3050,7 +3028,7 @@ impl Node {
         }
         // What the table sumcheck starts from: what the tables owe the trees, under `xi`'s powers from the number of
         // the child's constraints on.
-        let words = circuit.public_tuple(&child.public_input).map(E::from);
+        let words = circuit.public_tuple(public_input).map(E::from);
         let mut fingerprint = beta + weight_first * words[0];
         for j in 0..4 {
             let (_, reads, weight) = specials.read(1 + j);
@@ -5425,16 +5403,14 @@ mod tests {
             "it states nothing"
         );
         let child = ChildProof {
-            kind: &node.kind,
             iv: node.kind.iv(),
-            public_input: empty.public,
             proof: &proof,
             claims: [&[], &[]],
             deferred: Some(deferred),
             da: None,
         };
         assert!(!node.takes(&child));
-        assert_eq!(node.try_instance_stating(&[child], None, None).err(), Some(0));
+        assert_eq!(node.instance(&[child], None, None).err(), Some(0));
     }
 
     /// A walk that adds something else than its shape's did: the children are walked again, one after another.
@@ -5447,9 +5423,7 @@ mod tests {
         let (proof, _) = crate::prove_kind(iv, &[2], &xmss.circuit, &witness, &public, 2).expect("the leaf proves");
         let claims = XmssCircuit::claims(&signers);
         let child = ChildProof {
-            kind: &xmss.kind,
             iv,
-            public_input: public,
             proof: &proof,
             claims: [&claims, &[]],
             deferred: None,
@@ -5463,7 +5437,6 @@ mod tests {
         let (other_proof, _) =
             crate::prove_kind(iv, &[1], &one.circuit, &witness, &other_public, 2).expect("the leaf proves");
         let other = ChildProof {
-            public_input: other_public,
             proof: &other_proof,
             claims: [&claims[..1], &[]],
             ..child
@@ -5471,12 +5444,12 @@ mod tests {
         for children in [[child, other], [other, child]] {
             node.forget();
             assert!(
-                node.walks(&children, &natives_of(&children), true).is_some(),
+                node.walks(&children, &natives_of(&node, &children), true).is_some(),
                 "walks side by side, of shapes sized first"
             );
         }
         node.forget();
-        let first = node.instance(&[child, child]);
+        let first = node.instance(&[child, child], None, None).expect("two leaves");
         // What the node remembers of the shape, made wrong: the walks side by side start at the wrong rows.
         for added in node.shapes.lock().expect("the shapes").values_mut() {
             let mut wrong = (**added).clone();
@@ -5484,20 +5457,23 @@ mod tests {
             *added = std::sync::Arc::new(wrong);
         }
         assert!(
-            node.walks(&[child, child], &natives_of(&[child, child]), true)
+            node.walks(&[child, child], &natives_of(&node, &[child, child]), true)
                 .is_none(),
             "walks side by side from the wrong rows"
         );
-        let again = node.instance(&[child, child]);
+        let again = node.instance(&[child, child], None, None).expect("two leaves");
         assert_eq!((again.public, &again.params), (first.public, &first.params));
         crate::check(&again.circuit, &again.witness, &again.public).expect("walked again, one after another");
     }
 
     /// The native verifier on each child.
-    fn natives_of(children: &[ChildProof]) -> Vec<Native> {
+    fn natives_of(node: &Node, children: &[ChildProof]) -> Vec<Native> {
         (children.iter())
             .map(|child| {
-                read_kind(child.kind, child.iv, &child.public_input, child.proof).expect("the child's proof verifies")
+                let public = node.stated(child).expect("a leaf's claims");
+                let (params, circuit, read) =
+                    read_kind(node.held(child), child.iv, &public, child.proof).expect("the child's proof verifies");
+                (params, circuit, read, public)
             })
             .collect()
     }

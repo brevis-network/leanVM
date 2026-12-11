@@ -254,7 +254,6 @@ fn sorted<K: Ord + Copy, S>(raw: &mut Vec<(K, [u8; 32], S)>) {
 /// A leaf's proof, and what the node needs of it.
 struct Leaf {
     kind: usize,
-    public: [u8; 32],
     proof: Vec<u8>,
     claims: [Vec<[u64; CLAIM_LANES]>; 2],
     da: Option<[u8; 32]>,
@@ -366,34 +365,24 @@ pub fn aggregate(
         return Err(AggregateError::InvalidInput("nothing to publish"));
     }
 
-    // The children, each with the public input its claims give: a protocol circuit's proof, of claims that circuit
-    // states, or the node's. Where leaves are to be proved first, a child the node would refuse is refused here,
-    // before that work.
+    // The children: a protocol circuit's proof, or the node's with the claim it states on the table of kinds. Where
+    // leaves are to be proved first, a child the node would refuse is refused here, before that work.
     let node_iv = node.kind.iv();
-    let mut given: Vec<ChildProof> = Vec::with_capacity(children.len());
-    for ((claims, proof), [xmss, sphincs]) in children.iter().zip(&of_children) {
-        let (kind, iv, public_input, deferred) = match &proof.of {
-            Of::Node { point, value } => {
-                let deferred = (&point[..], *value);
-                let public = node.public_input([xmss, sphincs], claims.da_commitment, deferred);
-                (&node.kind, node_iv, public, Some(deferred))
+    let given: Vec<ChildProof> = (children.iter().zip(&of_children))
+        .map(|((claims, proof), [xmss, sphincs])| {
+            let (iv, deferred) = match &proof.of {
+                Of::Node { point, value } => (node_iv, Some((&point[..], *value))),
+                Of::Leaf(kind) => (ivs[*kind], None),
+            };
+            ChildProof {
+                iv,
+                proof: &proof.proof,
+                claims: [xmss, sphincs],
+                deferred,
+                da: claims.da_commitment,
             }
-            Of::Leaf(kind) => {
-                let public =
-                    leaf_statement(*kind, [xmss, sphincs], claims.da_commitment).ok_or(AggregateError::InvalidChild)?;
-                (&kinds[*kind], ivs[*kind], public, None)
-            }
-        };
-        given.push(ChildProof {
-            kind,
-            iv,
-            public_input,
-            proof: &proof.proof,
-            claims: [xmss, sphincs],
-            deferred,
-            da: claims.da_commitment,
-        });
-    }
+        })
+        .collect();
     if first_child > 0 {
         let taken = parallel::map_collect(given.len(), |child| node.takes(&given[child]));
         if !taken.into_iter().all(|taken| taken) {
@@ -436,7 +425,6 @@ pub fn aggregate(
             prove_kind(ivs[0], &params, &circuit.circuit, &witness, &public, leaf_log_inv_rate).map_err(failed)?;
         leaves.push(Leaf {
             kind: 0,
-            public,
             proof,
             claims: [raw[0].clone(), Vec::new()],
             da: None,
@@ -450,7 +438,6 @@ pub fn aggregate(
             prove_kind(ivs[1], &params, &circuit.circuit, &witness, &public, leaf_log_inv_rate).map_err(failed)?;
         leaves.push(Leaf {
             kind: 1,
-            public,
             proof,
             claims: [Vec::new(), raw[1].clone()],
             da: None,
@@ -470,7 +457,6 @@ pub fn aggregate(
         .map_err(failed)?;
         leaves.push(Leaf {
             kind: 2,
-            public,
             proof,
             claims: [Vec::new(), Vec::new()],
             da: Some(matrix.commitment()),
@@ -489,9 +475,7 @@ pub fn aggregate(
     // The node over the leaves and the children.
     let all: Vec<ChildProof> = (leaves.iter())
         .map(|leaf| ChildProof {
-            kind: &kinds[leaf.kind],
             iv: ivs[leaf.kind],
-            public_input: leaf.public,
             proof: &leaf.proof,
             claims: [&leaf.claims[0], &leaf.claims[1]],
             deferred: None,
@@ -500,7 +484,7 @@ pub fn aggregate(
         .chain(given)
         .collect();
     // A leaf this call proved is no child a caller gave: one the node refuses is the prover's failure.
-    let instance = (node.try_instance_stating(&all, Some([&stated[0], &stated[1]]), da)).map_err(|refused| {
+    let instance = (node.instance(&all, Some([&stated[0], &stated[1]]), da)).map_err(|refused| {
         if refused < leaves.len() {
             AggregateError::ProvingFailed
         } else {

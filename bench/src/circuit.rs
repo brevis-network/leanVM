@@ -328,7 +328,6 @@ pub struct Children {
 
 /// What a node needs of a proof it takes as a child.
 struct Proved {
-    public: [u8; 32],
     proof: Vec<u8>,
     claims: [Vec<[u64; 8]>; 2],
     deferred: Option<(Vec<verifier::E>, verifier::E)>,
@@ -367,22 +366,15 @@ pub fn run_node(children: &Children, log_inv_rate: usize, plan: Plan) {
             )
             .expect("the leaf proves");
             Proved {
-                public,
                 proof,
                 claims: [XmssCircuit::claims(&signers), Vec::new()],
                 deferred: None,
             }
         })
         .collect();
-    fn child_of<'a>(
-        kind: &'a verifier::circuit::CircuitKind,
-        iv: verifier::Digest,
-        proved: &'a Proved,
-    ) -> ChildProof<'a> {
+    fn child_of(iv: verifier::Digest, proved: &Proved) -> ChildProof<'_> {
         ChildProof {
-            kind,
             iv,
-            public_input: proved.public,
             proof: &proved.proof,
             claims: [&proved.claims[0], &proved.claims[1]],
             deferred: (proved.deferred.as_ref()).map(|(point, value)| (&point[..], *value)),
@@ -398,7 +390,9 @@ pub fn run_node(children: &Children, log_inv_rate: usize, plan: Plan) {
     let nodes: Vec<Proved> = if over_node {
         (leaves.iter())
             .map(|leaf| {
-                let below = node.instance(&[child_of(&leaf_kind, leaf_iv, leaf)]);
+                let below = node
+                    .instance(&[child_of(leaf_iv, leaf)], None, None)
+                    .expect("children the node takes");
                 let (proof, _) = lean_circuit::prove_kind(
                     node_iv,
                     &below.params,
@@ -409,7 +403,6 @@ pub fn run_node(children: &Children, log_inv_rate: usize, plan: Plan) {
                 )
                 .expect("the node proves");
                 Proved {
-                    public: below.public,
                     proof,
                     claims: below.claims,
                     deferred: Some(below.deferred),
@@ -425,9 +418,9 @@ pub fn run_node(children: &Children, log_inv_rate: usize, plan: Plan) {
         .map(|i| {
             let which = if distinct { i } else { 0 };
             if over_node {
-                child_of(&node.kind, node_iv, &nodes[which])
+                child_of(node_iv, &nodes[which])
             } else {
-                child_of(&leaf_kind, leaf_iv, &leaves[which])
+                child_of(leaf_iv, &leaves[which])
             }
         })
         .collect();
@@ -438,7 +431,7 @@ pub fn run_node(children: &Children, log_inv_rate: usize, plan: Plan) {
             node.forget();
         }
         let started = std::time::Instant::now();
-        let instance = node.instance(&children);
+        let instance = node.instance(&children, None, None).expect("children the node takes");
         let witness_time = started.elapsed();
         let (proof, stats) = lean_circuit::prove_kind(
             node_iv,
