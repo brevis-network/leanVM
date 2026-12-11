@@ -10,7 +10,7 @@
 //! circuits', [`set_low_memory`] does nothing, and an invalid signature or child is an error before any proving.
 //! An aggregate is then a proof of one of four circuits, each with a fixed key: of a protocol circuit, where it
 //! aggregates one kind of raw input alone and states every claim of it, or of the node that verifies those and its
-//! own.
+//! own. `circuit_backend` goes before `experimental_prover`: with both, the circuits prove, on the stable prover.
 //!
 //! Example: [`crates/lean_vm/tests/api.rs`](https://github.com/leanEthereum/leanVM/blob/main/crates/lean_vm/tests/api.rs).
 
@@ -22,6 +22,9 @@ use aggregation as _;
 #[cfg(not(feature = "circuit_backend"))]
 pub use aggregation::{AggregateError, AggregateProof, MAX_RECURSIONS, PROTOCOL_VERSION};
 pub use claims::{AggregateClaims, LeanSphincsClaim, LeanXmssClaim, OutputClaims};
+// With both features the circuits prove, and leave the experimental prover unused.
+#[cfg(all(feature = "circuit_backend", feature = "experimental_prover"))]
+use experimental_dispatch as _;
 #[cfg(not(feature = "circuit_backend"))]
 use isa::Prover;
 #[cfg(feature = "circuit_backend")]

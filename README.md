@@ -185,9 +185,13 @@ Fibonacci (in the exponent, i.e. modulo 2^64 - 1), N = 2,000,000
 
 `crates/lean_circuit` proves the same statements without the VM: each program is a fixed circuit, a few fixed-function tables whose wires are tuples on the bus, proved by the same proof system and checked by `verifier::circuit`. The prover then commits the computation alone, without the VM's memory, bytecode and instruction rows. A recursion circuit, the node, verifies child proofs in-circuit: the protocol circuits' and its own, of any size and at any rate, under one key.
 
+With `crates/lean_vm`'s feature `circuit_backend`, off by default, leanVM's `aggregate` proves on the circuits: an aggregate is then a proof of a protocol circuit, or of the node over such proofs and its own.
+
 ```bash
 cargo leanvm-bench --prover stable --log-inv-rate 2 circuit --xmss 1400
 cargo leanvm-bench --prover stable circuit-recursion --n 2 --xmss-per-leaf 1400 --leaf-log-inv-rate 2
+cargo leanvm-bench --prover stable circuit-aggregate --n 2 --xmss-per-child 1400 --child-log-inv-rate 2    # `aggregate` on the circuits, over two aggregates
+cargo test --release -p lean_vm --features circuit_backend    # leanVM's interface test, on the circuits
 bench/compare.py    # against leanVM's main, on the same inputs
 ```
 
