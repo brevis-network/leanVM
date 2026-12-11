@@ -1,9 +1,11 @@
 //! leanVM's aggregation interface over the circuits: raw signatures and blobs are proved by the protocol circuits,
-//! and every aggregate is a proof of the one node that verifies them and its own proofs.
+//! and what they prove is merged by the one node that verifies their proofs and its own.
 //!
 //! An aggregation with raw leanXMSS signatures proves a leanXMSS leaf of them, one with raw leanSPHINCS signatures a
-//! leanSPHINCS leaf, one with blobs a leanDA leaf; then a node verifies those leaves and the children it was given,
-//! and states the claims asked for. So a caller sees one kind of proof and one key, whatever went in.
+//! leanSPHINCS leaf, one with blobs a leanDA leaf. One such input alone, with every claim of it to state, is that
+//! leaf's proof. Anything else is a proof of the node, which verifies the leaves the call proved and the children it
+//! was given, a leaf's proof or the node's, and states the claims asked for. So an aggregate is a proof of one of
+//! four circuits, each with a key that reads no size and no input; the node's key holds the other three.
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -16,7 +18,7 @@ use verifier::{Digest, E};
 pub use verifier::{MAX_LOG_INV_RATE, MIN_LOG_INV_RATE};
 
 use crate::node::{ChildProof, Node};
-use crate::programs::common::{CLAIM_LANES, claim_lanes};
+use crate::programs::common::{CLAIM_LANES, claim_lanes, empty_list_digest, list_digest, native_statement};
 use crate::programs::da::DaCircuit;
 use crate::programs::sphincs::SphincsCircuit;
 use crate::programs::xmss::XmssCircuit;
@@ -29,8 +31,8 @@ pub const MAX_RECURSIONS: usize = 16;
 /// every version the virtual machine's aggregation has or will have: a proof of one is none of the other's.
 pub const PROTOCOL_VERSION: u32 = (1 << 31) | 1;
 
-/// The rate the protocol circuits' proofs are made at, the one an aggregation is fastest at: a proof of theirs
-/// never leaves it.
+/// The rate a protocol circuit's proof is made at where a node of the same call verifies it, the one such a call is
+/// fastest at: that proof never leaves the call.
 const LEAF_LOG_INV_RATE: usize = 1;
 
 /// Why [`aggregate`] made no proof.
@@ -91,56 +93,127 @@ pub fn setup(threads: usize) {
     backend();
 }
 
-/// An aggregate's proof: the node's, and the claim it states on its table of kinds, which [`Self::verify`] checks.
+/// The circuit an aggregate's proof is of: a protocol circuit, by its number among the node's leaves, or the node,
+/// with the claim the proof states on the node's table of kinds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Of {
+    Leaf(usize),
+    Node { point: Vec<E>, value: E },
+}
+
+/// The byte a node's proof leads its bytes with; a leaf's leads with its number.
+const NODE: u8 = 3;
+
+/// An aggregate's proof: a protocol circuit's, of one raw input alone, or the node's, with the claim it states on
+/// its table of kinds, which [`Self::verify`] checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AggregateProof {
-    point: Vec<E>,
-    value: E,
+    of: Of,
     proof: Vec<u8>,
 }
 
 impl AggregateProof {
-    /// The bytes of the proof: the deferred claim's point and value, then the node's proof.
+    /// The bytes of the proof: the circuit it is of, a node's deferred claim's point and value, then the proof.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 * (self.point.len() + 1) + self.proof.len());
-        for scalar in self.point.iter().chain([&self.value]) {
-            out.extend(scalar.c0.to_le_bytes());
-            out.extend(scalar.c1.to_le_bytes());
+        let mut out = Vec::with_capacity(1 + self.proof.len());
+        match &self.of {
+            Of::Leaf(kind) => out.push(*kind as u8),
+            Of::Node { point, value } => {
+                out.push(NODE);
+                for scalar in point.iter().chain([value]) {
+                    out.extend(scalar.c0.to_le_bytes());
+                    out.extend(scalar.c1.to_le_bytes());
+                }
+            }
         }
         out.extend(&self.proof);
         out
     }
 
-    /// Split the bytes into the deferred claim and the proof, `None` if they are shorter than the claim. This does
-    /// not verify: call [`Self::verify`].
+    /// Split the bytes into the circuit, a node's deferred claim and the proof: `None` if they name no circuit or
+    /// are shorter than the claim. This does not verify: call [`Self::verify`].
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (&circuit, rest) = bytes.split_first()?;
+        if circuit < NODE {
+            return Some(Self {
+                of: Of::Leaf(usize::from(circuit)),
+                proof: rest.to_vec(),
+            });
+        }
+        if circuit != NODE {
+            return None;
+        }
         let scalars = backend().node.deferred_variables() + 1;
-        let (claim, proof) = bytes.split_at_checked(16 * scalars)?;
-        let mut scalars: Vec<E> = (claim.as_chunks::<16>().0.iter())
+        let (claim, proof) = rest.split_at_checked(16 * scalars)?;
+        let mut point: Vec<E> = (claim.as_chunks::<16>().0.iter())
             .map(|bytes| {
                 let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"));
                 E::new(word(0), word(8))
             })
             .collect();
-        let value = scalars.pop()?;
+        let value = point.pop()?;
         Some(Self {
-            point: scalars,
-            value,
+            of: Of::Node { point, value },
             proof: proof.to_vec(),
         })
     }
 
-    /// Whether this proves `claims`: the lists are strictly sorted, the node's proof is valid on them and on the DA
-    /// commitment, and the deferred claim holds.
+    /// Whether this proves `claims`: the lists are strictly sorted and the proof is valid on them and on the DA
+    /// commitment. A protocol circuit's proof proves claims of its scheme alone, or a matrix alone; a node's proves
+    /// any, and the claim it states on its table of kinds holds.
     pub fn verify(&self, claims: &AggregateClaims) -> bool {
         if !is_sorted(claims) {
             return false;
         }
         let [xmss, sphincs] = lanes_of(claims);
-        let deferred = (&self.point[..], self.value);
-        (backend().node)
-            .verify([&xmss, &sphincs], claims.da_commitment, deferred, &self.proof)
-            .is_ok()
+        let Backend { node, kinds, ivs } = backend();
+        match &self.of {
+            Of::Node { point, value } => node
+                .verify(
+                    [&xmss, &sphincs],
+                    claims.da_commitment,
+                    (&point[..], *value),
+                    &self.proof,
+                )
+                .is_ok(),
+            Of::Leaf(kind) => leaf_statement(*kind, [&xmss, &sphincs], claims.da_commitment).is_some_and(|public| {
+                verifier::circuit::verify_kind(&kinds[*kind], ivs[*kind], &public, &self.proof).is_ok()
+            }),
+        }
+    }
+}
+
+/// The public input of protocol circuit `kind`'s proof of these claims: a signature circuit's states claims of its
+/// scheme, one at least, and nothing else; the leanDA circuit's a matrix and no claim. `None` for other claims.
+fn leaf_statement(kind: usize, [xmss, sphincs]: [&[[u64; CLAIM_LANES]]; 2], da: Option<[u8; 32]>) -> Option<[u8; 32]> {
+    let empty = empty_list_digest();
+    match (kind, xmss.is_empty(), sphincs.is_empty(), da) {
+        (0, false, true, None) => Some(native_statement([list_digest(xmss), empty], [0; 4])),
+        (1, true, false, None) => Some(native_statement([empty, list_digest(sphincs)], [0; 4])),
+        (2, true, true, Some(_)) => Some(native_statement(
+            [empty, empty],
+            Digest(verifier::da::digest(da)).words(),
+        )),
+        _ => None,
+    }
+}
+
+/// The claims of two lists of lanes and a DA commitment.
+fn claims_of([xmss, sphincs]: &[Vec<[u64; CLAIM_LANES]>; 2], da_commitment: Option<[u8; 32]>) -> AggregateClaims {
+    AggregateClaims {
+        lean_xmss: (xmss.iter())
+            .map(|claim| {
+                let (pk, message) = claim_of(claim);
+                (LeanXmssPublicKey::from_bytes(&pk), message)
+            })
+            .collect(),
+        lean_sphincs: (sphincs.iter())
+            .map(|claim| {
+                let (pk, message) = claim_of(claim);
+                (LeanSphincsPublicKey::from_bytes(&pk), message)
+            })
+            .collect(),
+        da_commitment,
     }
 }
 
@@ -293,25 +366,34 @@ pub fn aggregate(
         return Err(AggregateError::InvalidInput("nothing to publish"));
     }
 
-    // The children, each with the public input its claims give. Where leaves are to be proved first, a child the
-    // node would refuse is refused here, before that work.
+    // The children, each with the public input its claims give: a protocol circuit's proof, of claims that circuit
+    // states, or the node's. Where leaves are to be proved first, a child the node would refuse is refused here,
+    // before that work.
     let node_iv = node.kind.iv();
-    let publics: Vec<[u8; 32]> = (children.iter().zip(&of_children))
-        .map(|((claims, proof), [xmss, sphincs])| {
-            node.public_input([xmss, sphincs], claims.da_commitment, (&proof.point, proof.value))
-        })
-        .collect();
-    let given: Vec<ChildProof> = (children.iter().zip(&of_children).zip(&publics))
-        .map(|(((claims, proof), [xmss, sphincs]), &public_input)| ChildProof {
-            kind: &node.kind,
-            iv: node_iv,
+    let mut given: Vec<ChildProof> = Vec::with_capacity(children.len());
+    for ((claims, proof), [xmss, sphincs]) in children.iter().zip(&of_children) {
+        let (kind, iv, public_input, deferred) = match &proof.of {
+            Of::Node { point, value } => {
+                let deferred = (&point[..], *value);
+                let public = node.public_input([xmss, sphincs], claims.da_commitment, deferred);
+                (&node.kind, node_iv, public, Some(deferred))
+            }
+            Of::Leaf(kind) => {
+                let public =
+                    leaf_statement(*kind, [xmss, sphincs], claims.da_commitment).ok_or(AggregateError::InvalidChild)?;
+                (&kinds[*kind], ivs[*kind], public, None)
+            }
+        };
+        given.push(ChildProof {
+            kind,
+            iv,
             public_input,
             proof: &proof.proof,
             claims: [xmss, sphincs],
-            deferred: Some((&proof.point, proof.value)),
+            deferred,
             da: claims.da_commitment,
-        })
-        .collect();
+        });
+    }
     if first_child > 0 {
         let taken = parallel::map_collect(given.len(), |child| node.takes(&given[child]));
         if !taken.into_iter().all(|taken| taken) {
@@ -338,6 +420,11 @@ pub fn aggregate(
         return Err(AggregateError::InvalidSignature);
     }
 
+    // One raw input alone, with every claim of it to state, is its leaf's proof, at the rate asked for. Otherwise
+    // the leaves' proofs stay in the call, at the rate of their own.
+    let alone = children.is_empty() && first_child == 1 && asked.as_ref().is_none_or(|asked| *asked == covered);
+    let leaf_log_inv_rate = if alone { log_inv_rate } else { LEAF_LOG_INV_RATE };
+
     // The leaves: a protocol circuit's proof for each raw input.
     let failed = |_| AggregateError::ProvingFailed;
     let mut leaves: Vec<Leaf> = Vec::new();
@@ -346,7 +433,7 @@ pub fn aggregate(
         let (witness, public) = circuit.witness(&raw_lean_xmss);
         let params = [raw_lean_xmss.len() as u64];
         let (proof, _) =
-            prove_kind(ivs[0], &params, &circuit.circuit, &witness, &public, LEAF_LOG_INV_RATE).map_err(failed)?;
+            prove_kind(ivs[0], &params, &circuit.circuit, &witness, &public, leaf_log_inv_rate).map_err(failed)?;
         leaves.push(Leaf {
             kind: 0,
             public,
@@ -360,7 +447,7 @@ pub fn aggregate(
         let (witness, public) = circuit.witness(&raw_lean_sphincs);
         let params = [raw_lean_sphincs.len() as u64];
         let (proof, _) =
-            prove_kind(ivs[1], &params, &circuit.circuit, &witness, &public, LEAF_LOG_INV_RATE).map_err(failed)?;
+            prove_kind(ivs[1], &params, &circuit.circuit, &witness, &public, leaf_log_inv_rate).map_err(failed)?;
         leaves.push(Leaf {
             kind: 1,
             public,
@@ -378,7 +465,7 @@ pub fn aggregate(
             &circuit.circuit,
             &witness,
             &public,
-            LEAF_LOG_INV_RATE,
+            leaf_log_inv_rate,
         )
         .map_err(failed)?;
         leaves.push(Leaf {
@@ -388,6 +475,15 @@ pub fn aggregate(
             claims: [Vec::new(), Vec::new()],
             da: Some(matrix.commitment()),
         });
+    }
+
+    if alone {
+        let leaf = leaves.pop().expect("the one leaf");
+        let proof = AggregateProof {
+            of: Of::Leaf(leaf.kind),
+            proof: leaf.proof,
+        };
+        return Ok((claims_of(&covered, leaf.da), proof));
     }
 
     // The node over the leaves and the children.
@@ -420,21 +516,11 @@ pub fn aggregate(
         log_inv_rate,
     )
     .map_err(failed)?;
-    let claims = AggregateClaims {
-        lean_xmss: (instance.claims[0].iter())
-            .map(|claim| {
-                let (pk, message) = claim_of(claim);
-                (LeanXmssPublicKey::from_bytes(&pk), message)
-            })
-            .collect(),
-        lean_sphincs: (instance.claims[1].iter())
-            .map(|claim| {
-                let (pk, message) = claim_of(claim);
-                (LeanSphincsPublicKey::from_bytes(&pk), message)
-            })
-            .collect(),
-        da_commitment: instance.da,
-    };
+    let claims = claims_of(&instance.claims, instance.da);
     let (point, value) = instance.deferred;
-    Ok((claims, AggregateProof { point, value, proof }))
+    let proof = AggregateProof {
+        of: Of::Node { point, value },
+        proof,
+    };
+    Ok((claims, proof))
 }

@@ -516,6 +516,9 @@ pub struct ApiInputs {
     pub blobs_per_child: usize,
     /// The rate the children are aggregated at.
     pub child_log_inv_rate: usize,
+    /// Whether each child is an aggregate over the aggregate of its raw inputs: the node's proof, where the
+    /// aggregate of raw inputs alone is a protocol circuit's.
+    pub over_aggregates: bool,
     /// The raw inputs of the call that is timed.
     pub xmss: usize,
     pub sphincs: usize,
@@ -523,8 +526,8 @@ pub struct ApiInputs {
 }
 
 /// leanVM's aggregation interface on the circuits (`lean_circuit::agg`): one `aggregate` call, timed whole, on
-/// the inputs the VM's `aggregate` and `recursion` take. A child is an aggregate, so a proof of the node; a raw
-/// input is a leaf proved inside the call, and the node over it.
+/// the inputs the VM's `aggregate` and `recursion` take. A child is the aggregate of its raw inputs, a protocol
+/// circuit's proof where they are of one kind, or with `over_aggregates` the node's proof over that.
 pub fn run_api(inputs: &ApiInputs, log_inv_rate: usize, plan: Plan) {
     use aggregation::OutputClaims;
     use lean_circuit::agg::{aggregate, setup};
@@ -542,7 +545,7 @@ pub fn run_api(inputs: &ApiInputs, log_inv_rate: usize, plan: Plan) {
     let children: Vec<_> = (0..inputs.n)
         .map(|k| {
             let blobs = matrix(inputs.blobs_per_child, k as u64);
-            aggregate(
+            let child = aggregate(
                 &[],
                 signers(k * per, (k + 1) * per),
                 vec![],
@@ -550,7 +553,20 @@ pub fn run_api(inputs: &ApiInputs, log_inv_rate: usize, plan: Plan) {
                 OutputClaims::All,
                 inputs.child_log_inv_rate,
             )
-            .expect("a child aggregates")
+            .expect("a child aggregates");
+            if inputs.over_aggregates {
+                aggregate(
+                    &[child],
+                    vec![],
+                    vec![],
+                    None,
+                    OutputClaims::All,
+                    inputs.child_log_inv_rate,
+                )
+                .expect("an aggregate over a child")
+            } else {
+                child
+            }
         })
         .collect();
     let raw_xmss = signers(inputs.n * per, inputs.n * per + inputs.xmss);
@@ -580,8 +596,15 @@ pub fn run_api(inputs: &ApiInputs, log_inv_rate: usize, plan: Plan) {
     let mut what = Vec::new();
     if inputs.n > 0 {
         what.push(format!(
-            "{} aggregates of {} leanXMSS signatures and {} blobs",
-            inputs.n, per, inputs.blobs_per_child
+            "{} {} of {} leanXMSS signatures and {} blobs",
+            inputs.n,
+            if inputs.over_aggregates {
+                "aggregates over aggregates"
+            } else {
+                "aggregates"
+            },
+            per,
+            inputs.blobs_per_child
         ));
     }
     for (count, unit) in [

@@ -255,8 +255,19 @@ fn requests_that_are_refused() {
         )),
         AggregateError::InvalidSignature
     );
-    // A child's proof cut short, and one whose claim on the node's table of kinds is another: no proof of either.
-    let bytes = proof.to_bytes();
+    // Bytes that are no proof's: none, a circuit there is none of, a node's shorter than the claim it leads with.
+    assert!(AggregateProof::from_bytes(&[]).is_none());
+    assert!(AggregateProof::from_bytes(&[9, 1, 2]).is_none(), "no such circuit");
+    // The node's proof over the leaf's, cut short, a byte longer, and with another claim on the node's table of
+    // kinds: no proof of the claims, and no child.
+    let (_, wrapped) = aggregate(&[(claims.clone(), proof.clone())], vec![], vec![], None, all, 2).unwrap();
+    assert!(wrapped.verify(&claims));
+    let bytes = wrapped.to_bytes();
+    assert_eq!(
+        (proof.to_bytes()[0], bytes[0]),
+        (0, 3),
+        "the leanXMSS circuit's proof, then the node's"
+    );
     assert!(
         AggregateProof::from_bytes(&bytes[..8]).is_none(),
         "shorter than the claim it leads with"
@@ -274,8 +285,7 @@ fn requests_that_are_refused() {
         "a byte past the proof"
     );
     let mut another = bytes.clone();
-    let value_at = bytes.len() - proof_len(&proof) - 16;
-    another[value_at] ^= 1;
+    another[claim_end(&bytes) - 16] ^= 1;
     let another = AggregateProof::from_bytes(&another).expect("the bytes of a proof");
     assert!(!another.verify(&claims));
     assert_eq!(
@@ -301,6 +311,23 @@ fn requests_that_are_refused() {
         )),
         AggregateError::InvalidChild
     );
+    // The leaf's proof cut short, and given as a proof of the other scheme's claims.
+    let leaf_bytes = proof.to_bytes();
+    let cut = AggregateProof::from_bytes(&leaf_bytes[..leaf_bytes.len() - 1]).expect("a proof's bytes, one short");
+    assert!(!cut.verify(&claims));
+    assert_eq!(
+        refused(aggregate(&[(claims.clone(), cut)], vec![], vec![], None, all, 2)),
+        AggregateError::InvalidChild
+    );
+    let as_sphincs = AggregateClaims {
+        lean_sphincs: vec![(lean_sphincs::LeanSphincsPublicKey::from_bytes(&pk.to_bytes()), MSG_0)],
+        ..AggregateClaims::default()
+    };
+    assert!(!proof.verify(&as_sphincs));
+    assert_eq!(
+        refused(aggregate(&[(as_sphincs, proof.clone())], vec![], vec![], None, all, 2)),
+        AggregateError::InvalidChild
+    );
     // A child given with claims its proof does not prove.
     let other = AggregateClaims {
         lean_xmss: vec![(pk, MSG_1)],
@@ -313,16 +340,86 @@ fn requests_that_are_refused() {
     );
 }
 
-/// The bytes of the node's proof in an aggregate's: what follows the claim it leads with.
-fn proof_len(proof: &AggregateProof) -> usize {
-    let bytes = proof.to_bytes();
-    // The claim is a point and a value, sixteen bytes a scalar; the point's length is the same for every proof, so
-    // two proofs' bytes differ in length by their node proofs' alone. Found here by decoding at every cut.
-    (0..bytes.len())
+/// Where the claim a node's proof leads its bytes with ends: the shortest of the bytes that still decode.
+fn claim_end(bytes: &[u8]) -> usize {
+    (1..bytes.len())
         .step_by(16)
         .find(|&cut| AggregateProof::from_bytes(&bytes[..cut]).is_some())
-        .map(|claim| bytes.len() - claim)
         .expect("a proof's bytes decode")
+}
+
+/// One raw input alone is its protocol circuit's proof, which verifies on its claims as it is; anything else is the
+/// node's, which takes those proofs as children.
+#[test]
+fn one_input_alone_is_its_circuits_proof() {
+    setup(0);
+    let secret_key = lean_xmss::LeanXmssExpandedSecretKey::pruned(&[6; lean_xmss::SECRET_KEY_LEN], 7..=9).unwrap();
+    let signed = |message: [u8; 32]| {
+        (
+            secret_key.public_key(),
+            message,
+            lean_xmss::sign(&secret_key, &message, 9),
+        )
+    };
+    let raw = || vec![signed(MSG_0), signed(MSG_1)];
+    let circuit = |proof: &AggregateProof| proof.to_bytes()[0];
+    // leanXMSS signatures alone.
+    let (claims, proof) = aggregate(&[], raw(), vec![], None, OutputClaims::All, 2).unwrap();
+    assert_eq!(circuit(&proof), 0, "the leanXMSS circuit's proof");
+    assert_eq!(claims.lean_xmss.len(), 2);
+    let received = AggregateProof::from_bytes(&proof.to_bytes()).unwrap();
+    assert!(received.verify(&claims));
+    let fewer = AggregateClaims {
+        lean_xmss: claims.lean_xmss[..1].to_vec(),
+        ..AggregateClaims::default()
+    };
+    assert!(!received.verify(&fewer), "the circuit's proof states every claim");
+    // Every claim asked for by name is the same proof; fewer claims are the node's.
+    let (_, whole) = aggregate(&[], raw(), vec![], None, OutputClaims::Only(&claims), 2).unwrap();
+    assert_eq!(circuit(&whole), 0);
+    let (narrow, narrowed) = aggregate(&[], raw(), vec![], None, OutputClaims::Only(&fewer), 2).unwrap();
+    assert_eq!((circuit(&narrowed), &narrow), (3, &fewer));
+    assert!(narrowed.verify(&fewer) && !narrowed.verify(&claims));
+    // leanSPHINCS signatures alone, and blobs alone.
+    let secret = [4; lean_sphincs::SECRET_KEY_LEN];
+    let sphincs_input = (
+        lean_sphincs::key_gen(&secret),
+        MSG_2,
+        lean_sphincs::sign(&secret, &MSG_2),
+    );
+    let (sphincs_claims, sphincs_proof) =
+        aggregate(&[], vec![], vec![sphincs_input], None, OutputClaims::All, 2).unwrap();
+    assert_eq!(circuit(&sphincs_proof), 1, "the leanSPHINCS circuit's proof");
+    assert!(sphincs_proof.verify(&sphincs_claims));
+    let blobs: Vec<lean_da::Blob> = vec![std::array::from_fn(|i| 5 * i as u128)];
+    let matrix = lean_da::BlobMatrix::build(&blobs).unwrap();
+    let (blob_claims, blob_proof) = aggregate(&[], vec![], vec![], Some(&matrix), OutputClaims::All, 2).unwrap();
+    assert_eq!(circuit(&blob_proof), 2, "the leanDA circuit's proof");
+    assert!(blob_proof.verify(&blob_claims));
+    // Two kinds of raw input in one call are the node's proof.
+    let (_, mixed) = aggregate(&[], raw(), vec![], Some(&matrix), OutputClaims::All, 2).unwrap();
+    assert_eq!(circuit(&mixed), 3);
+    // The node over the three circuits' proofs: it states what they state.
+    let children = [
+        (claims.clone(), proof),
+        (sphincs_claims.clone(), sphincs_proof),
+        (blob_claims.clone(), blob_proof),
+    ];
+    let (merged, of_all) = aggregate(&children, vec![], vec![], None, OutputClaims::All, 1).unwrap();
+    assert_eq!(circuit(&of_all), 3, "the node's proof");
+    assert_eq!(
+        (&merged.lean_xmss, &merged.lean_sphincs, merged.da_commitment),
+        (
+            &claims.lean_xmss,
+            &sphincs_claims.lean_sphincs,
+            blob_claims.da_commitment
+        )
+    );
+    assert!(of_all.verify(&merged));
+    // And the node over that node's proof.
+    let (again, above) = aggregate(&[(merged.clone(), of_all)], vec![], vec![], None, OutputClaims::All, 2).unwrap();
+    assert_eq!(again, merged);
+    assert!(above.verify(&again));
 }
 
 /// Each kind of input alone, raw signatures that repeat or that a child covers, and what a proof verifies on.

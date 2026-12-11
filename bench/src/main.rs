@@ -79,6 +79,7 @@ fn run<P: isa::Prover>(cli: Cli) {
             xmss_per_child,
             blobs_per_child,
             child_log_inv_rate,
+            over_aggregates,
         } => {
             assert_eq!(
                 P::NAME,
@@ -90,6 +91,7 @@ fn run<P: isa::Prover>(cli: Cli) {
                 xmss_per_child,
                 blobs_per_child,
                 child_log_inv_rate: child_log_inv_rate.unwrap_or(cli.log_inv_rate),
+                over_aggregates,
                 xmss,
                 sphincs,
                 blobs,
@@ -259,7 +261,7 @@ enum Command {
         cold: bool,
     },
     /// `aggregate` on the circuits: the signatures and blobs of `aggregate`, the children of `recursion`, or both,
-    /// in one call of leanVM's interface, every proof under the node's one key.
+    /// in one call of leanVM's interface.
     CircuitAggregate {
         /// leanXMSS signatures to aggregate, beside the children.
         #[arg(long, default_value = "0")]
@@ -293,6 +295,9 @@ enum Command {
             value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=4)
         )]
         child_log_inv_rate: Option<usize>,
+        /// Take as each child an aggregate over the aggregate of its raw inputs, in place of that one.
+        #[arg(long)]
+        over_aggregates: bool,
     },
     /// Prove and verify Fibonacci in the exponent (demo).
     Fibonacci {
