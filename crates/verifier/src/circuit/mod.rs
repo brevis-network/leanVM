@@ -298,6 +298,9 @@ impl Circuit {
                     return fail(at("a constraint of degree above two or past the columns"));
                 }
             }
+            // The column a committed gate is pinned by, where the table has padding rows: built once a table.
+            let padding = (table.rows != 1 << table.log_height)
+                .then(|| Column::Structure(padding_indicator(table.rows, table.log_height)));
             for flush in &table.flushes {
                 if flush.coords.len() > 1 << BUS_BITS || flush.coords.iter().any(|e| !in_range(e)) {
                     return fail(at(&format!(
@@ -311,11 +314,11 @@ impl Circuit {
                     // identity whatever else it holds, as an ungated one's is. A structure gate is boolean when every
                     // term's constant and factors are bits: a sum of such terms is then a XOR of bits.
                     let pinned = || {
-                        table.rows == 1 << table.log_height
-                            || table.columns.iter().enumerate().any(|(c, column)| {
-                                *column == Column::Structure(padding_indicator(table.rows, table.log_height))
-                                    && table.constraints.contains(&(&Expr::col(c) * &Expr::col(gate)))
+                        padding.as_ref().is_none_or(|padding| {
+                            table.columns.iter().enumerate().any(|(c, column)| {
+                                column == padding && table.constraints.contains(&(&Expr::col(c) * &Expr::col(gate)))
                             })
+                        })
                     };
                     let bit = |k: K| k == K(0) || k == K(1);
                     let gate_ok = match table.columns.get(gate) {

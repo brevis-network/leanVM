@@ -1244,3 +1244,57 @@ fn a_node_states_fewer_claims_and_blobs_up_a_tree() {
         "the matrix the root dropped"
     );
 }
+
+/// Where a node's verifier spends its time, printed: the table of kinds' value at a point, the kind's instance at
+/// the proof's parameters, and the proof's verification whole.
+/// `cargo test --release -p lean_circuit node_verify_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, not a check"]
+fn node_verify_cost() {
+    let node = node_of_all();
+    let iv = node.kind.iv();
+    let leaf = leaf(1300);
+    let instance = node.instance(&[leaf.child()]);
+    let (proof, _) = prove_kind(
+        iv,
+        &instance.params,
+        &instance.circuit,
+        &instance.witness,
+        &instance.public,
+        1,
+    )
+    .expect("the node proves");
+    let claims = [&instance.claims[0][..], &instance.claims[1][..]];
+    let deferred = (&instance.deferred.0[..], instance.deferred.1);
+    let timed = |what: &str, run: &dyn Fn()| {
+        let passes = 20;
+        let started = std::time::Instant::now();
+        for _ in 0..passes {
+            run();
+        }
+        println!(
+            "{what}: {:.2} ms",
+            started.elapsed().as_secs_f64() * 1000.0 / f64::from(passes)
+        );
+    };
+    timed("the node's verifier, whole", &|| {
+        node.verify(claims, None, deferred, &proof).expect("verifies");
+    });
+    timed("the table of kinds at the deferred point", &|| {
+        std::hint::black_box(node.table_at(deferred.0));
+    });
+    timed("the kind's instance at the parameters", &|| {
+        std::hint::black_box(node.kind.instantiate(&instance.params).expect("an instance"));
+    });
+    timed("the proof under the kind's key", &|| {
+        verify_kind(&node.kind, iv, &instance.public, &proof).expect("verifies");
+    });
+    timed("the public input from the claims", &|| {
+        std::hint::black_box(node.public_input(claims, None, deferred));
+    });
+    println!(
+        "the proof: {} bytes; the table of kinds: {} variables",
+        proof.len(),
+        deferred.0.len()
+    );
+}
