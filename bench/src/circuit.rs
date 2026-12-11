@@ -386,11 +386,13 @@ pub fn run_node(children: &Children, log_inv_rate: usize, plan: Plan) {
             proof: &proved.proof,
             claims: [&proved.claims[0], &proved.claims[1]],
             deferred: (proved.deferred.as_ref()).map(|(point, value)| (&point[..], *value)),
+            da: None,
         }
     }
     // One node, whatever its children's rates: over leaves, or over its own proofs over them.
     let started = std::time::Instant::now();
-    let node = Node::new(&[&leaf_kind]);
+    // The one key: the node of the three protocol circuits and itself.
+    let node = Node::new(&[&XmssCircuit::kind(), &SphincsCircuit::kind(), &DaCircuit::kind()]);
     let node_iv = node.kind.iv();
     let key_time = started.elapsed();
     let nodes: Vec<Proved> = if over_node {
@@ -454,7 +456,7 @@ pub fn run_node(children: &Children, log_inv_rate: usize, plan: Plan) {
     let (_, verify_time) = Plan::new(plan.repeat, 0).measure_quiet(|_| {
         let claims = [&instance.claims[0][..], &instance.claims[1][..]];
         let deferred = (&instance.deferred.0[..], instance.deferred.1);
-        let params = (node.verify(claims, deferred, &proof)).expect("the node's proof verifies on its claims");
+        let params = (node.verify(claims, None, deferred, &proof)).expect("the node's proof verifies on its claims");
         assert_eq!(params, instance.params, "the shape the proof names");
     });
     // A node's proof goes with the claim it states on its table of kinds: a point and a value.

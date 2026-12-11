@@ -314,6 +314,8 @@ pub struct Bus {
     kinds: K,
     /// What the children's rows hand on beside their chain: the batch of the claims on the table of kinds.
     child_side: K,
+    /// The DA digest of the child whose blobs the node states, from that child's row to the statement.
+    da: K,
     /// The claims the children's lists put and the node's lists take.
     cover: K,
     /// The rows that scan a child's tables: their state, their sums beside it, and their return; and what a
@@ -547,6 +549,9 @@ struct Child {
     chain: u64,
     digest: [Expr; 16],
     lists: [ChildList; 2],
+    /// The DA digest the child states, zero for none, and whether it is the one the node states.
+    da: [Expr; 4],
+    pick: Expr,
     /// The node's kind's IV, which the rows hand on from the statement's; and, of a child of that kind, the claim
     /// it states on its table of kinds, with the digest its statement leads with.
     node_iv: [Expr; 4],
@@ -716,6 +721,9 @@ struct Statement {
     output: [Expr; 16],
     /// The first lanes the other two lists' last calls leave: every call's are taken.
     others: [[Expr; 2]; 2],
+    /// The DA digest the node states, a child's, and whether it states one: zero if not.
+    da: [Expr; 4],
+    has_da: Expr,
     /// What the statement leads with: the node's kind's IV, and the claim the node states on its table of kinds, a
     /// value and a point, under one digest.
     iv: [Expr; 4],
@@ -1454,6 +1462,8 @@ pub struct ChildProof<'a> {
     pub claims: [&'a [[u64; CLAIM_LANES]]; 2],
     /// Of a child of the node's own kind, the claim it states on its table of kinds: a point and the value there.
     pub deferred: Option<(&'a [E], E)>,
+    /// The DA commitment the child states, if it states one.
+    pub da: Option<[u8; 32]>,
 }
 
 /// A node's instance on its children: the circuit, its witness, its public input and its parameters.
@@ -1471,6 +1481,8 @@ pub struct NodeInstance {
     pub claims: [Vec<[u64; CLAIM_LANES]>; 2],
     /// The claim the node states on its table of kinds: a point and the value there.
     pub deferred: (Vec<E>, E),
+    /// The DA commitment the node states: one child's, or none.
+    pub da: Option<[u8; 32]>,
 }
 
 impl Node {
@@ -1647,6 +1659,7 @@ impl Node {
             nm_ret: fresh(),
             kinds: fresh(),
             child_side: fresh(),
+            da: fresh(),
             cover: fresh(),
             sf_wire: fresh(),
             sf_sums: fresh(),
@@ -1837,12 +1850,23 @@ impl Node {
         1 + other
     }
 
-    /// The node's instance on its children, a row of the child table each: the walk of each child's proof.
+    /// The node's instance on its children, a row of the child table each: the walk of each child's proof. It
+    /// states the DA commitment of the first child that states one.
     ///
     /// # Panics
     ///
     /// If a child's proof fails a check the walk makes, or is cut short, or there is no child.
     pub fn instance(&self, children: &[ChildProof]) -> NodeInstance {
+        let da = children.iter().position(|child| child.da.is_some());
+        self.instance_stating(children, da)
+    }
+
+    /// The node's instance on its children, stating the DA commitment of child `da`, or none.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::instance`], or if child `da` states no DA commitment.
+    pub fn instance_stating(&self, children: &[ChildProof], da: Option<usize>) -> NodeInstance {
         assert!(!children.is_empty(), "a node of a child at least");
         // The native verifier on every child, then the children's walks: side by side where the node knows where
         // each starts, one after another if a walk added what the node did not expect.
@@ -1875,11 +1899,17 @@ impl Node {
                 }
             }
         }
+        // The blobs the node states: that child's row hands its DA digest to the statement.
+        let da = da.map(|z| {
+            trace.rows[self.child.table][z].0[verifier::circuit::single_column(&self.child.pick)] = 1;
+            children[z].da.expect("a child that states a DA commitment")
+        });
         let statement = (self.statement).fill(
             &mut trace,
             &self.lists,
             children.len(),
             [&claims, &others],
+            da,
             self.iv.words(),
             (&batched, &own_point),
         );
@@ -1955,6 +1985,7 @@ impl Node {
             public: statement,
             claims,
             deferred: (batched.point, batched.value),
+            da,
         }
     }
 
@@ -2157,8 +2188,9 @@ impl Node {
     }
 
     /// Verify that `proof` shows the node, whose kind's IV is its key, on the `claims` it states, a list a scheme:
-    /// each in the order of its claims' bytes, each claim once. `deferred` is the claim the proof states on the
-    /// node's table of kinds, a point and the value there, which is checked here.
+    /// each in the order of its claims' bytes, each claim once, and on the DA commitment `da` it states, if one.
+    /// `deferred` is the claim the proof states on the node's table of kinds, a point and the value there, which is
+    /// checked here.
     ///
     /// # Errors
     ///
@@ -2171,6 +2203,7 @@ impl Node {
     pub fn verify(
         &self,
         claims: [&[[u64; CLAIM_LANES]]; 2],
+        da: Option<[u8; 32]>,
         deferred: (&[E], E),
         proof: &[u8],
     ) -> Result<Vec<u64>, verifier::VerifierError> {
@@ -2187,7 +2220,8 @@ impl Node {
             }
         }
         let tag = node_tag(self.iv.words(), point, value);
-        let public = statement_under(tag, claims.map(list_digest), [0; 4]);
+        let da = verifier::Digest(verifier::da::digest(da)).words();
+        let public = statement_under(tag, claims.map(list_digest), da);
         verifier::circuit::verify_kind(&self.kind, self.iv, &public, proof)
     }
 
@@ -2291,8 +2325,12 @@ impl Node {
             }
             message.extend(&out[..4]);
         }
-        // The child's public input is the hash of the seed, the two lists' digests and no DA digest.
-        message.extend([0; 4]);
+        // The child's public input is the hash of the seed, the two lists' digests and the DA digest.
+        let da = verifier::Digest(verifier::da::digest(child.da)).words();
+        for (column, &lane) in c.da.iter().zip(&da) {
+            row.set(column, lane);
+        }
+        message.extend(da);
         let digest = trace.call(gpow(c.chain + z as u64).0, one_block_lanes(&message), true, false);
         assert_eq!(digest[..4], public, "the child's public input, of the claims it states");
         for (column, &value) in c.digest.iter().zip(&digest[..16]) {
@@ -3851,13 +3889,23 @@ impl Child {
                 Some(&list.has),
             );
         }
-        // The child's public input is the hash of what its statement leads with, its two lists' digests and no DA
-        // digest: a leaf leads with the statement's seed, a child of the node's kind with its digest.
+        // The child's public input is the hash of what its statement leads with, its two lists' digests and its DA
+        // digest: a leaf leads with the statement's seed, a child of the node's kind with its digest. The node
+        // states the blobs of one child at most, whose row hands its DA digest to the statement.
+        let da: [Expr; 4] = t.committed_array("da digest");
+        let pick = t.boolean("da pick");
+        t.constrain(&(&pick * &(act.clone() + K(1))));
+        t.flush(
+            Direction::Push,
+            "child: da digest".into(),
+            [vec![Expr::constant(bus.da)], da.to_vec()].concat(),
+            Some(&pick),
+        );
         let leads = (statement_seed().into_iter().zip(&tag.digest))
             .map(|(seed, lane)| &(&(&act + &own) * K(seed)) + &(&own * lane));
         let message: Vec<Expr> = leads
             .chain(lists.iter().flat_map(|list| list.out[..4].to_vec()))
-            .chain((0..4).map(|_| Expr::zero()))
+            .chain(da.iter().cloned())
             .collect();
         let chain = t.structure("chain req", row_ids(chain_req, 1));
         keccak_call(
@@ -4667,6 +4715,8 @@ impl Child {
             chain: chain_req,
             digest,
             lists,
+            da,
+            pick,
             node_iv,
             carried_value,
             carried_point,
@@ -4788,7 +4838,7 @@ impl Child {
 
 impl Statement {
     /// The node's statement, one row. A node's public input is the hash of what it leads with, the digests of the
-    /// two lists of claims it states and no DA digest. The row starts the lists that take the stated claims off the
+    /// two lists of claims it states and the DA digest of the blobs it states. The row starts the lists that take the stated claims off the
     /// channel, and two more that take what the children state beside them.
     fn build(
         tables: &mut Vec<TableKind>,
@@ -4812,6 +4862,18 @@ impl Statement {
         let digests: [[Expr; 16]; 2] = std::array::from_fn(|scheme| t.committed_array(&format!("digest {scheme}")));
         let output: [Expr; 16] = t.committed_array("statement");
         let others: [[Expr; 2]; 2] = std::array::from_fn(|scheme| t.committed_array(&format!("other {scheme}")));
+        // The blobs the node states are a child's: that child's row hands its DA digest over.
+        let da: [Expr; 4] = t.committed_array("da digest");
+        let has_da = t.boolean("da");
+        for lane in &da {
+            t.constrain(&(&(has_da.clone() + K(1)) * lane));
+        }
+        t.flush(
+            Direction::Pull,
+            "node statement: da digest".into(),
+            [vec![Expr::constant(bus.da)], da.to_vec()].concat(),
+            Some(&has_da),
+        );
         t.pull(
             "node statement: public",
             [vec![Expr::constant(shared.public)], output[..4].to_vec()].concat(),
@@ -4973,7 +5035,7 @@ impl Statement {
         }
         let message: Vec<Expr> = (tag.digest[..4].iter().cloned())
             .chain(digests.iter().flat_map(|digest| digest[..4].to_vec()))
-            .chain((0..4).map(|_| Expr::zero()))
+            .chain(da.iter().cloned())
             .collect();
         keccak_call(
             &mut t,
@@ -4996,6 +5058,8 @@ impl Statement {
             digests,
             output,
             others,
+            da,
+            has_da,
             iv,
             value,
             tag,
@@ -5029,19 +5093,25 @@ impl Statement {
     }
 
     /// Fill the row for `children` children: the lists of the claims the node states, a scheme each, and of the
-    /// others its children state; the node's kind's IV; and the claim it states on its table of kinds, a point and
-    /// the value there. Returns the node's public input.
+    /// others its children state; the DA commitment it states, a child's; the node's kind's IV; and the claim it
+    /// states on its table of kinds, a point and the value there. Returns the node's public input.
     fn fill(
         &self,
         trace: &mut Trace,
         lists: &ClaimList,
         children: usize,
         [stated, others]: [&[Vec<[u64; CLAIM_LANES]>; 2]; 2],
+        da: Option<[u8; 32]>,
         iv: [u64; 4],
         (batched, relay): (&Batched, &Relay),
     ) -> [u8; 32] {
         let (point, value) = (&batched.point[..], batched.value);
         let mut row = trace.row(self.table);
+        let da_digest = verifier::Digest(verifier::da::digest(da)).words();
+        row.set(&self.has_da, u64::from(da.is_some()));
+        for (column, &lane) in self.da.iter().zip(&da_digest) {
+            row.set(column, lane);
+        }
         row.set(&self.count, gpow(children as u64).0);
         for (column, word) in self.iv.iter().zip(iv) {
             row.set(column, word);
@@ -5112,7 +5182,7 @@ impl Statement {
                 }
             }
         }
-        message.extend([0; 4]);
+        message.extend(da_digest);
         let out = trace.call(gpow(self.request).0, one_block_lanes(&message), true, false);
         for (column, &lane) in self.output.iter().zip(&out[..16]) {
             row.set(column, lane);
@@ -5143,6 +5213,7 @@ mod tests {
             proof: &proof,
             claims: [&claims, &[]],
             deferred: None,
+            da: None,
         };
         let node = Node::new(&[&xmss.kind]);
         let first = node.instance(&[child, child]);

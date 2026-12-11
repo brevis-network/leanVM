@@ -60,6 +60,7 @@ impl Leaf {
             proof: &self.proof,
             claims: [&self.claims, &[]],
             deferred: None,
+            da: None,
         }
     }
 }
@@ -163,11 +164,11 @@ fn a_node_states_its_childrens_claims() {
     )
     .expect("the node proves");
     let deferred = (&instance.deferred.0[..], instance.deferred.1);
-    node.verify([stated, &[]], deferred, &proof)
+    node.verify([stated, &[]], None, deferred, &proof)
         .expect("the node verifies on its claims");
     let another = (deferred.0, deferred.1 + verifier::E::ONE);
     assert!(
-        node.verify([stated, &[]], another, &proof).is_err(),
+        node.verify([stated, &[]], None, another, &proof).is_err(),
         "another value of the table of kinds"
     );
     // A claim the table bears out, at another point than the proof states: the proof refuses it, not the table.
@@ -175,7 +176,7 @@ fn a_node_states_its_childrens_claims() {
     elsewhere[0] += verifier::E::ONE;
     let borne_out = (&elsewhere[..], node.table_at(&elsewhere));
     let refused = node
-        .verify([stated, &[]], borne_out, &proof)
+        .verify([stated, &[]], None, borne_out, &proof)
         .expect_err("a claim the proof does not state");
     assert!(
         !matches!(refused, verifier::VerifierError::CircuitShape),
@@ -183,20 +184,26 @@ fn a_node_states_its_childrens_claims() {
     );
     let mut other = stated.clone();
     other[2][0] ^= 1;
-    assert!(node.verify([&other, &[]], deferred, &proof).is_err(), "another claim");
     assert!(
-        node.verify([&stated[..4], &[]], deferred, &proof).is_err(),
+        node.verify([&other, &[]], None, deferred, &proof).is_err(),
+        "another claim"
+    );
+    assert!(
+        node.verify([&stated[..4], &[]], None, deferred, &proof).is_err(),
         "a claim less"
     );
     let mut swapped = stated.clone();
     swapped.swap(0, 1);
     assert!(
-        node.verify([&swapped, &[]], deferred, &proof).is_err(),
+        node.verify([&swapped, &[]], None, deferred, &proof).is_err(),
         "claims out of order"
     );
     let mut twice = stated.clone();
     twice.insert(1, stated[0]);
-    assert!(node.verify([&twice, &[]], deferred, &proof).is_err(), "a claim twice");
+    assert!(
+        node.verify([&twice, &[]], None, deferred, &proof).is_err(),
+        "a claim twice"
+    );
 }
 
 /// A tree under one key: the root is over a leaf and over a proof of its own kind, which is over two leaves, the
@@ -225,6 +232,7 @@ fn one_key_walks_a_tree() {
         proof: &below_proof,
         claims: [&below.claims[0], &below.claims[1]],
         deferred: Some((&below.deferred.0, below.deferred.1)),
+        da: None,
     };
     let root = node.instance(&[inner, leaves[2].child()]);
     if let Err(errors) = check(&root.circuit, &root.witness, &root.public) {
@@ -292,8 +300,13 @@ fn one_key_walks_a_tree() {
         1,
     )
     .expect("the root proves");
-    node.verify([&root.claims[0], &[]], (&root.deferred.0, root.deferred.1), &proof)
-        .expect("the root verifies on the tree's claims");
+    node.verify(
+        [&root.claims[0], &[]],
+        None,
+        (&root.deferred.0, root.deferred.1),
+        &proof,
+    )
+    .expect("the root verifies on the tree's claims");
     // A level more: a node over the root's proof, whose claim on the table of kinds is itself a batch.
     let child = ChildProof {
         kind: &node.kind,
@@ -302,6 +315,7 @@ fn one_key_walks_a_tree() {
         proof: &proof,
         claims: [&root.claims[0], &root.claims[1]],
         deferred: Some((&root.deferred.0, root.deferred.1)),
+        da: None,
     };
     let above = node.instance(&[child, child]);
     if let Err(errors) = check(&above.circuit, &above.witness, &above.public) {
@@ -317,12 +331,12 @@ fn one_key_walks_a_tree() {
     )
     .expect("the node above the root proves");
     let deferred = (&above.deferred.0[..], above.deferred.1);
-    node.verify([&above.claims[0], &[]], deferred, &proof)
+    node.verify([&above.claims[0], &[]], None, deferred, &proof)
         .expect("the node above the root verifies on the tree's claims");
     let mut elsewhere = above.deferred.0.clone();
     elsewhere[2] += verifier::E::ONE;
     assert!(
-        node.verify([&above.claims[0], &[]], (&elsewhere, deferred.1), &proof)
+        node.verify([&above.claims[0], &[]], None, (&elsewhere, deferred.1), &proof)
             .is_err(),
         "the claim at another point"
     );
@@ -350,7 +364,7 @@ fn one_node_walks_children_at_every_rate() {
         )
         .expect("the node proves");
         let deferred = (&below.deferred.0[..], below.deferred.1);
-        node.verify([&below.claims[0], &[]], deferred, &proof)
+        node.verify([&below.claims[0], &[]], None, deferred, &proof)
             .expect("the node verifies on its claims");
         let child = ChildProof {
             kind: &node.kind,
@@ -359,6 +373,7 @@ fn one_node_walks_children_at_every_rate() {
             proof: &proof,
             claims: [&below.claims[0], &below.claims[1]],
             deferred: Some(deferred),
+            da: None,
         };
         let above = node.instance(&[child]);
         if let Err(errors) = check(&above.circuit, &above.witness, &above.public) {
@@ -396,6 +411,7 @@ fn a_child_of_the_nodes_kind_brings_its_claim() {
         proof: &proof,
         claims: [&below.claims[0], &below.claims[1]],
         deferred: None,
+        da: None,
     };
     node.instance(&[child]);
 }
@@ -413,6 +429,7 @@ fn a_child_of_the_nodes_kind_brings_the_claim_it_states() {
         proof: &proof,
         claims: [&below.claims[0], &below.claims[1]],
         deferred: Some((&below.deferred.0, below.deferred.1 + verifier::E::ONE)),
+        da: None,
     };
     node.instance(&[child]);
 }
@@ -713,6 +730,7 @@ fn node_over_node_cost() {
         proof: &proof,
         claims: [&first.claims[0], &first.claims[1]],
         deferred: Some((&first.deferred.0, first.deferred.1)),
+        da: None,
     };
     let instance = node.instance(&[child]);
     check(&instance.circuit, &instance.witness, &instance.public).expect("the honest witness");
@@ -836,6 +854,7 @@ fn one_node_walks_leaves_of_two_kinds() {
             proof: &sphincs_proof,
             claims: [&[], &sphincs_claims],
             deferred: None,
+            da: None,
         },
     ];
     let instance = node.instance(&children);
@@ -866,4 +885,183 @@ fn a_node_takes_the_three_leaf_kinds() {
     let node = Node::new(&[&XmssCircuit::kind(), &SphincsCircuit::kind(), &DaCircuit::kind()]);
     let again = Node::new(&[&XmssCircuit::kind(), &SphincsCircuit::kind(), &DaCircuit::kind()]);
     assert_eq!(node.kind.iv(), again.kind.iv(), "the key is the kinds'");
+}
+
+/// A leanDA leaf of `n` random blobs at rate 1/4: its proof under the kind's key, and what a node needs of it.
+struct DaLeaf {
+    kind: CircuitKind,
+    iv: verifier::Digest,
+    public: [u8; 32],
+    proof: Vec<u8>,
+    commitment: [u8; 32],
+}
+
+fn da_leaf(n: usize, seed: u64) -> DaLeaf {
+    use lean_circuit::programs::da::DaCircuit;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    let mut rng = StdRng::seed_from_u64(seed);
+    let symbols: Vec<u128> = (0..n * lean_da::BLOB_SYMBOLS).map(|_| rng.random()).collect();
+    let blobs: Vec<lean_da::Blob> = symbols.as_chunks().0.to_vec();
+    let da = DaCircuit::new(n);
+    let (witness, public) = da.witness(&blobs);
+    let iv = da.kind.iv();
+    let (proof, _) = prove_kind(iv, &da.params(), &da.circuit, &witness, &public, 2).expect("the leaf proves");
+    DaLeaf {
+        kind: da.kind.clone(),
+        iv,
+        public,
+        proof,
+        commitment: lean_da::BlobMatrix::build(&blobs).expect("a matrix").commitment(),
+    }
+}
+
+impl DaLeaf {
+    fn child(&self) -> ChildProof<'_> {
+        ChildProof {
+            kind: &self.kind,
+            iv: self.iv,
+            public_input: self.public,
+            proof: &self.proof,
+            claims: [&[], &[]],
+            deferred: None,
+            da: Some(self.commitment),
+        }
+    }
+}
+
+/// The node of the three protocol circuits and itself.
+fn node_of_all() -> Node {
+    use lean_circuit::programs::da::DaCircuit;
+    use lean_circuit::programs::sphincs::SphincsCircuit;
+    Node::new(&[&XmssCircuit::kind(), &SphincsCircuit::kind(), &DaCircuit::kind()])
+}
+
+/// One node over a leaf of each protocol circuit: it states the signatures' claims and the matrix's commitment,
+/// and its proof verifies on those and on no other commitment.
+#[test]
+fn one_node_walks_the_three_protocol_circuits() {
+    use lean_circuit::programs::sphincs::SphincsCircuit;
+    let sphincs = SphincsCircuit::new(1);
+    let signers = aggregation::signers_cache::get_lean_sphincs_signers::<StableProver>(1)[..1].to_vec();
+    let (witness, public) = sphincs.witness(&signers);
+    let sphincs_claims = SphincsCircuit::claims(&signers);
+    let sphincs_iv = sphincs.kind.iv();
+    let (sphincs_proof, _) =
+        prove_kind(sphincs_iv, &[1], &sphincs.circuit, &witness, &public, 2).expect("the leaf proves");
+    let xmss = leaf(3);
+    let node = node_of_all();
+    let iv = node.kind.iv();
+    for blobs in [1, lean_da::DA_MAX_ROWS] {
+        let da = da_leaf(blobs, 11);
+        let children = [
+            xmss.child(),
+            da.child(),
+            ChildProof {
+                kind: &sphincs.kind,
+                iv: sphincs_iv,
+                public_input: public,
+                proof: &sphincs_proof,
+                claims: [&[], &sphincs_claims],
+                deferred: None,
+                da: None,
+            },
+        ];
+        let instance = node.instance(&children);
+        if let Err(errors) = check(&instance.circuit, &instance.witness, &instance.public) {
+            panic!("three kinds, {blobs} blobs: {}", report(&errors));
+        }
+        assert_eq!(instance.da, Some(da.commitment), "the matrix the node states");
+        let (proof, _) = prove_kind(
+            iv,
+            &instance.params,
+            &instance.circuit,
+            &instance.witness,
+            &instance.public,
+            1,
+        )
+        .expect("the node proves");
+        let claims = [&instance.claims[0][..], &instance.claims[1][..]];
+        let deferred = (&instance.deferred.0[..], instance.deferred.1);
+        node.verify(claims, instance.da, deferred, &proof)
+            .expect("the node verifies on its claims and its matrix");
+        assert!(node.verify(claims, None, deferred, &proof).is_err(), "no matrix");
+        let mut other = da.commitment;
+        other[0] ^= 1;
+        assert!(
+            node.verify(claims, Some(other), deferred, &proof).is_err(),
+            "another matrix"
+        );
+    }
+}
+
+/// A node states the blobs of one child: the first's that has some, another's, or none. A node above states what
+/// the node below does, and the root's verifier takes that commitment alone.
+#[test]
+fn a_node_states_one_childs_blobs() {
+    let node = node_of_all();
+    let iv = node.kind.iv();
+    let leaves = [da_leaf(1, 21), da_leaf(2, 22)];
+    let xmss = leaf(2);
+    let children = [xmss.child(), leaves[0].child(), leaves[1].child()];
+    let instances = [
+        (node.instance(&children), Some(leaves[0].commitment)),
+        (node.instance_stating(&children, Some(2)), Some(leaves[1].commitment)),
+        (node.instance_stating(&children, None), None),
+    ];
+    for (instance, stated) in &instances {
+        assert_eq!(&instance.da, stated);
+        if let Err(errors) = check(&instance.circuit, &instance.witness, &instance.public) {
+            panic!("stating {stated:?}: {}", report(&errors));
+        }
+    }
+    // Two rows hand their digests over where the statement takes one: nothing takes the second.
+    let (first, _) = &instances[0];
+    let child = (first.circuit.tables.iter())
+        .position(|table| table.name == "node child")
+        .expect("the child table");
+    let pick = (first.circuit.tables[child].names.iter())
+        .position(|name| name == "da pick")
+        .expect("the pick");
+    let mut bad = first.witness.clone();
+    bad.tables[child].columns[pick][2] = 1;
+    assert!(check(&first.circuit, &bad, &first.public).is_err(), "two picks");
+    // The statement's digest is the picked row's.
+    let statement = (first.circuit.tables.iter())
+        .position(|table| table.name == "node statement")
+        .expect("the statement");
+    let lane = (first.circuit.tables[statement].names.iter())
+        .position(|name| name == "da digest_0")
+        .expect("the digest");
+    let mut bad = first.witness.clone();
+    bad.tables[statement].columns[lane][0] ^= 1;
+    assert!(check(&first.circuit, &bad, &first.public).is_err(), "another digest");
+
+    // The node above: a child of the node's kind brings the matrix it states.
+    let (below, stated) = &instances[1];
+    let (proof, _) =
+        prove_kind(iv, &below.params, &below.circuit, &below.witness, &below.public, 1).expect("the node proves");
+    let child = ChildProof {
+        kind: &node.kind,
+        iv,
+        public_input: below.public,
+        proof: &proof,
+        claims: [&below.claims[0], &below.claims[1]],
+        deferred: Some((&below.deferred.0, below.deferred.1)),
+        da: below.da,
+    };
+    let above = node.instance(&[child]);
+    if let Err(errors) = check(&above.circuit, &above.witness, &above.public) {
+        panic!("a node over a node with a matrix: {}", report(&errors));
+    }
+    assert_eq!(&above.da, stated);
+    let (top, _) =
+        prove_kind(iv, &above.params, &above.circuit, &above.witness, &above.public, 1).expect("the node above proves");
+    let claims = [&above.claims[0][..], &above.claims[1][..]];
+    let deferred = (&above.deferred.0[..], above.deferred.1);
+    node.verify(claims, above.da, deferred, &top)
+        .expect("the root verifies on the matrix");
+    assert!(
+        node.verify(claims, Some(leaves[0].commitment), deferred, &top).is_err(),
+        "the other child's matrix"
+    );
 }
