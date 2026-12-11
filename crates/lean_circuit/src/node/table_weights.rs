@@ -13,7 +13,9 @@
 //! WHIR ends on, `x`, by `eq` of the sumcheck's point and `x` on the variables of the column's table, then by its
 //! block's selector. `prod_(v < h) (1 + p_v + x_v)` goes on the relay channel too, by the height `h`.
 
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::ext::{Ext, define};

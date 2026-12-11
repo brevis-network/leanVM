@@ -43,8 +43,10 @@ use std::collections::BTreeMap;
 
 use verifier::circuit::{
     Atom, CircuitKind, ColumnKind, Count, Direction, Expr, Monomial, PARAM_BITS, Recipe, Scalar, TableBuilder,
-    TableKind, gpow,
+    TableKind,
 };
+
+use super::gpow;
 use verifier::layout::BUS_BITS;
 use verifier::{E, K};
 

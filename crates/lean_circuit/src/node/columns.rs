@@ -25,7 +25,9 @@
 //! The runs a child has beside its tables' are the Keccak component's, which every kind has: the child's row gives
 //! them.
 
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::ext::{Ext, define};

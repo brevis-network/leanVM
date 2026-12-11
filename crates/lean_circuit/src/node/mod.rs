@@ -55,9 +55,10 @@ mod weights;
 mod whir;
 
 use keccak256::STATE_LANES;
+use primitives::field::{F64, F128};
 use verifier::circuit::{
     CallOutput, Channels, Circuit, CircuitKind, CircuitLayout, Count, Direction, Expr, KeccakSpec, Recipe,
-    TableBuilder, TableKind, bus_depth, gpow, keccak_call, keccak_component_kind, keccak_inputs, keccak_output_part,
+    TableBuilder, TableKind, bus_depth, keccak_call, keccak_component_kind, keccak_inputs, keccak_output_part,
     read_kind,
 };
 use verifier::{E, K};
@@ -819,46 +820,57 @@ fn inverses_of(values: &[K]) -> Vec<K> {
 /// Pairs a task of a round of the batch's sumcheck takes.
 const PAIRS_A_TASK: usize = 1 << 11;
 
-/// A round's message, of a table and weights on a cube: its constant coefficient and its highest.
-fn batch_sums<T>(table: &[T], weights: &[E]) -> (E, E)
-where
-    T: std::marker::Copy + Sync + std::ops::Add<Output = T>,
-    E: std::ops::Mul<T, Output = E>,
-{
+/// `g^e`, as [`verifier::circuit::gpow`] has it, on the prover's field, whose products are the machine's: a walk
+/// takes a power for most cells that hold an identifier.
+pub(crate) fn gpow(e: u64) -> K {
+    static SQUARES: std::sync::OnceLock<[F64; 64]> = std::sync::OnceLock::new();
+    let squares = SQUARES.get_or_init(|| std::array::from_fn(|i| F64(verifier::circuit::gpow(1 << i).0)));
+    let mut e = e % u64::MAX;
+    let mut result = F64(1);
+    while e > 0 {
+        result *= squares[e.trailing_zeros() as usize];
+        e &= e - 1;
+    }
+    K(result.0)
+}
+
+/// A round's message, of a table and weights on a cube: its constant coefficient and its highest. The batch's
+/// sumcheck is on the prover's field, whose products are the machine's.
+fn batch_sums(table: &[F128], weights: &[F128]) -> (F128, F128) {
     let pairs = table.len() / 2;
     parallel::map_reduce(
         pairs.div_ceil(PAIRS_A_TASK),
-        || (E::ZERO, E::ZERO),
+        || (F128::ZERO, F128::ZERO),
         |task| {
-            (task * PAIRS_A_TASK..pairs.min((task + 1) * PAIRS_A_TASK)).fold((E::ZERO, E::ZERO), |(low, high), pair| {
-                let (even, odd) = (2 * pair, 2 * pair + 1);
-                (
-                    low + weights[even] * table[even],
-                    high + (weights[even] + weights[odd]) * (table[even] + table[odd]),
-                )
-            })
+            (task * PAIRS_A_TASK..pairs.min((task + 1) * PAIRS_A_TASK)).fold(
+                (F128::ZERO, F128::ZERO),
+                |(low, high), pair| {
+                    let (even, odd) = (2 * pair, 2 * pair + 1);
+                    (
+                        low + weights[even] * table[even],
+                        high + (weights[even] + weights[odd]) * (table[even] + table[odd]),
+                    )
+                },
+            )
         },
         |(low, high), (more_low, more_high)| (low + more_low, high + more_high),
     )
 }
 
 /// A cube with its low variable at `challenge`.
-fn batch_fold<T>(cube: &[T], challenge: E) -> Vec<E>
-where
-    T: std::marker::Copy + Sync + std::ops::Add<Output = T>,
-    E: std::ops::Mul<T, Output = E> + From<T>,
-{
+fn batch_fold(cube: &[F128], challenge: F128) -> Vec<F128> {
     parallel::map_collect(cube.len() / 2, |pair| {
         let (even, odd) = (cube[2 * pair], cube[2 * pair + 1]);
-        E::from(even) + challenge * (even + odd)
+        even + challenge * (even + odd)
     })
 }
 
 /// `eq` of every index of a cube and `point`, from the low bit.
-fn eq_cube(point: &[E]) -> Vec<E> {
-    let mut cube = vec![E::ONE];
+fn eq_cube(point: &[E]) -> Vec<F128> {
+    let mut cube = vec![F128::ONE];
     for &coordinate in point {
-        let high: Vec<E> = cube.iter().map(|&low| low * coordinate).collect();
+        let coordinate = F128::from(coordinate);
+        let high: Vec<F128> = cube.iter().map(|&low| low * coordinate).collect();
         for (low, &high) in cube.iter_mut().zip(&high) {
             *low += high;
         }
@@ -2233,18 +2245,18 @@ impl Node {
         let seeded: Vec<u64> = (batch_seed().into_iter()).chain(digests[carried.len()]).collect();
         let mut state = one_block_lanes(&seeded);
         keccak256::keccak_f(&mut state);
-        let (mu, lambda) = (E::new(state[0], state[1]), E::new(state[2], state[3]));
+        let (mu, lambda) = (F128::new(state[0], state[1]), F128::new(state[2], state[3]));
         // The claims' weights on the cube, and their sum: a child's new claim under a power of `mu`, the claim it
         // states under the next. A new claim's weight is a product of a column's part, the same for every child,
         // and a row's, which the children's add up to; a stated claim's is `eq` of its point, a product of its low
         // coordinates' part and its high ones'.
         let owns: Vec<&Carried> = carried.iter().filter(|child| child.own).collect();
-        let (mut target, mut power) = (E::ZERO, E::ONE);
-        let of_columns: Vec<E> = std::iter::successors(Some(E::ONE), |&above| Some(above * lambda))
+        let (mut target, mut power) = (F128::ZERO, F128::ONE);
+        let of_columns: Vec<F128> = std::iter::successors(Some(F128::ONE), |&above| Some(above * lambda))
             .take(columns)
             .collect();
         let mut of_rows = vec![
-            E::ZERO;
+            F128::ZERO;
             if owns.is_empty() {
                 0
             } else {
@@ -2252,24 +2264,24 @@ impl Node {
             }
         ];
         let split = variables / 2;
-        let mut stated: Vec<[Vec<E>; 2]> = Vec::with_capacity(owns.len());
+        let mut stated: Vec<[Vec<F128>; 2]> = Vec::with_capacity(owns.len());
         for child in &owns {
             for (of_row, &at_row) in of_rows.iter_mut().zip(&eq_cube(&child.at_table)) {
                 *of_row += power * at_row;
             }
-            let evals =
-                (child.evals.iter().zip(&of_columns)).fold(E::ZERO, |sum, (&eval, &column)| sum + column * eval);
+            let evals = (child.evals.iter().zip(&of_columns))
+                .fold(F128::ZERO, |sum, (&eval, &column)| sum + column * F128::from(eval));
             target += power * evals;
             power *= mu;
-            let low: Vec<E> = eq_cube(&child.point[..split])
+            let low: Vec<F128> = eq_cube(&child.point[..split])
                 .into_iter()
                 .map(|low| power * low)
                 .collect();
             stated.push([low, eq_cube(&child.point[split..])]);
-            target += power * child.value;
+            target += power * F128::from(child.value);
             power *= mu;
         }
-        let mut weights: Vec<E> = if owns.is_empty() {
+        let mut weights: Vec<F128> = if owns.is_empty() {
             Vec::new()
         } else {
             parallel::map_collect(1 << variables, |x| {
@@ -2277,37 +2289,34 @@ impl Node {
                 (stated.iter()).fold(new, |sum, [low, high]| sum + low[x % low.len()] * high[x >> split])
             })
         };
-        // The rounds: a variable a round, from the cube's low bit. The table's constants are of the base field,
-        // and the first round's products are too.
-        let constants: Vec<K> = if owns.is_empty() { Vec::new() } else { self.kinds.cube() };
-        let mut table: Vec<E> = Vec::new();
+        // The rounds: a variable a round, from the cube's low bit.
+        let mut table: Vec<F128> = if owns.is_empty() {
+            Vec::new()
+        } else {
+            (self.kinds.cube().iter())
+                .map(|constant| F128::new(constant.0, 0))
+                .collect()
+        };
         let (mut messages, mut point) = (Vec::with_capacity(variables), Vec::with_capacity(variables));
         let mut claim = target;
-        for round in 0..variables {
-            let (low, high) = if round == 0 {
-                batch_sums(&constants, &weights)
-            } else {
-                batch_sums(&table, &weights)
-            };
+        for _ in 0..variables {
+            let (low, high) = batch_sums(&table, &weights);
             for (lane, word) in state.iter_mut().zip([low.c0, low.c1, high.c0, high.c1]) {
                 *lane ^= word;
             }
             keccak256::keccak_f(&mut state);
-            let challenge = E::new(state[0], state[1]);
-            table = if round == 0 {
-                batch_fold(&constants, challenge)
-            } else {
-                batch_fold(&table, challenge)
-            };
+            let challenge = F128::new(state[0], state[1]);
+            table = batch_fold(&table, challenge);
             weights = batch_fold(&weights, challenge);
             claim = low + challenge * (claim + high + high * challenge);
-            messages.push((low, high));
-            point.push(challenge);
+            messages.push((E::from(low), E::from(high)));
+            point.push(E::from(challenge));
         }
         let (value, weight) = match (table.first(), weights.first()) {
-            (Some(&value), Some(&weight)) => (value, weight),
+            (Some(&value), Some(&weight)) => (E::from(value), E::from(weight)),
             _ => (self.kinds.value(&point), E::ZERO),
         };
+        let (mu, lambda, target, claim) = (E::from(mu), E::from(lambda), E::from(target), E::from(claim));
         assert_eq!(
             value * weight,
             claim,
@@ -5384,6 +5393,14 @@ fn walked(circuit: &Circuit) -> bool {
 mod tests {
     use super::*;
     use crate::programs::xmss::XmssCircuit;
+
+    /// The node's powers of `g` are the verifier's.
+    #[test]
+    fn powers_are_the_verifiers() {
+        for e in [0, 1, 2, 63, 64, 1 << 32, 0x0123_4567_89ab_cdef, u64::MAX - 1, u64::MAX] {
+            assert_eq!(gpow(e), verifier::circuit::gpow(e), "g^{e}");
+        }
+    }
 
     /// A node's proof of no child states nothing and verifies. No node takes it, alone or beside a leaf: a walk of
     /// it would find tables of no rows.

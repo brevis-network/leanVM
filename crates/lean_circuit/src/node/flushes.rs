@@ -21,7 +21,9 @@
 //! Which table a flush is of, its side, whether it is gated, whether it is its table's first or its last, and
 //! whether its padding rows add something are the flush's entry among the node's kinds, which the row reads.
 
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::ext::{Ext, define};

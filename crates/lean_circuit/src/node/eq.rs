@@ -7,7 +7,9 @@
 //! The row reads its challenge by its index, and its coordinate on the relay channel, where a value is read as
 //! often as rows ask for it: a reader takes the tuple under a count and puts it back under the next.
 
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::ext::{Ext, define};

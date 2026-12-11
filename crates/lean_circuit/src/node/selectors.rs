@@ -19,7 +19,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use verifier::E;
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 
 use super::ext::{Ext, define};
 use super::{Bus, Relay, Trace, g_inv};

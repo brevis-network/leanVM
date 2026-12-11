@@ -16,7 +16,9 @@
 //! So it also derives the claim's value: the scalar the claim adds, and under its segment the evaluations of the
 //! Keccak table's output lanes, which the row reads, each under its lane's weight.
 
-use verifier::circuit::{Count, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::layout::K_BITS;
 use verifier::{E, K, KECCAK_PI, KECCAK_RHO};
 

@@ -11,7 +11,9 @@
 //!
 //! How many parameters a child has is its kind's to say: the child's row reads it in the kind's header.
 
-use verifier::circuit::{Count, Direction, Expr, PARAM_BITS, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, PARAM_BITS, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::ext::Ext;

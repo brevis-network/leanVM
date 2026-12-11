@@ -17,7 +17,11 @@
 
 use std::collections::BTreeMap;
 
-use verifier::circuit::{Expr, Structure, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Expr, Structure, TableBuilder, TableKind};
+
+use primitives::field::{F64, F128};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::{Bus, Trace};
@@ -155,9 +159,10 @@ impl Kinds {
     pub fn value(&self, point: &[E]) -> E {
         assert_eq!(point.len(), self.variables(), "a coordinate a variable");
         let kernel = |point: &[E]| {
-            let mut kernel = vec![E::ZERO; 1 << point.len()];
-            kernel[0] = E::ONE;
+            let mut kernel = vec![F128::ZERO; 1 << point.len()];
+            kernel[0] = F128::ONE;
             for (k, &coordinate) in point.iter().enumerate() {
+                let coordinate = F128::from(coordinate);
                 let (low, high) = kernel[..2 << k].split_at_mut(1 << k);
                 for (low, high) in low.iter_mut().zip(high) {
                     *high = *low * coordinate;
@@ -168,20 +173,20 @@ impl Kinds {
         };
         let (column, row) = point.split_at(COLUMNS_LOG);
         let (columns, rows) = (kernel(column), kernel(row));
-        // Each column's constants against the rows' weights, then the columns against theirs. Most constants are
-        // zero or one, which cost no product. On the caller's thread: a verifier evaluates the table, and has no
-        // pool.
-        let mut sums = [E::ZERO; 1 + FIELDS];
+        // Each column's constants against the rows' weights, then the columns against theirs, on the prover's field,
+        // whose products are the machine's. Most constants are zero or one, which cost no product. On the caller's
+        // thread: a verifier evaluates the table, and has no pool.
+        let mut sums = [F128::ZERO; 1 + FIELDS];
         for ((entry, &id), &weight) in self.entries.iter().zip(&self.ids).zip(&rows) {
             for (sum, constant) in sums.iter_mut().zip(std::iter::once(id).chain(entry.fields)) {
                 match constant.0 {
                     0 => {}
                     1 => *sum += weight,
-                    _ => *sum += weight * constant,
+                    constant => *sum += weight.mul_base(F64(constant)),
                 }
             }
         }
-        (sums.iter().zip(&columns)).fold(E::ZERO, |value, (&sum, &column)| value + sum * column)
+        E::from((sums.iter().zip(&columns)).fold(F128::ZERO, |value, (&sum, &column)| value + sum * column))
     }
 
     /// The table's constants on the cube of its variables: the value at a column and a row is at the index whose

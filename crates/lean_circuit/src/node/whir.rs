@@ -29,9 +29,10 @@
 
 use keccak256::STATE_LANES;
 use verifier::circuit::{
-    CallOutput, Count, Direction, Expr, TableBuilder, TableKind, gpow, keccak_inputs, keccak_output_part,
-    keccak_outputs,
+    CallOutput, Count, Direction, Expr, TableBuilder, TableKind, keccak_inputs, keccak_output_part, keccak_outputs,
 };
+
+use super::gpow;
 use verifier::{E, K, MerklePath};
 
 use super::eq::EqProducts;

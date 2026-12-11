@@ -27,7 +27,9 @@
 //! the node's kinds, one a scan's first row reads and one each row of a low bit does. A call is of as many scans as
 //! the kind has at the point.
 
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::ext::{Ext, define};

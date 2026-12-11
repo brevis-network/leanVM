@@ -9,7 +9,9 @@
 //! The first of the 64 reads `r_n` from the ring switch's point and `r'_n` on the relay channel.
 //! The last coordinate's rows hand their products to the ring switch's rows, which hold the coefficients `c_k`.
 
-use verifier::circuit::{Count, Direction, Expr, Structure, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, Structure, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::layout::K_BITS;
 use verifier::{E, K};
 

@@ -6,7 +6,9 @@
 //! WHIR's last sumcheck is of such rounds, of degree two; the table sumcheck and parts of the Keccak reduction are
 //! of degree three.
 
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::ext::{Ext, define};

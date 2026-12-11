@@ -16,7 +16,9 @@
 //! how many of its columns are in the stack and where its rows are on the channel, is the table's entry among the
 //! node's kinds, which the row reads.
 
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::{K, MAX_TABLE_LOG};
 
 use verifier::E;

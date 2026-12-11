@@ -6,7 +6,9 @@
 //! channel itself; the middle one, the last claim's own point less its segment's coordinate, sits on the point
 //! channel, where this table takes it from.
 
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::ext::Ext;

@@ -14,7 +14,9 @@
 //! The claim's weight at the point WHIR ends on is `sum_k c_k A_k`, the `A_k` the products the weight's rows hand
 //! over (`ring_weight`), a row a `k`.
 
-use verifier::circuit::{Count, Direction, Expr, Structure, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, Structure, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::layout::K_BITS;
 use verifier::{E, K};
 

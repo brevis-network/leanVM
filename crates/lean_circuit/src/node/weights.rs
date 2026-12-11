@@ -12,7 +12,9 @@
 //! Rows 1 to 12 are the layers, the first by the first claim's own formulas.
 //! The others are idle.
 
-use verifier::circuit::{Count, Direction, Expr, Structure, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, Structure, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::keccak::along;
 use verifier::{E, K, KECCAK_PI, KECCAK_RC, KECCAK_RHO};
 

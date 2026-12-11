@@ -10,7 +10,9 @@
 //! A round reads one coordinate of the step before, its `eq` factor, and writes one of its own, so each coordinate
 //! but the last step's is read once: no copy is needed.
 
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::ext::{Ext, assert_eq, define};

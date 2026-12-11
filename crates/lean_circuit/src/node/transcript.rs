@@ -10,7 +10,9 @@
 //! scalars into permutations, the native sponge's.
 
 use keccak256::STATE_LANES;
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow, keccak_inputs, keccak_output_part};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, keccak_inputs, keccak_output_part};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::ext::Ext;

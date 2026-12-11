@@ -13,7 +13,9 @@
 //!
 //! Which columns are in the stack is the child's kind's: a row reads its column's entry among the node's kinds.
 
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::ext::{Ext, define};

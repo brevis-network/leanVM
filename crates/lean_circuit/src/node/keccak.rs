@@ -22,7 +22,9 @@
 //! gives.
 //! The witness computes the two numbers that way and checks them against the native verifier's.
 
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::keccak::along;
 use verifier::keccak::{EMBED_BITS, LOCAL_BITS, LayerTrace, PACK, PRODUCT_BITS, RMFE_EMBED, RMFE_PROJECT};
 use verifier::{E, K, KECCAK_PI, KECCAK_RC, KECCAK_RHO};

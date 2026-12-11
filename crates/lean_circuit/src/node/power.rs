@@ -5,7 +5,9 @@
 //!
 //! The rows hand the exponent back too, as the word its bits are: the caller holds what the exponent is to be.
 
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 use verifier::{E, K};
 
 use super::ext::{Ext, define};

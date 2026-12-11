@@ -19,7 +19,9 @@
 //! verifier's, and a child has at most 64 tables.
 
 use verifier::K;
-use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind, gpow};
+use verifier::circuit::{Count, Direction, Expr, TableBuilder, TableKind};
+
+use super::gpow;
 
 use super::{Bus, Trace, g_inv, next_ids, row_ids};
 
