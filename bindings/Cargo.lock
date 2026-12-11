@@ -749,6 +749,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lean_circuit"
+version = "0.1.0"
+dependencies = [
+ "claims",
+ "fiat_shamir_prover",
+ "keccak256",
+ "lean_da",
+ "lean_sphincs",
+ "lean_xmss",
+ "stable_keccak_gkr",
+ "stable_lean_vm_core",
+ "stable_parallel",
+ "stable_pcs",
+ "stable_primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
 name = "lean_da"
 version = "0.1.0"
 dependencies = [
@@ -774,6 +793,7 @@ dependencies = [
  "claims",
  "experimental_dispatch",
  "isa",
+ "lean_circuit",
  "lean_da",
  "lean_sphincs",
  "lean_vrf",

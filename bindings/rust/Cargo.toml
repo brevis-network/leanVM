@@ -13,6 +13,8 @@ categories = ["cryptography"]
 [features]
 default = ["aggregation"]
 aggregation = ["dep:aggregation", "dep:lean_vm"]
+# Aggregate with leanCircuit's circuits in place of the virtual machine.
+circuit_backend = ["aggregation", "lean_vm/circuit_backend"]
 
 [dependencies]
 getrandom = "0.3"

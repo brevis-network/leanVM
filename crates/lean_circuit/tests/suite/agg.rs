@@ -168,7 +168,7 @@ fn requests_that_are_refused() {
             OutputClaims::Only(&uncovered),
             2
         )),
-        AggregateError::InvalidInput("a requested claim is not covered")
+        AggregateError::InvalidInput("a requested claim is not covered by the inputs")
     );
     let rootless = AggregateClaims {
         da_commitment: Some([7; 32]),

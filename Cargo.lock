@@ -827,6 +827,7 @@ dependencies = [
  "claims",
  "experimental_dispatch",
  "isa",
+ "lean_circuit",
  "lean_da",
  "lean_sphincs",
  "lean_vrf",

@@ -53,7 +53,7 @@ impl std::fmt::Display for AggregateError {
             Self::InvalidInput(what) => write!(f, "invalid input: {what}"),
             Self::InvalidSignature => f.write_str("a raw signature is invalid"),
             Self::InvalidChild => f.write_str("a child is invalid"),
-            Self::ProvingFailed => f.write_str("no proof was made"),
+            Self::ProvingFailed => f.write_str("proving failed"),
         }
     }
 }
@@ -258,7 +258,9 @@ pub fn aggregate(
             })
         });
         if !all_covered {
-            return Err(AggregateError::InvalidInput("a requested claim is not covered"));
+            return Err(AggregateError::InvalidInput(
+                "a requested claim is not covered by the inputs",
+            ));
         }
     }
     // The node's children: a leaf of each raw input there is, then the children given. The DA root the node

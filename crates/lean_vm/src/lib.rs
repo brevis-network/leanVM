@@ -5,19 +5,28 @@
 //!
 //! Proving runs the stable prover, or with the `experimental_prover` feature the experimental one: the same proofs.
 //! `cpu_tiers` adds the experimental prover's CPU tiers (`crates/experimental_tiers`), which `cargo vendor` cannot copy.
+//! With the `circuit_backend` feature the aggregates are proved by the circuits of `crates/lean_circuit` and no
+//! virtual machine: the interface is the same and the proofs are others.
 //!
 //! Example: [`crates/lean_vm/tests/api.rs`](https://github.com/leanEthereum/leanVM/blob/main/crates/lean_vm/tests/api.rs).
 
 use ::lean_sphincs::{LeanSphincsPublicKey, LeanSphincsSignature};
 use ::lean_xmss::{LeanXmssPublicKey, LeanXmssSignature};
+// The virtual machine's aggregation is a dependency whichever proves.
+#[cfg(feature = "circuit_backend")]
+use aggregation as _;
+#[cfg(not(feature = "circuit_backend"))]
 pub use aggregation::{AggregateError, AggregateProof, MAX_RECURSIONS, PROTOCOL_VERSION};
 pub use claims::{AggregateClaims, LeanSphincsClaim, LeanXmssClaim, OutputClaims};
+#[cfg(not(feature = "circuit_backend"))]
 use isa::Prover;
+#[cfg(feature = "circuit_backend")]
+pub use lean_circuit::agg::{AggregateError, AggregateProof, MAX_RECURSIONS, PROTOCOL_VERSION};
 pub use verifier::{MAX_LOG_INV_RATE, MIN_LOG_INV_RATE};
 
-#[cfg(feature = "experimental_prover")]
+#[cfg(all(feature = "experimental_prover", not(feature = "circuit_backend")))]
 type P = experimental_dispatch::ExperimentalProver;
-#[cfg(not(feature = "experimental_prover"))]
+#[cfg(not(any(feature = "experimental_prover", feature = "circuit_backend")))]
 type P = stable_lean_vm_core::StableProver;
 
 /// Call this function before generating / verifying proofs: it starts the prover's thread pool, with `threads` threads
@@ -26,15 +35,24 @@ type P = stable_lean_vm_core::StableProver;
 /// # Panics
 /// If the pool already runs with another thread count, or `LEANVM_TIER` names a tier this build does not run on this CPU.
 pub fn setup(threads: usize) {
-    P::set_num_threads(threads);
-    P::init();
-    aggregation::unified_guest();
+    #[cfg(not(feature = "circuit_backend"))]
+    {
+        P::set_num_threads(threads);
+        P::init();
+        aggregation::unified_guest();
+    }
+    #[cfg(feature = "circuit_backend")]
+    lean_circuit::agg::setup(threads);
 }
 
 /// When `on`, the experimental prover keeps an L0 codeword only up to 1 GiB, not 4 GiB: lower peak memory for large
 /// proofs, slower proving. Off by default. The stable prover, and macOS on Apple silicon, ignore it.
 pub fn set_low_memory(on: bool) {
+    #[cfg(not(feature = "circuit_backend"))]
     P::set_low_memory(on);
+    // The circuits prove on the stable prover, which has no such mode.
+    #[cfg(feature = "circuit_backend")]
+    let _ = on;
 }
 
 /// Aggregate leanXMSS and leanSPHINCS signatures, blobs and the claims of child proofs.
@@ -62,8 +80,14 @@ pub fn aggregate(
     output: OutputClaims,
     log_inv_rate: usize,
 ) -> Result<(AggregateClaims, AggregateProof), AggregateError> {
-    aggregation::aggregate::<P>(children, raw_lean_xmss, raw_lean_sphincs, blobs, output, log_inv_rate)
-        .map(|(claims, proof, _)| (claims, proof))
+    #[cfg(not(feature = "circuit_backend"))]
+    let aggregated =
+        aggregation::aggregate::<P>(children, raw_lean_xmss, raw_lean_sphincs, blobs, output, log_inv_rate)
+            .map(|(claims, proof, _)| (claims, proof));
+    #[cfg(feature = "circuit_backend")]
+    let aggregated =
+        lean_circuit::agg::aggregate(children, raw_lean_xmss, raw_lean_sphincs, blobs, output, log_inv_rate);
+    aggregated
 }
 
 /// The leanXMSS signature scheme.
