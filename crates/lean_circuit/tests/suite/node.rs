@@ -1005,8 +1005,11 @@ fn a_node_states_one_childs_blobs() {
     let children = [xmss.child(), leaves[0].child(), leaves[1].child()];
     let instances = [
         (node.instance(&children), Some(leaves[0].commitment)),
-        (node.instance_stating(&children, Some(2)), Some(leaves[1].commitment)),
-        (node.instance_stating(&children, None), None),
+        (
+            node.instance_stating(&children, None, Some(2)),
+            Some(leaves[1].commitment),
+        ),
+        (node.instance_stating(&children, None, None), None),
     ];
     for (instance, stated) in &instances {
         assert_eq!(&instance.da, stated);
@@ -1064,4 +1067,53 @@ fn a_node_states_one_childs_blobs() {
         node.verify(claims, Some(leaves[0].commitment), deferred, &top).is_err(),
         "the other child's matrix"
     );
+}
+
+/// A node states the claims it is asked to, of those its children state: fewer than all of them, the others taken
+/// beside. Its proof verifies on those and not on all.
+#[test]
+fn a_node_states_fewer_claims_than_its_children() {
+    let node = Node::new(&[&XmssCircuit::kind()]);
+    let iv = node.kind.iv();
+    let leaves = [leaf_of(0..4), leaf_of(2..7)];
+    let children = [leaves[0].child(), leaves[1].child()];
+    let all = node.instance(&children);
+    assert_eq!(all.claims[0].len(), 7, "the union, each claim once");
+    let kept: Vec<[u64; 8]> = all.claims[0].iter().step_by(2).copied().collect();
+    for asked in [&kept[..], &[]] {
+        let narrowed = node.instance_stating(&children, Some([asked, &[]]), None);
+        if let Err(errors) = check(&narrowed.circuit, &narrowed.witness, &narrowed.public) {
+            panic!("{} claims of 7: {}", asked.len(), report(&errors));
+        }
+        assert_eq!(narrowed.claims[0], asked);
+        let (proof, _) = prove_kind(
+            iv,
+            &narrowed.params,
+            &narrowed.circuit,
+            &narrowed.witness,
+            &narrowed.public,
+            1,
+        )
+        .expect("the node proves");
+        let deferred = (&narrowed.deferred.0[..], narrowed.deferred.1);
+        node.verify([asked, &[]], None, deferred, &proof)
+            .expect("the node verifies on the claims it states");
+        assert!(
+            node.verify([&all.claims[0], &[]], None, deferred, &proof).is_err(),
+            "the claims it does not state"
+        );
+    }
+}
+
+/// A node is not asked for a claim none of its children states.
+#[test]
+#[should_panic(expected = "of claims the children state")]
+fn a_node_states_no_claim_its_children_do_not() {
+    let node = Node::new(&[&XmssCircuit::kind()]);
+    let leaves = [leaf_of(0..2), leaf_of(5..6)];
+    let foreign = leaves[1].claims[0];
+    let mut asked = leaves[0].claims.clone();
+    asked.push(foreign);
+    asked.sort_unstable_by_key(|claim| claim.map(u64::to_le_bytes));
+    node.instance_stating(&[leaves[0].child()], Some([&asked, &[]]), None);
 }

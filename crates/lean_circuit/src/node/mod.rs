@@ -1851,22 +1851,30 @@ impl Node {
     }
 
     /// The node's instance on its children, a row of the child table each: the walk of each child's proof. It
-    /// states the DA commitment of the first child that states one.
+    /// states every claim its children state, and the DA commitment of the first child that states one.
     ///
     /// # Panics
     ///
     /// If a child's proof fails a check the walk makes, or is cut short, or there is no child.
     pub fn instance(&self, children: &[ChildProof]) -> NodeInstance {
         let da = children.iter().position(|child| child.da.is_some());
-        self.instance_stating(children, da)
+        self.instance_stating(children, None, da)
     }
 
-    /// The node's instance on its children, stating the DA commitment of child `da`, or none.
+    /// The node's instance on its children, stating the claims `stated`, a list a scheme in the order of the
+    /// claims' bytes with each claim once, or every claim its children state; and the DA commitment of child `da`,
+    /// or none.
     ///
     /// # Panics
     ///
-    /// As [`Self::instance`], or if child `da` states no DA commitment.
-    pub fn instance_stating(&self, children: &[ChildProof], da: Option<usize>) -> NodeInstance {
+    /// As [`Self::instance`]; if a list of `stated` is out of order or has a claim no child states; or if child
+    /// `da` states no DA commitment.
+    pub fn instance_stating(
+        &self,
+        children: &[ChildProof],
+        stated: Option<[&[[u64; CLAIM_LANES]]; 2]>,
+        da: Option<usize>,
+    ) -> NodeInstance {
         assert!(!children.is_empty(), "a node of a child at least");
         // The native verifier on every child, then the children's walks: side by side where the node knows where
         // each starts, one after another if a walk added what the node did not expect.
@@ -1882,8 +1890,8 @@ impl Node {
         let batched = self.batch(&carried);
         let mut own_point = Relay::new(OWN_POINT, batched.point.clone());
         (self.child.batch).fill(&mut trace, self.child.table, &carried, &batched, &mut own_point);
-        // The lists the node states: its children's claims of each scheme, in order, each once. The others its
-        // children state are taken beside them.
+        // The lists the node states: the claims asked for, or its children's of each scheme, in order, each once.
+        // The others its children state are taken beside them.
         let mut claims: [Vec<[u64; CLAIM_LANES]>; 2] = [Vec::new(), Vec::new()];
         let mut others: [Vec<[u64; CLAIM_LANES]>; 2] = [Vec::new(), Vec::new()];
         for scheme in 0..2 {
@@ -1891,12 +1899,20 @@ impl Node {
                 .flat_map(|child| child.claims[scheme].iter().copied())
                 .collect();
             all.sort_unstable_by_key(claim_bytes);
+            let asked = stated.map(|lists| lists[scheme]);
             for claim in all {
-                if claims[scheme].last() == Some(&claim) {
-                    others[scheme].push(claim);
-                } else {
+                let states = match asked {
+                    Some(asked) => asked.get(claims[scheme].len()) == Some(&claim),
+                    None => claims[scheme].last() != Some(&claim),
+                };
+                if states {
                     claims[scheme].push(claim);
+                } else {
+                    others[scheme].push(claim);
                 }
+            }
+            if let Some(asked) = asked {
+                assert_eq!(claims[scheme], asked, "a list in order, of claims the children state");
             }
         }
         // The blobs the node states: that child's row hands its DA digest to the statement.
