@@ -7,13 +7,16 @@
 //! `L(i) = prod_(j < 13) (1 + z^(2^j) Vhat_j(x_i))`, `Vhat_j` the normalized subspace polynomials of the encoding's
 //! domain and `z` the membership challenge.
 //!
-//! The circuits are one kind: its parameters are the number of blobs, 1 to `DA_MAX_ROWS`, and the padding blobs' rows.
+//! The circuits are one kind: its parameters are the number of blobs `n`, 1 to `DA_MAX_ROWS`, and the padding table's
+//! rows `m`. The head ties the count the commitment hashes to `g^n`, by bits that keep it within 1 to `DA_MAX_ROWS`;
+//! the roots the tree over them takes are the blobs' `n` and the padding's `m`, 33 in all, so `m` is `33 - n`.
 //! The challenge is a value the prover gives. The statement carries `H(commitment | z)`, and the verifier derives `z`
 //! from the commitment to rebuild it, so a proof under another challenge is a proof of another statement.
 //!
 //! Its tables:
-//! - `cells`, eight rows a cell (the sponge gadget): the cell's 2 KiB hashed two Keccak blocks a row, and each row's 17
-//!   symbols weighed by the weights it reads, their sum carried row to row along the blob, from 0 back to 0.
+//! - `cells`, eight rows a cell (the sponge gadget): the cell's 2 KiB hashed two Keccak blocks a row, and each row's
+//!   symbols, 17 or the last row's 9, weighed by the weights it reads, their sum carried row to row along the blob,
+//!   from 0 back to 0.
 //! - `weights`, one row a position: `L(i)` as a running product of its 13 factors, each `1 + z^(2^j) Vhat_j(x_i)` with
 //!   `Vhat_j(x_i)` a structure column, linear in the bits of `i`, and the powers of `z` cells every row holds; the row
 //!   hands `L(i)` to each blob's read, a read under a count.
@@ -21,8 +24,9 @@
 //!   the row no node takes the blob's root, handed to the tree above, and the ends of the blob's sum.
 //! - `padding`, one row a blob the matrix lacks, and one more: the padding blob's root.
 //! - `top`, one row per inner node of the tree over the 32 blob roots.
-//! - `head`, one row: the root, the blob count, the commitment `H(root | n)`, the challenge and the DA digest
-//!   `H(commitment | z)`.
+//! - `head`, one row: the root, the blob count's bits, the commitment `H(root | n)`, the challenge, which it sends
+//!   down the weights' rows and takes back, the DA digest `H(commitment | z)`, and the padding's one root more than
+//!   the matrix lacks.
 
 use lean_da::{BLOB_SYMBOLS, Blob, BlobMatrix, CELL_SYMBOLS, CELLS_PER_ROW, CODEWORD_SYMBOLS, DA_MAX_ROWS};
 use pcs::ntt::AdditiveNttF64;
@@ -195,7 +199,7 @@ impl DaCircuit {
                 .collect();
             let acc: [Expr; 2] = t.committed_array("acc");
             // A blob reads each weight once, under the count its number is: the row's bits past a blob's.
-            let count = t.structure("blob count", Recipe::gpow_high(0, BLOB_ROW_BITS, 1));
+            let count = t.structure("read count", Recipe::gpow_high(0, BLOB_ROW_BITS, 1));
             let mut sum = [acc[0].clone(), acc[1].clone()];
             for (s, weight) in weights.iter().enumerate() {
                 let valid: Vec<K> = (0..CELL_ROWS)
@@ -248,7 +252,7 @@ impl DaCircuit {
                 free: 2 * CELL_SYMBOLS,
                 wide_digest: true,
                 // A blob's cells: the weights' identifiers read a row's place in its blob.
-                min_log_groups: TREE_BITS,
+                min_log_groups: CELLS_PER_ROW.trailing_zeros() as usize,
                 extend: Some(&extend),
             },
         );
@@ -315,30 +319,35 @@ impl DaCircuit {
         let trees_table = tables.len();
         let mut t = TableBuilder::with_height("da blob trees", n.clone() * CELLS_PER_ROW as u64, TREE_BITS);
         let tree_children: [[Expr; 16]; 2] = [t.committed_array("left"), t.committed_array("right")];
-        let class = |pick: &dyn Fn(u64) -> K| -> Structure {
-            let values: Vec<K> = (0..1 << TREE_BITS).map(pick).collect();
-            Structure::by_low_bits(&values)
-        };
-        let node = t.structure("node", class(&|k| K(u64::from(k > 0))));
-        let top = t.structure("blob root", class(&|k| K(u64::from(k == 0))));
+        let first = || Recipe::pattern(0, TREE_BITS);
+        let node = t.structure("node", Recipe::constant(K(1)) + first());
+        let top = t.structure("blob root", first());
         let (cell_base, cell_stride) = cells.digest_requests();
         let half = 1 << (TREE_BITS - 1);
+        // `g^(step k)` over a row's place `k` in its blob, times what the place's top bit picks: one product.
+        let place = |step: u64, top: (K, K)| -> Recipe {
+            let mut factors: Vec<(K, K)> = (0..TREE_BITS - 1).map(|i| (K(1), gpow(step << i))).collect();
+            factors.push(top);
+            Structure::separable(vec![verifier::circuit::Separable { coeff: K(1), factors }]).into()
+        };
         for (side, child) in tree_children.iter().enumerate() {
             let side = side as u64;
-            // Node 2k + side of the blob is the call `128 b + 2k + side` of the trees; cell 2k + side - 128 of the
-            // blob is cell `128 b + 2k + side - 128` of the cells.
-            let inner = Recipe::gpow_high(tree_requests + side, TREE_BITS, 1 << TREE_BITS)
-                .times(&class(&|k| if (1..half).contains(&k) { gpow(2 * k) } else { K(0) }).into());
+            // Node 2k + side of the blob is the call `128 b + 2k + side` of the trees, where k is below 64; cell
+            // 2k + side - 128 of the blob is cell `128 b + 2k + side - 128` of the cells, where it is not.
+            let inner =
+                Recipe::gpow_high(tree_requests + side, TREE_BITS, 1 << TREE_BITS).times(&place(2, (K(1), K(0))));
             let cell_exponent =
                 exponent(i128::from(cell_base) + i128::from(cell_stride) * (i128::from(side) - (1 << TREE_BITS)));
             let cell = Recipe::gpow_high(cell_exponent, TREE_BITS, cell_stride << TREE_BITS)
-                .times(&class(&|k| if k >= half { gpow(2 * cell_stride * k) } else { K(0) }).into());
+                .times(&place(2 * cell_stride, (K(0), gpow(2 * cell_stride * half))));
             let mut req = inner + cell;
             let gate = if side == 0 {
-                // The row of no node takes the root of the blob: node 1's.
+                // The row of no node takes the root of the blob, node 1's: there the first product is the call
+                // `128 b`, and `g` times it is one more than it and `1 + g` times it.
                 req = req
-                    + Recipe::gpow_high(tree_requests + 1, TREE_BITS, 1 << TREE_BITS)
-                        .times(&class(&|k| K(u64::from(k == 0))).into());
+                    + Recipe::gpow_high(tree_requests, TREE_BITS, 1 << TREE_BITS)
+                        .times(&first())
+                        .scaled(Scalar::Const(gpow(1) + K(1)));
                 None
             } else {
                 Some(&node)
@@ -390,7 +399,8 @@ impl DaCircuit {
             t.constrain(&(lane.clone() + K(value)));
             t.pad(lane, K(value));
         }
-        // Root `n + z` on row `z`: a column of the parameters is the same on every row, so the identifier is two.
+        // Root `n + z` on row `z`. A column of the parameters is the same on every row, so the identifier is the
+        // product of two columns: `g^n` and `g^z`.
         let first = t.structure("first", g_to_n());
         let row = t.structure("row", Recipe::gpow_rows(0, 1));
         let handed: Vec<Expr> = [c(root_ch), &first * &row]
@@ -572,7 +582,7 @@ impl DaCircuit {
     ///
     /// # Panics
     ///
-    /// If the blobs are not as many as the circuit's.
+    /// If the blobs are not as many as the circuit's, 1 to `DA_MAX_ROWS`.
     pub fn witness(&self, blobs: &[Blob]) -> (CircuitWitness, [u8; 32]) {
         self.witness_of(&BlobMatrix::build(blobs).expect("a matrix of 1 to 32 blobs"))
     }
@@ -581,7 +591,7 @@ impl DaCircuit {
     ///
     /// # Panics
     ///
-    /// If the matrix has not the circuit's blobs.
+    /// If the matrix has not the circuit's blobs, or a row of it is not a codeword under its challenge.
     pub fn witness_of(&self, matrix: &BlobMatrix) -> (CircuitWitness, [u8; 32]) {
         assert_eq!(matrix.n_blobs(), self.blobs, "the circuit's blobs");
         let n = self.blobs;

@@ -456,7 +456,8 @@ pub fn run_node(children: &Children, log_inv_rate: usize, plan: Plan) {
     let (_, verify_time) = Plan::new(plan.repeat, 0).measure_quiet(|_| {
         let claims = [&instance.claims[0][..], &instance.claims[1][..]];
         let deferred = (&instance.deferred.0[..], instance.deferred.1);
-        let params = (node.verify(claims, None, deferred, &proof)).expect("the node's proof verifies on its claims");
+        let params =
+            (node.verify(claims, instance.da, deferred, &proof)).expect("the node's proof verifies on its claims");
         assert_eq!(params, instance.params, "the shape the proof names");
     });
     // A node's proof goes with the claim it states on its table of kinds: a point and a value.

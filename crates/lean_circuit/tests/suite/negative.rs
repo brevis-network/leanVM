@@ -1,5 +1,5 @@
-//! Witnesses a cheating prover builds, each breaking exactly one constraint: the checker names that constraint's
-//! table, and the proof of the witness does not verify.
+//! Witnesses a cheating prover builds, each breaking the constraints of one table: the checker names that table,
+//! and the proof of the witness does not verify.
 //!
 //! Each tampering keeps the bus balanced, so the honest prover still runs and the verifier is what rejects.
 
@@ -195,14 +195,46 @@ fn da_powers_are_squares() {
     rejected(c, &w, &public, "da weights", 1);
 }
 
-/// The blob count the commitment hashes is the one the proof's parameters name.
+/// The products that tie the blob count's bits to the proof's parameter are each the one before times a factor.
 #[test]
-fn da_count_is_the_parameter() {
+fn da_count_products_are_their_factors() {
     let (da, mut w, public) = da();
     let c = &da.circuit;
     let t = table(c, "da head");
     w.tables[t].columns[column(c, t, "count product_3")][0] ^= 1;
     rejected(c, &w, &public, "da head", 1);
+}
+
+/// The blob count the commitment hashes is the one the proof's parameters name: the bits of another count, with
+/// the products and the carries that go with them, are not `g` to the parameter.
+#[test]
+fn da_count_is_the_parameter() {
+    let (da, mut w, public) = da();
+    let c = &da.circuit;
+    let t = table(c, "da head");
+    // Three blobs where the circuit is of two: the bits of 2, their products and their carries.
+    let bits = [0u64, 1, 0, 0, 0];
+    let factor = |i: usize| {
+        if bits[i] == 1 {
+            verifier::circuit::gpow(1 << i)
+        } else {
+            verifier::K(1)
+        }
+    };
+    let (mut product, mut carry) = (factor(0), bits[0]);
+    w.tables[t].columns[column(c, t, "count bit 0")][0] = bits[0];
+    for i in 1..5 {
+        product = product * factor(i);
+        carry &= bits[i];
+        w.tables[t].columns[column(c, t, &format!("count bit {i}"))][0] = bits[i];
+        w.tables[t].columns[column(c, t, &format!("count product_{}", i - 1))][0] = product.0;
+        w.tables[t].columns[column(c, t, &format!("count carry_{}", i - 1))][0] = carry;
+    }
+    let errors = check(c, &w, &public).expect_err("the checker rejects the witness");
+    assert!(
+        matches!(&errors[..], [CheckError::Constraint { table, .. }] if table == "da head"),
+        "{errors:?}"
+    );
 }
 
 /// A blob root in the tree over the roots is four lanes: the lanes past them are zero.

@@ -1032,12 +1032,43 @@ fn a_node_states_one_childs_blobs() {
     let statement = (first.circuit.tables.iter())
         .position(|table| table.name == "node statement")
         .expect("the statement");
-    let lane = (first.circuit.tables[statement].names.iter())
-        .position(|name| name == "da digest_0")
-        .expect("the digest");
+    let column = |name: &str| {
+        (first.circuit.tables[statement].names.iter())
+            .position(|column| column == name)
+            .expect("the statement's column")
+    };
+    let (lane, has) = (column("da digest_0"), column("has da"));
     let mut bad = first.witness.clone();
     bad.tables[statement].columns[lane][0] ^= 1;
     assert!(check(&first.circuit, &bad, &first.public).is_err(), "another digest");
+    // A statement that takes no digest states none: its lanes are zero.
+    let mut bad = first.witness.clone();
+    bad.tables[statement].columns[has][0] = 0;
+    bad.tables[child].columns[pick][1] = 0;
+    assert!(
+        check(&first.circuit, &bad, &first.public).is_err(),
+        "a digest not taken"
+    );
+    // A statement takes a digest only from a row that hands one over.
+    let (none, _) = &instances[2];
+    let mut bad = none.witness.clone();
+    bad.tables[statement].columns[has][0] = 1;
+    assert!(
+        check(&none.circuit, &bad, &none.public).is_err(),
+        "a digest no row hands over"
+    );
+    // The node that states no blobs: its proof verifies on none, and on no commitment.
+    let (proof, _) =
+        prove_kind(iv, &none.params, &none.circuit, &none.witness, &none.public, 1).expect("the node proves");
+    let claims = [&none.claims[0][..], &none.claims[1][..]];
+    let deferred = (&none.deferred.0[..], none.deferred.1);
+    node.verify(claims, None, deferred, &proof)
+        .expect("the node verifies on no matrix");
+    assert!(
+        node.verify(claims, Some(leaves[0].commitment), deferred, &proof)
+            .is_err(),
+        "a matrix the node does not state"
+    );
 
     // The node above: a child of the node's kind brings the matrix it states.
     let (below, stated) = &instances[1];
@@ -1079,7 +1110,15 @@ fn a_node_states_fewer_claims_than_its_children() {
     let children = [leaves[0].child(), leaves[1].child()];
     let all = node.instance(&children);
     assert_eq!(all.claims[0].len(), 7, "the union, each claim once");
-    let kept: Vec<[u64; 8]> = all.claims[0].iter().step_by(2).copied().collect();
+    // A claim both children state, kept: one of the two is stated, the other taken beside.
+    let shared = (leaves[0].claims.iter())
+        .find(|claim| leaves[1].claims.contains(claim))
+        .expect("the leaves share signers");
+    let kept: Vec<[u64; 8]> = (all.claims[0].iter().enumerate())
+        .filter(|(i, claim)| i % 2 == 0 || *claim == shared)
+        .map(|(_, claim)| *claim)
+        .collect();
+    assert!(kept.contains(shared) && kept.len() < 7);
     for asked in [&kept[..], &[]] {
         let narrowed = node.instance_stating(&children, Some([asked, &[]]), None);
         if let Err(errors) = check(&narrowed.circuit, &narrowed.witness, &narrowed.public) {
@@ -1107,7 +1146,7 @@ fn a_node_states_fewer_claims_than_its_children() {
 
 /// A node is not asked for a claim none of its children states.
 #[test]
-#[should_panic(expected = "of claims the children state")]
+#[should_panic(expected = "a list of claims the children state")]
 fn a_node_states_no_claim_its_children_do_not() {
     let node = Node::new(&[&XmssCircuit::kind()]);
     let leaves = [leaf_of(0..2), leaf_of(5..6)];
@@ -1116,4 +1155,92 @@ fn a_node_states_no_claim_its_children_do_not() {
     asked.push(foreign);
     asked.sort_unstable_by_key(|claim| claim.map(u64::to_le_bytes));
     node.instance_stating(&[leaves[0].child()], Some([&asked, &[]]), None);
+}
+
+/// A node is not asked for the blobs of a child that has none.
+#[test]
+#[should_panic(expected = "a child that states a DA commitment")]
+fn a_node_states_no_blobs_its_child_has_not() {
+    let node = Node::new(&[&XmssCircuit::kind()]);
+    let leaf = leaf(2);
+    node.instance_stating(&[leaf.child()], None, Some(0));
+}
+
+/// The lists a node is asked to state are in order, each claim once: a claim twice is refused even where two
+/// children state it.
+#[test]
+#[should_panic(expected = "a list in order, each claim once")]
+fn a_node_states_no_claim_twice() {
+    let node = Node::new(&[&XmssCircuit::kind()]);
+    let leaf = leaf(2);
+    let twice = [leaf.claims[0], leaf.claims[0]];
+    node.instance_stating(&[leaf.child(), leaf.child()], Some([&twice, &[]]), None);
+}
+
+/// Fewer claims and one child's blobs at once, of both schemes, and again a level up: a node over the three
+/// protocol circuits states some of the leanXMSS claims, none of the leanSPHINCS ones and the matrix; a node over
+/// that node states fewer still and no matrix.
+#[test]
+fn a_node_states_fewer_claims_and_blobs_up_a_tree() {
+    use lean_circuit::programs::sphincs::SphincsCircuit;
+    let sphincs = SphincsCircuit::new(1);
+    let signers = aggregation::signers_cache::get_lean_sphincs_signers::<StableProver>(1)[..1].to_vec();
+    let (witness, public) = sphincs.witness(&signers);
+    let sphincs_claims = SphincsCircuit::claims(&signers);
+    let sphincs_iv = sphincs.kind.iv();
+    let (sphincs_proof, _) =
+        prove_kind(sphincs_iv, &[1], &sphincs.circuit, &witness, &public, 2).expect("the leaf proves");
+    let (xmss, da) = (leaf(4), da_leaf(1, 31));
+    let node = node_of_all();
+    let iv = node.kind.iv();
+    let children = [
+        xmss.child(),
+        ChildProof {
+            kind: &sphincs.kind,
+            iv: sphincs_iv,
+            public_input: public,
+            proof: &sphincs_proof,
+            claims: [&[], &sphincs_claims],
+            deferred: None,
+            da: None,
+        },
+        da.child(),
+    ];
+    let mut ordered = xmss.claims.clone();
+    ordered.sort_unstable_by_key(|claim| claim.map(u64::to_le_bytes));
+    let below = node.instance_stating(&children, Some([&ordered[1..], &[]]), Some(2));
+    if let Err(errors) = check(&below.circuit, &below.witness, &below.public) {
+        panic!("fewer claims and a matrix: {}", report(&errors));
+    }
+    assert_eq!((below.claims[0].len(), below.claims[1].len()), (3, 0));
+    assert_eq!(below.da, Some(da.commitment));
+    let (proof, _) =
+        prove_kind(iv, &below.params, &below.circuit, &below.witness, &below.public, 1).expect("the node proves");
+    let child = ChildProof {
+        kind: &node.kind,
+        iv,
+        public_input: below.public,
+        proof: &proof,
+        claims: [&below.claims[0], &below.claims[1]],
+        deferred: Some((&below.deferred.0, below.deferred.1)),
+        da: below.da,
+    };
+    let above = node.instance_stating(&[child], Some([&ordered[2..], &[]]), None);
+    if let Err(errors) = check(&above.circuit, &above.witness, &above.public) {
+        panic!("fewer claims and no matrix, a level up: {}", report(&errors));
+    }
+    let (top, _) =
+        prove_kind(iv, &above.params, &above.circuit, &above.witness, &above.public, 1).expect("the node above proves");
+    let deferred = (&above.deferred.0[..], above.deferred.1);
+    node.verify([&ordered[2..], &[]], None, deferred, &top)
+        .expect("the root verifies on what it states");
+    assert!(
+        node.verify([&ordered[1..], &[]], None, deferred, &top).is_err(),
+        "a claim the root dropped"
+    );
+    assert!(
+        node.verify([&ordered[2..], &[]], Some(da.commitment), deferred, &top)
+            .is_err(),
+        "the matrix the root dropped"
+    );
 }

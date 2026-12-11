@@ -6,10 +6,11 @@
 //! it starts from to its last check; the Keccak reduction; the ring switch; the batch of the stacked claims; and
 //! WHIR. What depends on the child's kind, its constraints, its flushes' leaves, its structure columns and its
 //! padding rows, is a program a table runs, a row a multiplication.
-//! The node's public input is the hash of the two lists of claims it states, a scheme each, as a leaf's is. A
-//! child's row opens the child's public input and hashes the child's two lists, which puts their claims on a
-//! channel; the node's statement hashes the lists the node states, which takes theirs off. So a claim the node
-//! states is one a child it verified states.
+//! The node's public input is the hash of what it leads with, of the two lists of claims it states, a scheme each,
+//! and of a DA digest, as a leaf's is. A child's row opens the child's public input and hashes the child's two
+//! lists, which puts their claims on a channel; the node's statement hashes the lists the node states, which takes
+//! theirs off. So a claim the node states is one a child it verified states, and the DA digest it states is one
+//! child's, which that child's row hands to the statement.
 //! Where a leaf's public input leads with a seed, a node's leads with a digest of its kind's IV and of one claim on
 //! its table of kinds, a point and a value. A child of the node's own kind is verified under the IV the node
 //! states, so the root's verifier, which checks that IV and that claim, checks every node's below it.
@@ -1477,7 +1478,7 @@ pub struct NodeInstance {
     pub witness: CircuitWitness,
     /// The node's public input.
     pub public: [u8; 32],
-    /// The claims the node states, a list a scheme: its children's, in order, each once.
+    /// The claims the node states, a list a scheme, in order, each once: those asked for, or all its children's.
     pub claims: [Vec<[u64; CLAIM_LANES]>; 2],
     /// The claim the node states on its table of kinds: a point and the value there.
     pub deferred: (Vec<E>, E),
@@ -1490,6 +1491,11 @@ impl Node {
     ///
     /// The node's kind holds what it reads of each kind of child, its own among them. That data says nothing of
     /// the table that holds it but its rows, so the kind is built until it holds its own data.
+    ///
+    /// A kind of `others` is to have a leaf's statement, which this does not check: a public input that is the
+    /// hash of the statement's seed, of the digests of its two lists of claims, a scheme each, and of the DA
+    /// digest of blobs it proves or of zeros. The node states what its children's public inputs hold in those
+    /// places.
     ///
     /// # Panics
     ///
@@ -1861,21 +1867,21 @@ impl Node {
         self.instance_stating(children, None, da)
     }
 
-    /// The node's instance on its children, stating the claims `stated`, a list a scheme in the order of the
-    /// claims' bytes with each claim once, or every claim its children state; and the DA commitment of child `da`,
-    /// or none.
+    /// The node's instance on its children, stating the claims `stated`: a list a scheme, in the order of the
+    /// claims' bytes with each claim once. With no `stated` it states every claim its children state. It states the
+    /// DA commitment of child `da_child`, or none.
     ///
     /// # Panics
     ///
-    /// As [`Self::instance`]; if a list of `stated` is out of order or has a claim no child states; or if child
-    /// `da` states no DA commitment.
+    /// As [`Self::instance`]; if a list of `stated` is out of order, has a claim twice or has a claim no child
+    /// states; or if there is no child `da_child`, or it states no DA commitment.
     pub fn instance_stating(
         &self,
         children: &[ChildProof],
         stated: Option<[&[[u64; CLAIM_LANES]]; 2]>,
-        da: Option<usize>,
+        da_child: Option<usize>,
     ) -> NodeInstance {
-        self.try_instance_stating(children, stated, da)
+        self.try_instance_stating(children, stated, da_child)
             .unwrap_or_else(|child| panic!("child {child}'s proof verifies"))
     }
 
@@ -1893,9 +1899,43 @@ impl Node {
         &self,
         children: &[ChildProof],
         stated: Option<[&[[u64; CLAIM_LANES]]; 2]>,
-        da: Option<usize>,
+        da_child: Option<usize>,
     ) -> Result<NodeInstance, usize> {
         assert!(!children.is_empty(), "a node of a child at least");
+        // What the node is to state, before any costly work. The blobs: a child's that states some.
+        let da = da_child.map(|z| {
+            let child = children.get(z).expect("a child to state the blobs of");
+            child.da.expect("a child that states a DA commitment")
+        });
+        // The lists: the claims asked for, or its children's of each scheme, in order, each once. The others its
+        // children state are taken beside them.
+        let mut claims: [Vec<[u64; CLAIM_LANES]>; 2] = [Vec::new(), Vec::new()];
+        let mut others: [Vec<[u64; CLAIM_LANES]>; 2] = [Vec::new(), Vec::new()];
+        for scheme in 0..2 {
+            let mut all: Vec<[u64; CLAIM_LANES]> = (children.iter())
+                .flat_map(|child| child.claims[scheme].iter().copied())
+                .collect();
+            all.sort_unstable_by_key(claim_bytes);
+            let asked = stated.map(|lists| lists[scheme]);
+            if let Some(asked) = asked {
+                let ordered = (asked.windows(2)).all(|pair| claim_bytes(&pair[0]) < claim_bytes(&pair[1]));
+                assert!(ordered, "a list in order, each claim once");
+            }
+            for claim in all {
+                let states = match asked {
+                    Some(asked) => asked.get(claims[scheme].len()) == Some(&claim),
+                    None => claims[scheme].last() != Some(&claim),
+                };
+                if states {
+                    claims[scheme].push(claim);
+                } else {
+                    others[scheme].push(claim);
+                }
+            }
+            if let Some(asked) = asked {
+                assert_eq!(claims[scheme], asked, "a list of claims the children state");
+            }
+        }
         // The native verifier on every child, then the children's walks: side by side where the node knows where
         // each starts, one after another if a walk added what the node did not expect.
         let read = parallel::map_collect(children.len(), |z| {
@@ -1914,36 +1954,10 @@ impl Node {
         let batched = self.batch(&carried);
         let mut own_point = Relay::new(OWN_POINT, batched.point.clone());
         (self.child.batch).fill(&mut trace, self.child.table, &carried, &batched, &mut own_point);
-        // The lists the node states: the claims asked for, or its children's of each scheme, in order, each once.
-        // The others its children state are taken beside them.
-        let mut claims: [Vec<[u64; CLAIM_LANES]>; 2] = [Vec::new(), Vec::new()];
-        let mut others: [Vec<[u64; CLAIM_LANES]>; 2] = [Vec::new(), Vec::new()];
-        for scheme in 0..2 {
-            let mut all: Vec<[u64; CLAIM_LANES]> = (children.iter())
-                .flat_map(|child| child.claims[scheme].iter().copied())
-                .collect();
-            all.sort_unstable_by_key(claim_bytes);
-            let asked = stated.map(|lists| lists[scheme]);
-            for claim in all {
-                let states = match asked {
-                    Some(asked) => asked.get(claims[scheme].len()) == Some(&claim),
-                    None => claims[scheme].last() != Some(&claim),
-                };
-                if states {
-                    claims[scheme].push(claim);
-                } else {
-                    others[scheme].push(claim);
-                }
-            }
-            if let Some(asked) = asked {
-                assert_eq!(claims[scheme], asked, "a list in order, of claims the children state");
-            }
-        }
         // The blobs the node states: that child's row hands its DA digest to the statement.
-        let da = da.map(|z| {
+        if let Some(z) = da_child {
             trace.rows[self.child.table][z].0[verifier::circuit::single_column(&self.child.pick)] = 1;
-            children[z].da.expect("a child that states a DA commitment")
-        });
+        }
         let statement = (self.statement).fill(
             &mut trace,
             &self.lists,
@@ -2381,7 +2395,7 @@ impl Node {
             }
             message.extend(&out[..4]);
         }
-        // The child's public input is the hash of the seed, the two lists' digests and the DA digest.
+        // The child's public input is the hash of what it leads with, the two lists' digests and the DA digest.
         let da = verifier::Digest(verifier::da::digest(child.da)).words();
         for (column, &lane) in c.da.iter().zip(&da) {
             row.set(column, lane);
@@ -4920,7 +4934,7 @@ impl Statement {
         let others: [[Expr; 2]; 2] = std::array::from_fn(|scheme| t.committed_array(&format!("other {scheme}")));
         // The blobs the node states are a child's: that child's row hands its DA digest over.
         let da: [Expr; 4] = t.committed_array("da digest");
-        let has_da = t.boolean("da");
+        let has_da = t.boolean("has da");
         for lane in &da {
             t.constrain(&(&(has_da.clone() + K(1)) * lane));
         }
