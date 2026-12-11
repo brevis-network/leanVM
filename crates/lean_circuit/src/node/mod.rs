@@ -2043,9 +2043,10 @@ impl Node {
         })
     }
 
-    /// The children's walks, into one trace. A walk starts where the walks before it end: with `ahead`, a child
-    /// whose shape the node has walked before is taken to add what that walk added, so the walks of such children
-    /// run side by side; without, every child is walked in its turn. `None` if a walk added something else.
+    /// The children's walks, into one trace. A walk starts where the walks before it end. With `ahead`, a child is
+    /// taken to add what a walk of its shape added, so the children's walks run side by side: a shape the node has
+    /// not walked before is first walked from nothing, beside the other such shapes, for what it adds alone.
+    /// Without, every child is walked in its turn. `None` if a walk added something else.
     fn walks(&self, children: &[ChildProof], natives: &[Native], ahead: bool) -> Option<(Trace, Vec<Carried>)> {
         let widths: Vec<usize> = self.kind.tables.iter().map(TableKind::width).collect();
         let nothing = Added {
@@ -2065,8 +2066,29 @@ impl Node {
             (child.iv.0, params.clone(), rate, child.claims.map(<[_]>::len))
         };
         let known = |shape: &ChildShape| (self.shapes.lock().expect("the shapes")).get(shape).cloned();
-        // Where each child's walk starts, and what it is taken to add. A child of a shape not walked before is
-        // walked here, in its turn.
+        // The shapes not walked before, each by the first child that has it: walked from nothing, side by side, for
+        // what a walk of the shape adds, which is the same wherever the walk starts. The first child's starts
+        // from nothing anyway, and is kept.
+        let mut kept: Option<(Trace, Carried)> = None;
+        if ahead {
+            let mut firsts: Vec<usize> = Vec::new();
+            for z in 0..children.len() {
+                let new = known(&shape(z)).is_none() && firsts.iter().all(|&first| shape(first) != shape(z));
+                if new {
+                    firsts.push(z);
+                }
+            }
+            let sized = parallel::map_collect(firsts.len(), |i| walk(firsts[i], &nothing));
+            for (&z, own) in firsts.iter().zip(sized) {
+                let added = std::sync::Arc::new(own.0.added());
+                (self.shapes.lock().expect("the shapes")).insert(shape(z), added);
+                if z == 0 {
+                    kept = Some(own);
+                }
+            }
+        }
+        // Where each child's walk starts, and what it is taken to add. Without `ahead`, a child is walked here, in
+        // its turn.
         let mut before = nothing.clone();
         let mut starts = Vec::with_capacity(children.len());
         let mut walked: Vec<Option<(Trace, Carried)>> = Vec::with_capacity(children.len());
@@ -2075,7 +2097,7 @@ impl Node {
             starts.push(before.clone());
             let (shape, taken) = (shape(z), if ahead { known(&shape(z)) } else { None });
             let (own, added) = match taken {
-                Some(added) => (None, added),
+                Some(added) => (if z == 0 { kept.take() } else { None }, added),
                 None => {
                     let own = walk(z, &before);
                     let added = std::sync::Arc::new(own.0.added());
