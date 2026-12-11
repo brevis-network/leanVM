@@ -790,7 +790,6 @@ dependencies = [
  "lean_sphincs",
  "lean_xmss",
  "rand",
- "smallvec",
  "stable_keccak_gkr",
  "stable_lean_vm_core",
  "stable_parallel",

@@ -21,7 +21,6 @@ pcs = { package = "stable_pcs", path = "../stable_prover/pcs" }
 keccak_gkr = { package = "stable_keccak_gkr", path = "../stable_prover/keccak_gkr" }
 fiat_shamir = { package = "fiat_shamir_prover", path = "../fiat_shamir_prover" }
 tracing.workspace = true
-smallvec = "1.15"
 
 [dev-dependencies]
 rand.workspace = true

@@ -12,9 +12,6 @@ mod check;
 pub mod node;
 pub mod programs;
 mod prove;
-// Not built: it is written against another proof format and another leanXMSS than this tree's.
-#[cfg(any())]
-pub mod recursion;
 mod witness;
 
 pub use check::{CheckError, check};
