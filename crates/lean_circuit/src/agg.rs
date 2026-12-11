@@ -28,8 +28,9 @@ pub const MAX_RECURSIONS: usize = 16;
 /// Bumped when old proofs stop verifying.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// The rate the protocol circuits' proofs are made at: a proof of theirs never leaves an aggregation.
-const LEAF_LOG_INV_RATE: usize = 2;
+/// The rate the protocol circuits' proofs are made at, the one an aggregation is fastest at: a proof of theirs
+/// never leaves it.
+const LEAF_LOG_INV_RATE: usize = 1;
 
 /// Why [`aggregate`] made no proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

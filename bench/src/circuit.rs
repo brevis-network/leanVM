@@ -507,3 +507,111 @@ pub fn run_node(children: &Children, log_inv_rate: usize, plan: Plan) {
     println!("                                claim on its table of kinds, which batches its children's claims");
     println!("  not checked                 : the zero words a leaf of WHIR's first Merkle tree leads with");
 }
+
+/// What `run_api` aggregates: children, each the aggregate of some raw inputs, and raw inputs of its own.
+pub struct ApiInputs {
+    /// The children, and the leanXMSS signatures and blobs of each.
+    pub n: usize,
+    pub xmss_per_child: usize,
+    pub blobs_per_child: usize,
+    /// The rate the children are aggregated at.
+    pub child_log_inv_rate: usize,
+    /// The raw inputs of the call that is timed.
+    pub xmss: usize,
+    pub sphincs: usize,
+    pub blobs: usize,
+}
+
+/// leanVM's aggregation interface on the circuits (`lean_circuit::agg`): one `aggregate` call, timed whole, on
+/// the inputs the VM's `aggregate` and `recursion` take. A child is an aggregate, so a proof of the node; a raw
+/// input is a leaf proved inside the call, and the node over it.
+pub fn run_api(inputs: &ApiInputs, log_inv_rate: usize, plan: Plan) {
+    use aggregation::OutputClaims;
+    use lean_circuit::agg::{aggregate, setup};
+    setup(0);
+    let per = inputs.xmss_per_child;
+    let signers = |from: usize, to: usize| {
+        if to == from {
+            return Vec::new();
+        }
+        signers_cache::get_signers::<StableProver>(to)[from..to].to_vec()
+    };
+    let matrix = |blobs: usize, seed: u64| {
+        (blobs > 0).then(|| lean_da::BlobMatrix::build(&crate::benchmark::blobs(blobs, seed)).expect("a matrix"))
+    };
+    let children: Vec<_> = (0..inputs.n)
+        .map(|k| {
+            let blobs = matrix(inputs.blobs_per_child, k as u64);
+            aggregate(
+                &[],
+                signers(k * per, (k + 1) * per),
+                vec![],
+                blobs.as_ref(),
+                OutputClaims::All,
+                inputs.child_log_inv_rate,
+            )
+            .expect("a child aggregates")
+        })
+        .collect();
+    let raw_xmss = signers(inputs.n * per, inputs.n * per + inputs.xmss);
+    let raw_sphincs = if inputs.sphincs == 0 {
+        Vec::new()
+    } else {
+        signers_cache::get_lean_sphincs_signers::<StableProver>(inputs.sphincs)[..inputs.sphincs].to_vec()
+    };
+    let blobs = matrix(inputs.blobs, inputs.n as u64);
+    let trace_span = tracing::info_span!("aggregate", log_inv_rate).entered();
+    let ((claims, proof), prove_time) = plan.warm_then_measure(|last| {
+        let _quiet = (!last).then(bench_harness::suppress_tracing);
+        aggregate(
+            &children,
+            raw_xmss.clone(),
+            raw_sphincs.clone(),
+            blobs.as_ref(),
+            OutputClaims::All,
+            log_inv_rate,
+        )
+        .expect("the inputs aggregate")
+    });
+    let (_, verify_time) = Plan::new(plan.repeat, 0).measure_quiet(|_| {
+        assert!(proof.verify(&claims), "the aggregate verifies on its claims");
+    });
+    drop(trace_span);
+    let mut what = Vec::new();
+    if inputs.n > 0 {
+        what.push(format!(
+            "{} aggregates of {} leanXMSS signatures and {} blobs",
+            inputs.n, per, inputs.blobs_per_child
+        ));
+    }
+    for (count, unit) in [
+        (inputs.xmss, "leanXMSS signatures"),
+        (inputs.sphincs, "leanSPHINCS signatures"),
+        (inputs.blobs, "blobs"),
+    ] {
+        if count > 0 {
+            what.push(format!("{} {unit}", pretty_integer(count)));
+        }
+    }
+    println!("\ncircuit aggregate, {}", what.join(", "));
+    println!(
+        "  claims                      : {} signatures, {} blob matrix",
+        claims.num_signature_claims(),
+        usize::from(claims.da_commitment.is_some())
+    );
+    crate::report::print_proof_size(proof.to_bytes().len());
+    println!(
+        "  proving time                : {} s{}      peak memory {} GiB (the whole process's)",
+        pretty_f64(prove_time.mean()),
+        prove_time.spread(),
+        crate::report::peak_gib()
+    );
+    let passes: Vec<String> = (prove_time.samples().iter())
+        .map(|&pass| format!("{} s", pretty_f64(pass)))
+        .collect();
+    println!("  passes                      : {}", passes.join("  "));
+    println!(
+        "  verifying                   : {} ms",
+        pretty_f64(verify_time.mean() * 1000.0)
+    );
+}

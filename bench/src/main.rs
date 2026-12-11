@@ -71,6 +71,31 @@ fn run<P: isa::Prover>(cli: Cli) {
             };
             circuit::run_node(&children, cli.log_inv_rate, plan);
         }
+        Command::CircuitAggregate {
+            xmss,
+            sphincs,
+            blobs,
+            n,
+            xmss_per_child,
+            blobs_per_child,
+            child_log_inv_rate,
+        } => {
+            assert_eq!(
+                P::NAME,
+                "stable",
+                "the circuit proves on the stable prover's pool: pass --prover stable"
+            );
+            let inputs = circuit::ApiInputs {
+                n,
+                xmss_per_child,
+                blobs_per_child,
+                child_log_inv_rate: child_log_inv_rate.unwrap_or(cli.log_inv_rate),
+                xmss,
+                sphincs,
+                blobs,
+            };
+            circuit::run_api(&inputs, cli.log_inv_rate, plan);
+        }
         Command::Circuit {
             xmss,
             sphincs,
@@ -232,6 +257,42 @@ enum Command {
         /// Have the node forget its children's shapes before each pass, as a node that proves for the first time.
         #[arg(long)]
         cold: bool,
+    },
+    /// `aggregate` on the circuits: the signatures and blobs of `aggregate`, the children of `recursion`, or both,
+    /// in one call of leanVM's interface, every proof under the node's one key.
+    CircuitAggregate {
+        /// leanXMSS signatures to aggregate, beside the children.
+        #[arg(long, default_value = "0")]
+        xmss: usize,
+        /// leanSPHINCS signatures to aggregate, beside the children.
+        #[arg(long, default_value = "0")]
+        sphincs: usize,
+        /// Blobs in one LeanDA commitment, beside the children.
+        #[arg(
+            long,
+            default_value_t = 0,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=lean_da::DA_MAX_ROWS as u64)
+        )]
+        blobs: usize,
+        /// Number of child aggregates.
+        #[arg(long, default_value = "0")]
+        n: usize,
+        /// leanXMSS signatures in each child.
+        #[arg(long, default_value = "0")]
+        xmss_per_child: usize,
+        /// Blobs in each child's LeanDA commitment.
+        #[arg(
+            long,
+            default_value_t = 0,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=lean_da::DA_MAX_ROWS as u64)
+        )]
+        blobs_per_child: usize,
+        /// WHIR inverse-rate logarithm of the children (1 through 4)
+        #[arg(
+            long,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=4)
+        )]
+        child_log_inv_rate: Option<usize>,
     },
     /// Prove and verify Fibonacci in the exponent (demo).
     Fibonacci {
